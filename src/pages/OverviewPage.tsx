@@ -75,16 +75,11 @@ export function OverviewPage() {
       {/* Driver Status Notice Pill Card (shown while in monitor-only standby) */}
       {!driverStatus().active && (
         <View class="rounded-[12px] px-3.5 py-2.5 bg-[#FF9500]/10 dark:bg-[#FF9F0A]/14 border border-[#FF9500]/28 flex-row items-center justify-between gap-3 flex-wrap shrink-0">
-          <View class="flex-row items-center gap-2.5 flex-1 min-w-[240px]">
+          <View class="flex-row items-center gap-2 flex-1 min-w-[240px]">
             <Icon name="shieldAlert" size={16} color={dark() ? "#FF9F0A" : "#C96400"} />
-            <View class="min-w-0 flex-1">
-              <Text class="text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
-                {t("overviewM1Title")}
-              </Text>
-              <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D] truncate">
-                {t("overviewM1Desc")}
-              </Text>
-            </View>
+            <Text class="text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
+              {t("overviewM1Title")}
+            </Text>
           </View>
           <UiButton
             size="sm"
@@ -181,21 +176,15 @@ export function OverviewPage() {
       <View class="flex-row gap-3.5 min-w-0 shrink-0">
         <AppleCard
           title={t("overviewExemptionTitle")}
-          subtitle={t("overviewExemptionSubtitle")}
           icon="shield"
           iconColor={dark() ? "#30D158" : "#248A3D"}
           class="flex-1 min-w-0"
         >
           <View class="flex-col gap-2.5">
-            <View class="flex-row items-center justify-between gap-2">
-              <View class="flex-1 min-w-0">
-                <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
-                  {t("overviewBypassLanTitle")}
-                </Text>
-                <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D] truncate">
-                  {t("overviewBypassLanDesc")}
-                </Text>
-              </View>
+            <View class="flex-row items-center justify-between gap-2 py-0.5">
+              <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
+                {t("overviewBypassLanTitle")}
+              </Text>
               <UiSwitch
                 checked={preferences().bypassLan}
                 accessibilityLabel="豁免局域网"
@@ -203,15 +192,10 @@ export function OverviewPage() {
               />
             </View>
 
-            <View class="flex-row items-center justify-between gap-2 pt-2.5 border-t border-black/[0.05] dark:border-white/[0.06]">
-              <View class="flex-1 min-w-0">
-                <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
-                  {t("overviewBypassDnsTitle")}
-                </Text>
-                <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D] truncate">
-                  {t("overviewBypassDnsDesc")}
-                </Text>
-              </View>
+            <View class="flex-row items-center justify-between gap-2 pt-2.5 pb-0.5 border-t border-black/[0.05] dark:border-white/[0.06]">
+              <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
+                {t("overviewBypassDnsTitle")}
+              </Text>
               <UiSwitch
                 checked={preferences().bypassDns}
                 accessibilityLabel="豁免 DNS"
@@ -219,15 +203,10 @@ export function OverviewPage() {
               />
             </View>
 
-            <View class="flex-row items-center justify-between gap-2 pt-2.5 border-t border-black/[0.05] dark:border-white/[0.06]">
-              <View class="flex-1 min-w-0">
-                <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
-                  {t("overviewGlobalBypassTitle")}
-                </Text>
-                <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D] truncate">
-                  {t("overviewGlobalBypassDesc")}
-                </Text>
-              </View>
+            <View class="flex-row items-center justify-between gap-2 pt-2.5 pb-0.5 border-t border-black/[0.05] dark:border-white/[0.06]">
+              <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
+                {t("overviewGlobalBypassTitle")}
+              </Text>
               <UiSwitch
                 checked={globalBypass()}
                 accessibilityLabel="全局直通开关"
@@ -239,7 +218,6 @@ export function OverviewPage() {
 
         <AppleCard
           title={t("overviewEngineMetricsTitle")}
-          subtitle={t("overviewEngineMetricsSubtitle")}
           icon="gauge"
           iconColor={accent().icon}
           class="flex-1 min-w-0"
@@ -313,7 +291,6 @@ export function OverviewPage() {
       {/* Row 3: Active Traffic Control Switchboard */}
       <AppleCard
         title={t("overviewSwitchboardTitle")}
-        subtitle={t("overviewSwitchboardSubtitle")}
         icon="layers"
         right={
           <View class="flex-row items-center gap-1.5">

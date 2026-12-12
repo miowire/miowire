@@ -71,7 +71,7 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
   await app.type("label:程序路径或通配符", "C:\\Tools\\demo.exe");
   await app.press("添加并配置");
 
-  await app.waitFor("包含子进程（进程树继承）");
+  await app.waitFor("包含子进程");
   await app.scroll("id:app-detail-scroll", 260);
   const appBefore = app.layout("text:下载限速 (Inbound)");
   expect(appBefore).not.toBeNull();
@@ -387,7 +387,7 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
       await app.press("AI 代理与 Skill");
       await app.waitFor("label:查看 API 请求历史");
       await app.press("label:查看 API 请求历史");
-      await app.waitFor("记录最近 100 条本机 AI HTTP 请求与耗时；敏感凭据字段已自动脱敏");
+      await app.waitFor("单条详情上限 16 KB");
       await app.waitFor("create_pipe");
       await app.waitFor("update_pipe");
       await app.waitFor("HTTP 200");

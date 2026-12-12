@@ -292,12 +292,9 @@ export function AppShell() {
             <View class="w-[30px] h-[30px] rounded-[9px] overflow-hidden shadow-[0_2px_6px_rgba(0,0,0,0.16)] shrink-0">
               <MioPipeEmblem size={30} />
             </View>
-            <View class="flex-col min-w-0">
+            <View class="flex-col min-w-0 justify-center">
               <Text class="text-[14.5px] font-bold tracking-[-0.02em] text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
                 MioPipe
-              </Text>
-              <Text class="text-[10.5px] text-[#5C5C62] dark:text-[#8E8E93] truncate">
-                {t("brandSubtitle")}
               </Text>
             </View>
           </View>

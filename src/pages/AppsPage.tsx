@@ -275,14 +275,9 @@ export function AppsPage() {
             <View class="flex-row items-center justify-between gap-2">
               <View class="flex-row items-center gap-2 flex-1 min-w-0">
                 <Icon name="gitBranch" size={14} color={accent().icon} />
-                <View class="min-w-0 flex-1">
-                  <Text class="text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
-                    包含子进程（进程树继承）
-                  </Text>
-                  <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D]">
-                    自动追踪该应用拉起的全部子/孙进程
-                  </Text>
-                </View>
+                <Text class="text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+                  包含子进程
+                </Text>
               </View>
               <UiSwitch
                 checked={app()?.includeChildren ?? false}
@@ -370,7 +365,6 @@ export function AppsPage() {
         {/* Card 2: Unified Bound Pipe / Jump or Custom Parameters */}
         <AppleCard
           title="控流策略"
-          subtitle="绑定管道将实时联动其限速与弱网参数，点击可跳转编辑；也可切换为独立自定义"
           icon="sliders"
           iconColor={accent().icon}
           right={

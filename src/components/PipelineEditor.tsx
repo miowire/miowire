@@ -5,6 +5,7 @@ import {
   TABULAR_NUMS_STYLE,
   UiBadge,
   UiButton,
+  UiHelpPopover,
   UiNumberInput,
   UiSelect,
   UiSeparator,
@@ -512,13 +513,14 @@ function InlinePipeFields(props: {
             {showAdvanced() && (
               <View class="px-3 pb-3 pt-2 flex-col gap-2.5 border-t border-black/[0.05] dark:border-white/[0.06]">
                 <View class="flex-row items-center justify-between gap-2">
-                  <View class="flex-1 min-w-0">
+                  <View class="flex-row items-center gap-1.5 flex-1 min-w-0">
                     <Text class="text-[12px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
-                      突发丢包 (Gilbert-Elliott 两态模型)
+                      突发丢包
                     </Text>
-                    <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D]">
-                      模拟真实 Wi-Fi 连续丢包与间歇性卡顿
-                    </Text>
+                    <UiHelpPopover
+                      title="突发丢包 (Gilbert-Elliott)"
+                      content="采用两态马尔可夫模型，模拟真实 Wi-Fi 连续突发丢包与周期性卡顿。"
+                    />
                   </View>
                   <UiSwitch
                     checked={imp().burstLoss.enabled}

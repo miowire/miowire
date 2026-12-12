@@ -7,6 +7,7 @@ import {
   UiButton,
   UiContextMenu,
   UiEmpty,
+  UiHelpPopover,
   UiInput,
   UiMenuItem,
   UiMenuSeparator,
@@ -623,6 +624,18 @@ export function ConnectionsPage() {
         />
 
         <View class="flex-row items-center gap-2 shrink-0">
+          {monitorView() === "apps" && perAppSpeedSource() === "needs_elevation" && (
+            <View class="flex-row items-center gap-1 px-2 h-[28px] rounded-full bg-black/[0.04] dark:bg-white/[0.06]">
+              <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D]">
+                {t("connEtwShortLabel")}
+              </Text>
+              <UiHelpPopover
+                content={t("connEtwHint")}
+                align="end"
+                accessibilityLabel={t("connEtwShortLabel")}
+              />
+            </View>
+          )}
           <UiButton
             size="sm"
             variant={connectionsPaused() ? "primary" : "secondary"}
@@ -682,15 +695,6 @@ export function ConnectionsPage() {
               />
             </View>
           </View>
-
-          {perAppSpeedSource() === "needs_elevation" && (
-            <View class="rounded-[9px] px-3 py-1.5 bg-black/[0.03] dark:bg-white/[0.05] border border-black/[0.05] dark:border-white/[0.07] flex-row items-center gap-2 shrink-0">
-              <Icon name="info" size={13} color={dark() ? "#98989D" : "#5C5C62"} />
-              <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D] flex-1 min-w-0 truncate">
-                {t("connEtwHint")}
-              </Text>
-            </View>
-          )}
 
           <List
             testID="app-traffic-list"

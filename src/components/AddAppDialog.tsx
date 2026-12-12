@@ -282,14 +282,9 @@ export function AddAppDialog(props: {
 
             {(pickedDir() !== null || pathDraft().includes("*")) && (
               <View class="rounded-[10px] bg-black/[0.025] dark:bg-white/[0.04] border border-black/[0.05] dark:border-white/[0.07] px-3 py-2 flex-row items-center justify-between gap-2">
-                <View class="flex-1 min-w-0">
-                  <Text class="text-[12px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
-                    包含子目录 (**\*.exe)
-                  </Text>
-                  <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D] truncate">
-                    开启后会递归匹配所选文件夹及全部子目录下的可执行程序
-                  </Text>
-                </View>
+                <Text class="text-[12px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] flex-1 min-w-0">
+                  包含子目录 (**\*.exe)
+                </Text>
                 <UiSwitch
                   checked={includeSubdirs()}
                   accessibilityLabel="包含子目录"
@@ -298,18 +293,18 @@ export function AddAppDialog(props: {
               </View>
             )}
 
-            <View
-              class="rounded-[10px] px-3 py-2"
-              style={{ backgroundColor: accent().softBg }}
-            >
-              <Text class="text-[11.5px] text-[#1D1D1F] dark:text-[#F5F5F7]">
-                {pathDraft().trim()
-                  ? pathDraft().includes("*") || pathDraft().includes("?")
+            {Boolean(pathDraft().trim()) && (
+              <View
+                class="rounded-[10px] px-3 py-2"
+                style={{ backgroundColor: accent().softBg }}
+              >
+                <Text class="text-[11.5px] text-[#1D1D1F] dark:text-[#F5F5F7]">
+                  {pathDraft().includes("*") || pathDraft().includes("?")
                     ? `匹配方式：通配符规则 · ${pathDraft().trim()}`
-                    : `匹配方式：精确程序路径 · ${pathDraft().trim()}`
-                  : "请通过上方按钮浏览本机文件或文件夹，或直接输入带 * 的路径模板。"}
-              </Text>
-            </View>
+                    : `匹配方式：精确程序路径 · ${pathDraft().trim()}`}
+                </Text>
+              </View>
+            )}
 
             <View class="flex-row justify-end gap-2 pt-2 border-t border-black/[0.06] dark:border-white/[0.08]">
               <UiButton

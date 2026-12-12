@@ -130,6 +130,7 @@ const zhCN = {
   settingsAiRunningAddr: "实际地址：{baseUrl} · 实例 {inst}",
   settingsAiPortRange: "自动端口范围：127.0.0.1:{range}（支持环境变量 MIOPIPE_AI_API_PORT）",
   settingsAiProtocolHint: "支持 /api/ai/health 服务发现、能力自省与 mode=dryRun 预检，不保存外部访问密码",
+  settingsAiActionsLabel: "API 接口工具",
   settingsAiViewHistory: "查看请求历史",
   settingsAiViewHistoryCount: "查看请求历史 ({count})",
   settingsAiCopyUrl: "复制地址",
@@ -202,6 +203,7 @@ const zhCN = {
 
   // ApiHistoryDialog
   historyTitle: "API 请求历史（{count}/100）",
+  historyToolbarLabel: "审计日志",
   historyToolbarDesc: "记录最近 100 条本机 AI HTTP 请求与耗时；敏感凭据字段已自动脱敏",
   historyCopiedInline: "已复制详情",
   historyCopyDetailBtn: "复制详情",
@@ -277,6 +279,7 @@ const zhCN = {
   connAppFilterManaged: "已控流",
   connAppFilterUnmanaged: "未配置",
   connAppSearchPlaceholder: "搜索联网应用名称或 .exe 路径…",
+  connEtwShortLabel: "按应用测速需提权",
   connEtwHint: "单应用实时速率采集需管理员权限（或 M2 后台助手）· 当前按活跃连接实时聚合，右键或右侧可直接加入应用规则",
   connAppEmptyTitle: "当前没有活跃联网应用",
   connAppEmptyDesc: "调整搜索或筛选条件，或等待本机应用建立网络连接。",
@@ -444,6 +447,7 @@ const enUS: Record<TranslationKey, string> = {
   settingsAiRunningAddr: "Listening: {baseUrl} · Instance {inst}",
   settingsAiPortRange: "Port range: 127.0.0.1:{range} (override via MIOPIPE_AI_API_PORT)",
   settingsAiProtocolHint: "Supports /api/ai/health discovery, capability introspection & mode=dryRun preflight",
+  settingsAiActionsLabel: "API Utilities",
   settingsAiViewHistory: "Request History",
   settingsAiViewHistoryCount: "Request History ({count})",
   settingsAiCopyUrl: "Copy URL",
@@ -516,6 +520,7 @@ const enUS: Record<TranslationKey, string> = {
 
   // ApiHistoryDialog
   historyTitle: "API Request History ({count}/100)",
+  historyToolbarLabel: "Audit Log",
   historyToolbarDesc: "Recent 100 local AI HTTP calls and latency; sensitive fields redacted automatically",
   historyCopiedInline: "Copied",
   historyCopyDetailBtn: "Copy Detail",
@@ -591,6 +596,7 @@ const enUS: Record<TranslationKey, string> = {
   connAppFilterManaged: "Managed",
   connAppFilterUnmanaged: "Unmanaged",
   connAppSearchPlaceholder: "Search networked app or .exe path…",
+  connEtwShortLabel: "Elevation needed for per-app rate",
   connEtwHint: "Per-app live speed requires Administrator privilege (or M2 helper) · Apps are aggregated by sockets; right-click to add rules",
   connAppEmptyTitle: "No active networked apps",
   connAppEmptyDesc: "Adjust filters or wait for local applications to open network connections.",

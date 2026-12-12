@@ -9,6 +9,7 @@ import {
   UiButton,
   UiDialog,
   UiEmpty,
+  UiHelpPopover,
   UiInput,
   UiSelect,
   UiSwitch,
@@ -261,7 +262,6 @@ export function RulesPage() {
         {/* Card 1: Metadata & Conflict Mode */}
         <AppleCard
           title={`规则 #${r()?.priority ?? 1} 属性`}
-          subtitle="规则层优先级高于下方单应用与绑定管道"
           icon="filter"
           iconColor={dark() ? "#FF9F0A" : "#C96400"}
           right={
@@ -313,50 +313,48 @@ export function RulesPage() {
             </View>
           }
         >
-          <View class="flex-col gap-3">
-            <View class="flex-row items-end gap-3.5 flex-wrap">
-              <View class="flex-1 min-w-[200px] gap-1.5">
-                <Text class="text-[12px] font-medium text-[#515156] dark:text-[#98989D]">
-                  规则名称
-                </Text>
-                <UiInput
-                  value={r()?.name ?? ""}
-                  onChange={(v) => {
-                    const rid = id();
-                    if (rid) updateFilterRule(rid, (prev) => ({ ...prev, name: v }));
-                  }}
-                />
-              </View>
+          <View class="flex-row items-end gap-3.5 flex-wrap">
+            <View class="flex-1 min-w-[200px] gap-1.5">
+              <Text class="text-[12px] font-medium text-[#515156] dark:text-[#98989D]">
+                规则名称
+              </Text>
+              <UiInput
+                value={r()?.name ?? ""}
+                onChange={(v) => {
+                  const rid = id();
+                  if (rid) updateFilterRule(rid, (prev) => ({ ...prev, name: v }));
+                }}
+              />
+            </View>
 
-              <View class="w-[260px] shrink-0 gap-1.5">
+            <View class="w-[260px] shrink-0 gap-1.5">
+              <View class="flex-row items-center gap-1.5">
                 <Text class="text-[12px] font-medium text-[#515156] dark:text-[#98989D]">
                   冲突处理策略
                 </Text>
-                <AppleSegmented<RuleConflictMode>
-                  size="sm"
-                  value={r()?.conflictMode ?? "override"}
-                  options={[
-                    { value: "override", label: "覆盖下方 (Override)" },
-                    { value: "stack", label: "叠加 (Stack)" },
-                  ]}
-                  onChange={(mode) => {
-                    const rid = id();
-                    if (rid) {
-                      updateFilterRule(rid, (prev) => ({
-                        ...prev,
-                        conflictMode: mode,
-                      }));
-                    }
-                  }}
+                <UiHelpPopover
+                  title="冲突处理策略"
+                  content={"覆盖 (Override)：命中后直接按此规则的管道生效，不再叠加下方应用/管道规则。\n叠加 (Stack)：与下方命中的应用/管道规则叠加计算限速、延迟与丢包。"}
                 />
               </View>
+              <AppleSegmented<RuleConflictMode>
+                size="sm"
+                value={r()?.conflictMode ?? "override"}
+                options={[
+                  { value: "override", label: "覆盖下方 (Override)" },
+                  { value: "stack", label: "叠加 (Stack)" },
+                ]}
+                onChange={(mode) => {
+                  const rid = id();
+                  if (rid) {
+                    updateFilterRule(rid, (prev) => ({
+                      ...prev,
+                      conflictMode: mode,
+                    }));
+                  }
+                }}
+              />
             </View>
-
-            <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D]">
-              {r()?.conflictMode === "override"
-                ? "覆盖模式：命中此规则后直接按此规则的管道生效，不再叠加下方的单应用/管道规则（适合内网豁免或独立限速）。"
-                : "叠加模式：将此规则的限速与延迟/丢包，与下方的单应用/管道规则叠加计算。"}
-            </Text>
           </View>
         </AppleCard>
 
@@ -390,7 +388,6 @@ export function RulesPage() {
         {/* Card 3: Bound Pipe Jump or Custom Parameters */}
         <AppleCard
           title="控流策略"
-          subtitle={`当前摘要：${resolvedSummary()}`}
           icon="sliders"
           iconColor={accent().icon}
           right={

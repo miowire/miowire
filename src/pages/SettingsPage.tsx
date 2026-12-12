@@ -7,6 +7,7 @@ import {
   TABULAR_NUMS_STYLE,
   UiBadge,
   UiButton,
+  UiHelpPopover,
   UiNumberInput,
   UiSwitch,
   confirmDestructiveAction,
@@ -109,9 +110,6 @@ export function SettingsPage() {
               <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
                 {t("settingsLanguageTitle")}
               </Text>
-              <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D]">
-                {t("settingsLanguageDesc")}
-              </Text>
             </View>
             <AppleSegmented<LanguageCode>
               size="sm"
@@ -130,9 +128,6 @@ export function SettingsPage() {
               <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
                 {t("settingsThemeTitle")}
               </Text>
-              <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D]">
-                {t("settingsThemeDesc")}
-              </Text>
             </View>
             <AppleSegmented<ThemeAppearance>
               size="sm"
@@ -149,11 +144,8 @@ export function SettingsPage() {
 
           <View class="flex-row items-center justify-between gap-4 pt-2.5 border-t border-black/[0.05] dark:border-white/[0.06]">
             <View class="min-w-0 flex-1">
-              <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+              <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
                 {t("settingsBackdropTitle")}
-              </Text>
-              <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D]">
-                {t("settingsBackdropDesc")}
               </Text>
             </View>
             <AppleSegmented<WindowBackdrop>
@@ -173,9 +165,6 @@ export function SettingsPage() {
             <View class="min-w-0 flex-1">
               <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
                 {t("settingsAccentTitle")}
-              </Text>
-              <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D]">
-                {t("settingsAccentDesc")}
               </Text>
             </View>
             <View class="flex-row items-center gap-2.5 shrink-0">
@@ -208,11 +197,8 @@ export function SettingsPage() {
 
           <View class="flex-row items-center justify-between gap-4 pt-2.5 border-t border-black/[0.05] dark:border-white/[0.06]">
             <View class="min-w-0 flex-1">
-              <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+              <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
                 {t("settingsTrayTitle")}
-              </Text>
-              <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D]">
-                {t("settingsTrayDesc")}
               </Text>
             </View>
             <UiSwitch
@@ -229,7 +215,6 @@ export function SettingsPage() {
       {activeSection() === "ai" && (
       <AppleCard
         title={t("settingsAiTitle")}
-        subtitle={t("settingsAiSubtitle")}
         icon="zap"
         iconColor={dark() ? "#0A84FF" : "#007AFF"}
         right={
@@ -278,12 +263,8 @@ export function SettingsPage() {
             </View>
           )}
 
-          <View class="flex-row items-center justify-between gap-4 pt-2 border-t border-black/[0.05] dark:border-white/[0.06]">
-            <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D] flex-1 min-w-0 truncate">
-              {t("settingsAiProtocolHint")}
-            </Text>
-            <View class="flex-row items-center gap-2 shrink-0">
-              <UiButton
+          <View class="flex-row items-center justify-end gap-2 pt-2 border-t border-black/[0.05] dark:border-white/[0.06]">
+            <UiButton
                 size="sm"
                 variant="secondary"
                 icon="clock"
@@ -307,21 +288,17 @@ export function SettingsPage() {
                   void copyAgentBaseUrl();
                 }}
               />
-            </View>
           </View>
 
           <View class="rounded-[11px] bg-black/[0.025] dark:bg-white/[0.04] border border-black/[0.05] dark:border-white/[0.07] p-3 flex-col gap-2">
             <View class="flex-row items-center justify-between gap-3">
               <View class="min-w-0 flex-1 flex-col gap-0.5">
-                <View class="flex-row items-center gap-2">
+                <View class="flex-row items-center gap-1.5">
                   <Text class="text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
                     {t("settingsSkillHeader")}
                   </Text>
                   <UiBadge label={skillBadge().label} tone={skillBadge().tone} />
                 </View>
-                <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D] truncate">
-                  {skillStatusMessage()}
-                </Text>
                 <Text
                   style={TABULAR_NUMS_STYLE}
                   class="text-[11px] text-[#5C5C62] dark:text-[#8E8E93] truncate"
@@ -389,7 +366,6 @@ export function SettingsPage() {
       <View class="flex-col gap-3">
       <AppleCard
         title={t("settingsDriverTitle")}
-        subtitle={t("settingsDriverSubtitle")}
         icon="shield"
         iconColor={dark() ? "#30D158" : "#248A3D"}
         right={
@@ -407,13 +383,11 @@ export function SettingsPage() {
       >
         <View class="flex-col gap-3">
           <View class="rounded-[11px] bg-black/[0.025] dark:bg-white/[0.04] border border-black/[0.05] dark:border-white/[0.07] p-3 flex-row items-center justify-between gap-3">
-            <View class="min-w-0 flex-1 gap-0.5">
-              <Text class="text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+            <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+              <Text class="text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
                 {t("settingsHelperTitle")}
               </Text>
-              <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D]">
-                {t("settingsHelperDesc")}
-              </Text>
+              <UiHelpPopover content={t("settingsHelperDesc")} title={t("settingsHelperTitle")} />
             </View>
             <View class="flex-row items-center gap-1.5 shrink-0">
               {!drv().active && !drv().isElevated && (
@@ -467,9 +441,6 @@ export function SettingsPage() {
                     tone={drv().active ? "success" : "neutral"}
                   />
                 </View>
-                <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D]">
-                  {t("settingsWinDivertDesc")}
-                </Text>
                 <Text
                   class="text-[11px] text-[#5C5C62] dark:text-[#8E8E93] mt-0.5 truncate"
                   style={TABULAR_NUMS_STYLE}
@@ -555,18 +526,14 @@ export function SettingsPage() {
       {/* Section 4: Fail-Safe & Engine Defaults */}
       <AppleCard
         title={t("settingsFailSafeTitle")}
-        subtitle={t("settingsFailSafeSubtitle")}
         icon="shieldAlert"
         iconColor={dark() ? "#FF9F0A" : "#C96400"}
       >
         <View class="flex-col gap-3">
           <View class="flex-row items-center justify-between gap-4">
             <View class="min-w-0 flex-1">
-              <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+              <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
                 {t("settingsConflictTitle")}
-              </Text>
-              <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D]">
-                {t("settingsConflictDesc")}
               </Text>
             </View>
             <AppleSegmented<RuleConflictMode>
@@ -582,13 +549,11 @@ export function SettingsPage() {
           </View>
 
           <View class="flex-row items-center justify-between gap-4 pt-2.5 border-t border-black/[0.05] dark:border-white/[0.06]">
-            <View class="min-w-0 flex-1">
-              <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+            <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+              <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
                 {t("settingsQueueTitle")}
               </Text>
-              <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D]">
-                {t("settingsQueueDesc")}
-              </Text>
+              <UiHelpPopover content={t("settingsQueueDesc")} title={t("settingsQueueTitle")} />
             </View>
             <UiNumberInput
               value={prefs().maxQueueMb}
@@ -606,11 +571,8 @@ export function SettingsPage() {
 
           <View class="flex-row items-center justify-between gap-4 pt-2.5 border-t border-black/[0.05] dark:border-white/[0.06]">
             <View class="min-w-0 flex-1">
-              <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+              <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
                 {t("settingsConfirmDangerousTitle")}
-              </Text>
-              <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D]">
-                {t("settingsConfirmDangerousDesc")}
               </Text>
             </View>
             <UiSwitch

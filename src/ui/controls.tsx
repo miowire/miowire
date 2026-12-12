@@ -20,6 +20,7 @@ import {
   Menu,
   MenuItem,
   MenuSeparator,
+  Popover,
   Select,
   Slider,
   Submenu,
@@ -92,9 +93,53 @@ export function UiPageTransition(props: { keyId: () => string; children: JSX.Ele
   );
 }
 
+export function UiHelpPopover(props: {
+  content: string;
+  title?: string;
+  accessibilityLabel?: string;
+  placement?: "top" | "bottom" | "left" | "right";
+  align?: "start" | "center" | "end";
+}) {
+  const dark = () => isDark();
+
+  return (
+    <Popover
+      placement={props.placement ?? "bottom"}
+      align={props.align ?? "start"}
+      offset={6}
+      popupClass={`${POPUP_SURFACE_CLASS} w-[268px] max-w-[288px] p-3 ${POPUP_TRANSITION_CLASS}`}
+      {...POPUP_MOTION_PROPS}
+      trigger={
+        <View
+          role="button"
+          accessible
+          accessibilityLabel={props.accessibilityLabel ?? props.title ?? "查看说明"}
+          class="w-[18px] h-[18px] rounded-full items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.10] active:scale-[0.94] transition-all duration-150 shrink-0"
+        >
+          <Icon name="info" size={12.5} color={dark() ? "#8E8E93" : "#6E6E73"} />
+        </View>
+      }
+    >
+      <View class="flex-col gap-1">
+        {Boolean(props.title) && (
+          <Text class="text-[12px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+            {props.title}
+          </Text>
+        )}
+        <Text class="text-[11.5px] leading-[17px] text-[#3A3A3C] dark:text-[#D1D1D6]">
+          {props.content}
+        </Text>
+      </View>
+    </Popover>
+  );
+}
+
+export const AppleHelpPopover = UiHelpPopover;
+
 export function AppleCard(props: {
   title?: string;
   subtitle?: string;
+  help?: string;
   icon?: IconName;
   iconColor?: string;
   right?: JSX.Element;
@@ -122,12 +167,17 @@ export function AppleCard(props: {
             )}
             <View class="min-w-0 flex-1">
               {props.title && (
-                <Text
-                  role="header"
-                  class="text-[13px] font-semibold tracking-[-0.01em] text-[#1D1D1F] dark:text-[#F5F5F7] truncate"
-                >
-                  {props.title}
-                </Text>
+                <View class="flex-row items-center gap-1.5 min-w-0">
+                  <Text
+                    role="header"
+                    class="text-[13px] font-semibold tracking-[-0.01em] text-[#1D1D1F] dark:text-[#F5F5F7] truncate"
+                  >
+                    {props.title}
+                  </Text>
+                  {Boolean(props.help) && (
+                    <UiHelpPopover content={props.help!} title={props.title} />
+                  )}
+                </View>
               )}
               {Boolean(props.subtitle) && (
                 <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D] truncate">

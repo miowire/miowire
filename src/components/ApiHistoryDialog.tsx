@@ -106,11 +106,7 @@ export function ApiHistoryDialog(props: {
     >
       <View class="flex-col gap-3">
         {/* Toolbar */}
-        <View class="flex-row items-center justify-between gap-3">
-          <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D] flex-1 min-w-0 truncate">
-            {t("historyToolbarDesc")}
-          </Text>
-          <View class="flex-row items-center gap-2 shrink-0">
+        <View class="flex-row items-center justify-end gap-2">
             {Boolean(copyFeedback()) && (
               <Text class="text-[11.5px] font-medium text-[#248A3D] dark:text-[#30D158] shrink-0">
                 {copyFeedback()}
@@ -169,7 +165,6 @@ export function ApiHistoryDialog(props: {
                 }
               }}
             />
-          </View>
         </View>
 
         {/* Master-Detail Container */}

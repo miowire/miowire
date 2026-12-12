@@ -9,6 +9,7 @@ import {
   UiButton,
   UiDialog,
   UiEmpty,
+  UiHelpPopover,
   UiInput,
   UiSwitch,
   confirmDestructiveAction,
@@ -246,7 +247,6 @@ export function PipesPage() {
         {/* Card 1: Basic Info & Bandwidth Aggregation */}
         <AppleCard
           title="管道基本属性"
-          subtitle="修改参数后，所有未自定义覆写的绑定应用与规则立即同步生效"
           icon="sliders"
           iconColor={roleColorHex(p()?.colorRole ?? "primary")}
           right={
@@ -356,15 +356,14 @@ export function PipesPage() {
             </View>
 
             <View class="flex-row items-center justify-between gap-3 flex-wrap pt-2 border-t border-black/[0.05] dark:border-white/[0.06]">
-              <View class="flex-1 min-w-[200px] gap-0.5">
+              <View class="flex-row items-center gap-1.5 flex-1 min-w-[200px]">
                 <Text class="text-[12px] font-medium text-[#515156] dark:text-[#98989D]">
                   多成员带宽聚合模式
                 </Text>
-                <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D] truncate">
-                  {p()?.bandwidthMode === "shared"
-                    ? "全管道共享总带宽：所有绑定成员共同竞争且不突破此管道总上限。"
-                    : "成员独立套用：作为公共模板下发给未单独覆写的成员，互不挤占。"}
-                </Text>
+                <UiHelpPopover
+                  title="多成员带宽聚合模式"
+                  content={"成员各自独立：作为模板下发给每个成员，互不挤占带宽。\n共享总上限：所有绑定成员共同竞争此管道的总带宽上限。"}
+                />
               </View>
               <AppleSegmented<GroupBandwidthMode>
                 size="sm"
@@ -402,7 +401,6 @@ export function PipesPage() {
         {/* Card 3: Bound Apps & Rules */}
         <AppleCard
           title="已挂载此管道的成员"
-          subtitle="点击成员可跳转至对应应用或规则详情页"
           icon="layers"
           right={
             <UiButton
