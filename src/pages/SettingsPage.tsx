@@ -45,10 +45,30 @@ import {
   setAgentApiEnabled,
   uninstallAgentSkillTarget,
 } from "../store/agentApiBridge";
+import {
+  activeUpdateSource,
+  availableUpdate,
+  cancelUpdateDownloadAction,
+  checkAppUpdateAction,
+  downloadAppUpdateAction,
+  getCurrentAppVersion,
+  installAndRestartUpdateAction,
+  installOnQuitUpdateAction,
+  openManualUpdateUrlAction,
+  updateError,
+  updatePhase,
+  updateProgress,
+} from "../store/updaterStore";
 import { ApiHistoryDialog } from "../components/ApiHistoryDialog";
 import { t } from "../i18n";
 import type { SkillTargetStatus } from "miopipe-native";
-import type { LanguageCode, RuleConflictMode, ThemeAppearance, WindowBackdrop } from "../types/miopipe";
+import type {
+  LanguageCode,
+  RuleConflictMode,
+  ThemeAppearance,
+  UpdateMirrorId,
+  WindowBackdrop,
+} from "../types/miopipe";
 
 type SettingsCategory = "general" | "engine" | "ai" | "data";
 
@@ -136,8 +156,9 @@ export function SettingsPage() {
       </View>
 
       <Scroll class="flex-1 min-h-0" contentClass="p-3.5 flex-col gap-3 pb-8">
-      {/* Section 1: Appearance & Material + Language */}
+      {/* Section 1: Appearance & Material + Language + Software Update */}
       {activeSection() === "general" && (
+      <View class="flex-col gap-3">
       <AppleCard title={t("settingsAppearanceTitle")} icon="sliders">
         <View class="flex-col gap-3">
           <View class="flex-row items-center justify-between gap-4">
@@ -244,6 +265,156 @@ export function SettingsPage() {
           </View>
         </View>
       </AppleCard>
+
+      <AppleCard
+        title={t("settingsUpdateTitle")}
+        icon="rotateCcw"
+        iconColor={dark() ? "#0A84FF" : "#007AFF"}
+        right={<UiBadge label={`v${getCurrentAppVersion()}`} tone="neutral" />}
+      >
+        <View class="flex-col gap-3">
+          <View class="flex-row items-center justify-between gap-4 flex-wrap">
+            <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+              <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                {t("settingsUpdateMirrorLabel")}
+              </Text>
+              <UiHelpPopover
+                content={t("settingsUpdateMirrorHint")}
+                title={t("settingsUpdateTitle")}
+              />
+            </View>
+            <AppleSegmented<UpdateMirrorId>
+              size="sm"
+              class="w-[264px]"
+              accessibilityLabel="下载加速源"
+              value={prefs().updateMirror ?? "ghproxy"}
+              options={[
+                { value: "ghproxy", label: t("settingsUpdateMirrorGhProxy") },
+                { value: "official", label: t("settingsUpdateMirrorOfficial") },
+              ]}
+              onChange={(updateMirror) => updatePreferences({ updateMirror })}
+            />
+          </View>
+
+          <View class="flex-row items-center justify-between gap-3 pt-2.5 border-t border-black/[0.05] dark:border-white/[0.06] flex-wrap">
+            <View class="min-w-[180px] flex-1 flex-col gap-0.5">
+              <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+                {(() => {
+                  const phase = updatePhase();
+                  const upd = availableUpdate();
+                  const prog = updateProgress();
+                  if (phase === "checking") return t("settingsUpdateChecking");
+                  if (phase === "downloading") {
+                    return t("settingsUpdateDownloading", { pct: prog?.pct ?? 0 });
+                  }
+                  if (phase === "ready" && upd) {
+                    return t("settingsUpdateReady", { version: upd.version });
+                  }
+                  if (phase === "installing") return t("settingsUpdateInstalling");
+                  if (phase === "available" && upd) {
+                    return t("settingsUpdateAvailable", { version: upd.version });
+                  }
+                  if (phase === "error") return updateError() ?? "更新检测异常";
+                  return t("settingsUpdateUpToDate");
+                })()}
+              </Text>
+              {activeUpdateSource() && (
+                <Text class="text-[11px] text-[#5C5C62] dark:text-[#8E8E93] truncate">
+                  {activeUpdateSource()}
+                </Text>
+              )}
+            </View>
+
+            <View class="flex-row items-center gap-1.5 shrink-0">
+              {updatePhase() === "downloading" ? (
+                <UiButton
+                  size="sm"
+                  variant="secondary"
+                  icon="x"
+                  label={t("settingsUpdateCancelBtn")}
+                  onPress={cancelUpdateDownloadAction}
+                />
+              ) : updatePhase() === "ready" ? (
+                <>
+                  <UiButton
+                    size="sm"
+                    variant="secondary"
+                    label={t("settingsUpdateInstallQuitBtn")}
+                    onPress={() => {
+                      void installOnQuitUpdateAction();
+                    }}
+                  />
+                  <UiButton
+                    size="sm"
+                    variant="primary"
+                    icon="zap"
+                    label={t("settingsUpdateInstallRestartBtn")}
+                    onPress={() => {
+                      void installAndRestartUpdateAction();
+                    }}
+                  />
+                </>
+              ) : updatePhase() === "available" && availableUpdate() ? (
+                availableUpdate()!.canInstall ? (
+                  <UiButton
+                    size="sm"
+                    variant="primary"
+                    icon="arrowDown"
+                    label={t("settingsUpdateDownloadBtn")}
+                    onPress={() => {
+                      void downloadAppUpdateAction();
+                    }}
+                  />
+                ) : (
+                  <UiButton
+                    size="sm"
+                    variant="primary"
+                    icon="arrowDown"
+                    label={t("settingsUpdateManualDownloadBtn")}
+                    onPress={() => {
+                      void openManualUpdateUrlAction();
+                    }}
+                  />
+                )
+              ) : (
+                <UiButton
+                  size="sm"
+                  variant="secondary"
+                  icon="rotateCcw"
+                  disabled={updatePhase() === "checking" || updatePhase() === "installing"}
+                  label={t("settingsUpdateCheckBtn")}
+                  accessibilityLabel="检查更新"
+                  onPress={() => {
+                    void checkAppUpdateAction();
+                  }}
+                />
+              )}
+            </View>
+          </View>
+
+          {updatePhase() === "downloading" && (
+            <View class="h-[5px] rounded-full bg-black/[0.06] dark:bg-white/[0.10] overflow-hidden">
+              <View
+                class="h-full rounded-full"
+                style={{
+                  width: `${updateProgress()?.pct ?? 0}%`,
+                  backgroundColor: dark() ? "#0A84FF" : "#007AFF",
+                }}
+              />
+            </View>
+          )}
+
+          {Boolean(availableUpdate()?.notes) &&
+            (updatePhase() === "available" || updatePhase() === "ready") && (
+              <View class="rounded-[9px] bg-black/[0.025] dark:bg-white/[0.04] border border-black/[0.05] dark:border-white/[0.07] px-3 py-2">
+                <Text class="text-[11.5px] text-[#515156] dark:text-[#AEAEB2]">
+                  {availableUpdate()!.notes}
+                </Text>
+              </View>
+            )}
+        </View>
+      </AppleCard>
+      </View>
       )}
 
       {/* Section 2: AI Agent Local HTTP API + Multi-Client Thin Skill Installer */}

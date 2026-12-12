@@ -214,6 +214,12 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
 
   // Language switcher + English tabs verification
   await app.press("通用与外观");
+  await app.waitFor("软件更新");
+  await app.waitFor("GhProxy 镜像加速");
+  await app.waitFor("GitHub 官方直连");
+  await app.waitFor("检查更新");
+  await app.press("GitHub 官方直连");
+  await app.press("GhProxy 镜像加速");
   await app.waitFor("关闭主窗口时最小化到系统托盘");
   await app.press("label:关闭时最小化到托盘");
   await app.press("label:关闭时最小化到托盘");

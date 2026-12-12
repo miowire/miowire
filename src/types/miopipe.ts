@@ -9,6 +9,7 @@ export type LanguageCode = "zh-CN" | "en-US";
 export type AccentPresetId = "blue" | "graphite" | "purple" | "orange" | "green";
 export type ThemeAppearance = "system" | "light" | "dark";
 export type WindowBackdrop = "auto" | "mica" | "acrylic" | "none";
+export type UpdateMirrorId = "ghproxy" | "official";
 
 export interface BurstLossSpec {
   enabled: boolean;
@@ -264,6 +265,7 @@ export interface AppPreferences {
   appearance: ThemeAppearance;
   accentColor: AccentPresetId;
   windowBackdrop: WindowBackdrop;
+  updateMirror: UpdateMirrorId;
   minimizeToTray: boolean;
   bypassLan: boolean;
   bypassLoopback: boolean;

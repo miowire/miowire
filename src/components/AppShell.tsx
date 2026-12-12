@@ -31,6 +31,11 @@ import {
 } from "../ui";
 import { formatCountdown, formatSpeed } from "../store/ruleEngine";
 import {
+  availableUpdate,
+  scheduleStartupUpdateCheck,
+  updatePhase,
+} from "../store/updaterStore";
+import {
   activeTab,
   apps,
   connections,
@@ -52,6 +57,7 @@ import {
   selectedPipeId,
   selectedRuleId,
   setGlobalCountdown,
+  settingsActiveSection,
   systemLiveDownBps,
   systemLiveUpBps,
   toasts,
@@ -138,6 +144,7 @@ export function AppShell() {
   const hasNativeBackdrop = () => preferences().windowBackdrop !== "none";
   const dark = () => isDark();
   const accent = () => useAccentPalette();
+  scheduleStartupUpdateCheck();
 
   const totalDownBps = () => systemLiveDownBps();
   const totalUpBps = () => systemLiveUpBps();
@@ -358,6 +365,27 @@ export function AppShell() {
           </View>
 
           {/* Bottom Pinned Live Throughput + Unified Bypass Control Card */}
+          {(updatePhase() === "available" || updatePhase() === "ready") && availableUpdate() && (
+            <View
+              role="button"
+              accessible
+              accessibilityLabel="发现新版本，前往软件更新"
+              onPress={() => {
+                settingsActiveSection.set("general");
+                navigateTab("settings");
+              }}
+              class="mt-1.5 rounded-[10px] px-2.5 py-1.5 bg-[#007AFF]/12 hover:bg-[#007AFF]/18 dark:bg-[#0A84FF]/18 border border-[#007AFF]/25 flex-row items-center justify-between gap-1.5 shrink-0"
+            >
+              <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+                <Icon name="arrowDown" size={11.5} color={dark() ? "#0A84FF" : "#007AFF"} />
+                <Text class="text-[11px] font-semibold text-[#007AFF] dark:text-[#64D2FF] truncate">
+                  {t("settingsUpdateSidebarBadge", { version: availableUpdate()!.version })}
+                </Text>
+              </View>
+              <Icon name="chevronRight" size={11} color={dark() ? "#64D2FF" : "#007AFF"} />
+            </View>
+          )}
+
           <View class={`mt-2 rounded-[12px] p-2.5 ${cardSurfaceClass()} flex-col gap-2 shrink-0`}>
             <View class="flex-row items-center justify-between gap-1.5">
               <Text

@@ -17,9 +17,17 @@
     "application": true,
     "clipboard": true,
     "picker": true,
+    "openUrl": {
+      "schemes": ["https"]
+    },
     "fs": {
       "read": ["${dataDir}", "${homeDir}"],
       "write": ["${dataDir}"]
     }
+  },
+  "updater": {
+    "source": "runtime",
+    "url": "https://github.com/821869798/miopipe/releases/latest/download/latest.json",
+    "publicKey": "+h/VsvFrOWJUBmrlufpJEZzrR6eL7g26UKDkiXxeTY0="
   }
 }

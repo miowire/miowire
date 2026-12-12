@@ -91,20 +91,50 @@ jobs:
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist
           nsh package --target windows --app-version "${{ steps.meta.outputs.version }}" -o dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item -Force "bin\WinDivert.dll", "bin\WinDivert64.sys", "bin\miopipe-daemon.exe" -Destination "dist\MioPipe\"
-          foreach ($req in @("dist\MioPipe\MioPipe.exe", "dist\MioPipe\miopipe-daemon.exe", "dist\MioPipe\WinDivert.dll", "dist\MioPipe\WinDivert64.sys", "dist\MioPipe\nsh\icon.ico")) {
+          $binDir = "dist\MioPipe\bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Copy-Item -Force "bin\WinDivert.dll", "bin\WinDivert64.sys", "bin\miopipe-daemon.exe" -Destination $binDir
+          $rootExes = @(Get-ChildItem -File "dist\MioPipe\*.exe" | Select-Object -ExpandProperty Name)
+          if ($rootExes.Count -ne 1 -or $rootExes[0] -ne "MioPipe.exe") {
+            throw "Expected only MioPipe.exe at bundle root, found: $($rootExes -join ', ')"
+          }
+          foreach ($req in @("dist\MioPipe\MioPipe.exe", "dist\MioPipe\bin\miopipe-daemon.exe", "dist\MioPipe\bin\WinDivert.dll", "dist\MioPipe\bin\WinDivert64.sys", "dist\MioPipe\nsh\icon.ico")) {
             if (-not (Test-Path $req)) { throw "Missing required runtime asset: $req" }
           }
-          $sig = (Get-AuthenticodeSignature "dist\MioPipe\WinDivert64.sys").Status
+          $sig = (Get-AuthenticodeSignature "dist\MioPipe\bin\WinDivert64.sys").Status
           if ($sig -ne "Valid") { throw "Unexpected WinDivert64.sys signature status: $sig" }
 
-      - name: Create Portable ZIP (uses global AppData / ~/.miopipe)
+      - name: Create Portable ZIP & Updater Archive (uses global AppData / ~/.miopipe)
         run: |
           $ver = "${{ steps.meta.outputs.version }}"
           New-Item -ItemType Directory -Force -Path "release" | Out-Null
-          $zipPath = "release\MioPipe-$ver-windows-x64-portable.zip"
+          $zipPath = "release\MioPipe-$ver-windows-x86_64.zip"
           Compress-Archive -Path "dist\MioPipe" -DestinationPath $zipPath -CompressionLevel Optimal -Force
           Get-Item $zipPath | Format-List FullName, Length
+
+      - name: Generate signed NSH updater manifest (latest.json + latest.json.sig)
+        env:
+          NSH_UPDATER_PRIVATE_KEY: ${{ secrets.NSH_UPDATER_PRIVATE_KEY }}
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $keyRaw = $env:NSH_UPDATER_PRIVATE_KEY
+          if (-not $keyRaw -or -not $keyRaw.Trim()) {
+            throw "Missing repository secret NSH_UPDATER_PRIVATE_KEY"
+          }
+          $keyFile = Join-Path $env:RUNNER_TEMP "miopipe-updater.secret"
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          try {
+            $keyRaw.Trim() | Out-File -FilePath $keyFile -Encoding ascii -NoNewline
+            "MioPipe v$ver (Windows x64)" | Out-File -FilePath $notesFile -Encoding utf8
+            nsh update-manifest "release\MioPipe-$ver-windows-x86_64.zip" --entry . --key $keyFile --notes $notesFile -o release
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $keyFile, $notesFile
+          }
+          if (-not (Test-Path "release\latest.json") -or -not (Test-Path "release\latest.json.sig")) {
+            throw "nsh update-manifest did not emit latest.json and latest.json.sig"
+          }
+          Get-Content "release\latest.json"
 
       - name: Build Inno Setup installer & SHA256SUMS
         run: |
@@ -131,7 +161,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $setup = Get-Item "release\MioPipe-$ver-windows-x64-setup.exe"
-          $zip = Get-Item "release\MioPipe-$ver-windows-x64-portable.zip"
+          $zip = Get-Item "release\MioPipe-$ver-windows-x86_64.zip"
           @($setup, $zip) | ForEach-Object {
             $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"
@@ -147,5 +177,7 @@ jobs:
           generate_release_notes: true
           files: |
             release/MioPipe-*-windows-x64-setup.exe
-            release/MioPipe-*-windows-x64-portable.zip
+            release/MioPipe-*-windows-x86_64.zip
+            release/latest.json
+            release/latest.json.sig
             release/SHA256SUMS.txt

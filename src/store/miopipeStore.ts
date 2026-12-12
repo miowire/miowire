@@ -394,6 +394,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   appearance: "system",
   accentColor: "blue",
   windowBackdrop: "mica",
+  updateMirror: "ghproxy",
   minimizeToTray: true,
   bypassLan: false,
   bypassLoopback: true,
@@ -505,6 +506,10 @@ function applyImportedSnapshot(rawObj: unknown): { ok: boolean; message: string 
       rawPrefs.language === "en-US" || rawPrefs.language === "zh-CN"
         ? rawPrefs.language
         : DEFAULT_PREFERENCES.language;
+    const updateMirror =
+      rawPrefs.updateMirror === "official" || rawPrefs.updateMirror === "ghproxy"
+        ? rawPrefs.updateMirror
+        : DEFAULT_PREFERENCES.updateMirror;
     const hasLoopbackPref = typeof rawPrefs.bypassLoopback === "boolean";
     const nextPrefs: AppPreferences = {
       ...DEFAULT_PREFERENCES,
@@ -512,6 +517,7 @@ function applyImportedSnapshot(rawObj: unknown): { ok: boolean; message: string 
       // Migrate legacy snapshots created before bypassLoopback existed so LAN shaping works out of the box
       bypassLan: hasLoopbackPref ? Boolean(rawPrefs.bypassLan ?? false) : false,
       bypassLoopback: hasLoopbackPref ? Boolean(rawPrefs.bypassLoopback) : true,
+      updateMirror,
       language: lang,
       maxQueueMb:
         typeof rawPrefs.maxQueueMb === "number" && Number.isFinite(rawPrefs.maxQueueMb)
