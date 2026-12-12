@@ -15,6 +15,7 @@ import {
   type DataTableContextMenu,
   type DataTableRef,
   type DataTableSort,
+  isDark,
   useAccentPalette,
 } from "../ui";
 import { RuleTraceDrawer } from "../components/RuleTraceDrawer";
@@ -32,6 +33,9 @@ import {
   connections,
   connectionsPaused,
   createFilterRule,
+  driverBusy,
+  driverStatus,
+  elevateAndStartDriverAction,
   engineRunning,
   globalBypass,
   inspectedConnectionId,
@@ -117,6 +121,9 @@ export function ConnectionsPage() {
   let socketTableRef: DataTableRef | null = null;
 
   const accent = () => useAccentPalette();
+  const ratesUnavailable = () => perAppSpeedSource() === "needs_elevation";
+  const formatRateCell = (bps: number) =>
+    bps > 0 ? formatSpeed(bps) : ratesUnavailable() ? "—" : formatSpeed(0);
 
   const configuredAppIndex = computed(() => {
     const byPath = new Map<string, AppRule>();
@@ -264,8 +271,8 @@ export function ConnectionsPage() {
     filteredSortedApps().map((entry) => ({
       name: entry.name,
       policy: resolveAppPolicy(entry).label,
-      down: formatSpeed(entry.liveDownBps),
-      up: formatSpeed(entry.liveUpBps),
+      down: formatRateCell(entry.liveDownBps),
+      up: formatRateCell(entry.liveUpBps),
       conns: String(entry.connectionCount),
     })),
   );
@@ -365,8 +372,8 @@ export function ConnectionsPage() {
       app: conn.appName,
       remote: socketHostText(conn),
       rule: (traceMap.get(conn.id) ?? FALLBACK_TRACE_RESULT).effectiveLabel,
-      down: formatSpeed(conn.liveDownBps),
-      up: formatSpeed(conn.liveUpBps),
+      down: formatRateCell(conn.liveDownBps),
+      up: formatRateCell(conn.liveUpBps),
     }));
   });
 
@@ -518,7 +525,7 @@ export function ConnectionsPage() {
                 : "text-[#8E8E93] dark:text-[#8E8E93] font-normal"
             }`}
           >
-            {formatSpeed(entry.liveDownBps)}
+            {formatRateCell(entry.liveDownBps)}
           </Text>
         );
       case "up":
@@ -531,7 +538,7 @@ export function ConnectionsPage() {
                 : "text-[#8E8E93] dark:text-[#8E8E93] font-normal"
             }`}
           >
-            {formatSpeed(entry.liveUpBps)}
+            {formatRateCell(entry.liveUpBps)}
           </Text>
         );
       case "conns":
@@ -629,7 +636,7 @@ export function ConnectionsPage() {
                 : "text-[#8E8E93] dark:text-[#8E8E93] font-normal"
             }`}
           >
-            {formatSpeed(conn.liveDownBps)}
+            {formatRateCell(conn.liveDownBps)}
           </Text>
         );
       case "up":
@@ -642,7 +649,7 @@ export function ConnectionsPage() {
                 : "text-[#8E8E93] dark:text-[#8E8E93] font-normal"
             }`}
           >
-            {formatSpeed(conn.liveUpBps)}
+            {formatRateCell(conn.liveUpBps)}
           </Text>
         );
       default:
@@ -847,27 +854,6 @@ export function ConnectionsPage() {
         />
 
         <View class="flex-row items-center gap-2 shrink-0">
-          {perAppSpeedSource() === "needs_elevation" && (
-            <View class="flex-row items-center gap-1 px-2.5 h-[28px] rounded-full bg-[#FF9500]/12 hover:bg-[#FF9500]/20 border border-[#FF9500]/25 transition-colors">
-              <View
-                role="button"
-                accessible
-                accessibilityLabel={t("connEtwShortLabel")}
-                onPress={openEngineSettings}
-                class="flex-row items-center gap-1"
-              >
-                <Icon name="zap" size={11.5} color="#C96400" />
-                <Text class="text-[11px] font-medium text-[#C96400] dark:text-[#FF9F0A]">
-                  {t("connEtwShortLabel")}
-                </Text>
-              </View>
-              <UiHelpPopover
-                content={t("connEtwHint")}
-                align="end"
-                accessibilityLabel="实时测速说明"
-              />
-            </View>
-          )}
           <UiButton
             size="sm"
             variant={connectionsPaused() ? "primary" : "secondary"}
@@ -885,6 +871,45 @@ export function ConnectionsPage() {
           </View>
         </View>
       </View>
+
+      {ratesUnavailable() && (
+        <View
+          testID="conn-elevation-banner"
+          class="rounded-[12px] px-3.5 py-2 bg-[#FF9500]/10 dark:bg-[#FF9F0A]/14 border border-[#FF9500]/28 flex-row items-center justify-between gap-2.5 flex-wrap shrink-0"
+        >
+          <View class="flex-row items-center gap-2 flex-1 min-w-[220px]">
+            <Icon name="shieldAlert" size={15} color={isDark() ? "#FF9F0A" : "#C96400"} />
+            <Text class="text-[12px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
+              {t("connElevationBannerTitle")}
+            </Text>
+            <UiHelpPopover
+              content={t("connEtwHint")}
+              align="end"
+              accessibilityLabel="实时测速说明"
+            />
+          </View>
+          <View class="flex-row items-center gap-1.5 shrink-0">
+            {!driverStatus().isElevated && (
+              <UiButton
+                size="sm"
+                variant="primary"
+                icon="zap"
+                disabled={driverBusy()}
+                label={t("connElevationStartBtn")}
+                onPress={() => {
+                  void elevateAndStartDriverAction();
+                }}
+              />
+            )}
+            <UiButton
+              size="sm"
+              variant="secondary"
+              label={t("connElevationSettingsBtn")}
+              onPress={openEngineSettings}
+            />
+          </View>
+        </View>
+      )}
 
       {monitorView() === "apps" ? (
         <View class="flex-1 flex-col min-h-0 min-w-0 gap-2.5">

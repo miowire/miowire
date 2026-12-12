@@ -23,7 +23,9 @@ import {
   apps,
   connections,
   downloadHistory,
+  driverBusy,
   driverStatus,
+  elevateAndStartDriverAction,
   engineRunning,
   getAppRuntime,
   getPipeLiveSpeed,
@@ -78,22 +80,36 @@ export function OverviewPage() {
           <View class="flex-row items-center gap-2 flex-1 min-w-[240px]">
             <Icon name="shieldAlert" size={16} color={dark() ? "#FF9F0A" : "#C96400"} />
             <Text class="text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
-              {t("overviewM1Title")}
+              {driverStatus().isElevated ? t("overviewM1Title") : t("overviewM1NonAdminTitle")}
             </Text>
           </View>
-          <UiButton
-            size="sm"
-            variant="secondary"
-            label={t("overviewM1Action")}
-            onPress={() => {
-              openEngineSettings();
-              pushToast({
-                title: t("overviewM1ToastTitle"),
-                description: t("overviewM1ToastDesc"),
-                tone: "info",
-              });
-            }}
-          />
+          <View class="flex-row items-center gap-2 shrink-0">
+            {!driverStatus().isElevated && (
+              <UiButton
+                size="sm"
+                variant="primary"
+                icon="zap"
+                disabled={driverBusy()}
+                label={t("overviewElevateNowBtn")}
+                onPress={() => {
+                  void elevateAndStartDriverAction();
+                }}
+              />
+            )}
+            <UiButton
+              size="sm"
+              variant="secondary"
+              label={t("overviewM1Action")}
+              onPress={() => {
+                openEngineSettings();
+                pushToast({
+                  title: t("overviewM1ToastTitle"),
+                  description: t("overviewM1ToastDesc"),
+                  tone: "info",
+                });
+              }}
+            />
+          </View>
         </View>
       )}
 

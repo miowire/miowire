@@ -550,7 +550,9 @@ export function AppShell() {
                     ? t("driverActiveBadge")
                     : helperInstalled()
                       ? t("driverHelperReady")
-                      : t("driverMonitorOnly")}
+                      : driverStatus().isElevated
+                        ? t("driverMonitorOnly")
+                        : t("driverNonAdminMonitor")}
                 </Text>
               </View>
             </View>

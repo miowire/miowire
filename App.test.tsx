@@ -141,6 +141,9 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
   await app.press("label:连接");
   await app.waitFor("按应用汇总");
   await app.waitFor("按连接明细");
+  await app.waitFor("当前为非管理员模式且驱动未启动，暂无法读取单应用与单连接实时网速");
+  await app.waitFor("提权启动");
+  await app.waitFor("免 UAC 设置");
   await app.waitFor("控流策略");
   await app.waitFor("下载速率");
   await app.waitFor("上传速率");
