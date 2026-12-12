@@ -15,6 +15,7 @@ import {
   AlertDialog,
   Checkbox,
   ContextMenu,
+  DataTable,
   Dialog,
   Input,
   Menu,
@@ -25,6 +26,14 @@ import {
   Slider,
   Submenu,
   Switch,
+  type DataTableCell,
+  type DataTableClasses,
+  type DataTableColumn,
+  type DataTableContextMenu,
+  type DataTablePress,
+  type DataTableProps,
+  type DataTableRef,
+  type DataTableSort,
   type SelectItem,
 } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
@@ -363,7 +372,7 @@ export function UiEmpty(props: {
 export function AppleButton(props: {
   label?: string;
   icon?: IconName;
-  variant?: "primary" | "secondary" | "outline" | "ghost" | "destructive";
+  variant?: "primary" | "tinted" | "secondary" | "outline" | "ghost" | "destructive";
   size?: "xs" | "sm" | "md";
   disabled?: boolean;
   onPress?: () => void;
@@ -392,6 +401,8 @@ export function AppleButton(props: {
     switch (variant()) {
       case "primary":
         return "hover:opacity-92 active:opacity-85 border border-white/[0.18] shadow-[0_1px_2px_rgba(0,0,0,0.16)]";
+      case "tinted":
+        return "hover:opacity-88 active:opacity-78 border border-black/[0.04] dark:border-white/[0.08]";
       case "destructive":
         return "bg-white hover:bg-[#FF3B30]/[0.06] border border-[#FF3B30]/25 shadow-[0_1px_1.5px_rgba(0,0,0,0.04)] dark:bg-[#FF453A]/12 dark:hover:bg-[#FF453A]/18 dark:border-[#FF453A]/28";
       case "ghost":
@@ -407,6 +418,8 @@ export function AppleButton(props: {
     switch (variant()) {
       case "primary":
         return "text-white font-semibold";
+      case "tinted":
+        return "font-semibold";
       case "destructive":
         return "text-[#FF3B30] dark:text-[#FF453A] font-semibold";
       default:
@@ -418,6 +431,8 @@ export function AppleButton(props: {
     switch (variant()) {
       case "primary":
         return "#FFFFFF";
+      case "tinted":
+        return accent().icon;
       case "destructive":
         return dark() ? "#FF453A" : "#FF3B30";
       default:
@@ -431,7 +446,13 @@ export function AppleButton(props: {
       accessible
       accessibilityState={props.disabled ? { disabled: true } : undefined}
       accessibilityLabel={props.accessibilityLabel ?? props.label ?? "Button"}
-      style={variant() === "primary" ? { backgroundColor: accent().solid } : undefined}
+      style={
+        variant() === "primary"
+          ? { backgroundColor: accent().solid }
+          : variant() === "tinted"
+            ? { backgroundColor: accent().softBg }
+            : undefined
+      }
       onPress={() => {
         if (!props.disabled) props.onPress?.();
       }}
@@ -442,6 +463,7 @@ export function AppleButton(props: {
       )}
       {Boolean(props.label) && (
         <Text
+          style={variant() === "tinted" ? { color: accent().icon } : undefined}
           class={`${
             size() === "xs" ? "text-[11.5px]" : size() === "sm" ? "text-[12px]" : "text-[13px]"
           } ${labelCls()} truncate`}
@@ -1383,3 +1405,51 @@ export function UiToastStack(props: {
     </View>
   );
 }
+
+export type {
+  DataTableCell,
+  DataTableClasses,
+  DataTableColumn,
+  DataTableContextMenu,
+  DataTablePress,
+  DataTableProps,
+  DataTableRef,
+  DataTableSort,
+};
+
+export function AppleDataTable<T = Record<string, unknown>>(props: DataTableProps<T>) {
+  const defaultClasses: DataTableClasses = {
+    root: `flex-1 min-h-0 rounded-[12px] overflow-hidden ${cardSurfaceClass()}`,
+    header: "bg-black/[0.025] dark:bg-white/[0.04] border-b border-black/[0.07] dark:border-white/[0.09]",
+    headerCell:
+      "px-2.5 text-[11.5px] font-semibold text-[#515156] dark:text-[#98989D] hover:text-[#1D1D1F] dark:hover:text-[#F5F5F7] transition-colors",
+    headerCellSorted: "text-[#1D1D1F] dark:text-[#F5F5F7] bg-black/[0.03] dark:bg-white/[0.05]",
+    sortIndicator: "ml-0.5 opacity-80",
+    sortAscending: "text-[#8E8E93] selected:text-[#007AFF] dark:selected:text-[#0A84FF]",
+    sortDescending: "text-[#8E8E93] selected:text-[#007AFF] dark:selected:text-[#0A84FF]",
+    resizeHandle: "bg-black/[0.06] dark:bg-white/[0.08]",
+    row: "border-b border-black/[0.035] dark:border-white/[0.045] transition-colors",
+    rowOdd: "bg-black/[0.018] dark:bg-white/[0.022]",
+    rowHover: "bg-black/[0.045] dark:bg-white/[0.065]",
+    rowSelected: "bg-[#007AFF]/[0.12] dark:bg-[#0A84FF]/[0.20]",
+    rowActive: "bg-[#007AFF]/[0.09] dark:bg-[#0A84FF]/[0.15]",
+    cell: "px-2.5 text-[12.5px] text-[#1D1D1F] dark:text-[#F5F5F7]",
+    empty: "flex-1 items-center justify-center p-6",
+  };
+
+  return (
+    <DataTable<T>
+      rowHeight={36}
+      headerHeight={32}
+      stripe
+      resizableColumns
+      movableColumns={false}
+      columnSelectable={false}
+      fontSize={12.5}
+      {...props}
+      classes={{ ...defaultClasses, ...(props.classes ?? {}) }}
+    />
+  );
+}
+
+export const UiDataTable = AppleDataTable;

@@ -1,21 +1,20 @@
-import { Clipboard, List, Text, View, computed, signal } from "nsh";
+import { Clipboard, Text, View, computed, signal } from "nsh";
+import { Menu, isAvailable as desktopAvailable, type MenuItem } from "nsh/desktop";
 import {
+  AppleDataTable,
   AppleSegmented,
   Icon,
   TABULAR_NUMS_STYLE,
   UiBadge,
   UiButton,
-  UiContextMenu,
   UiEmpty,
   UiHelpPopover,
   UiInput,
-  UiMenuItem,
-  UiMenuSeparator,
-  UiSelect,
-  UiSubmenu,
-  cardSurfaceClass,
-  isDark,
-  isWinAcrylic,
+  type DataTableCell,
+  type DataTableColumn,
+  type DataTableContextMenu,
+  type DataTableRef,
+  type DataTableSort,
   useAccentPalette,
 } from "../ui";
 import { RuleTraceDrawer } from "../components/RuleTraceDrawer";
@@ -65,23 +64,43 @@ const FALLBACK_TRACE_RESULT: RuleEvaluationResult = {
 };
 
 type MonitorView = "apps" | "sockets";
-type AppSortKey = "down" | "up" | "total" | "conns" | "name";
 type AppFilterMode = "all" | "active" | "managed" | "unmanaged";
 type ConnFilter = "all" | "shaped" | "blocked" | "impaired";
+
+interface AppTableRowData {
+  name: string;
+  policy: string;
+  down: string;
+  up: string;
+  conns: string;
+  action: string;
+}
+
+interface SocketTableRowData {
+  proto: string;
+  app: string;
+  remote: string;
+  rule: string;
+  down: string;
+  up: string;
+}
 
 export function ConnectionsPage() {
   const monitorView = signal<MonitorView>("apps");
 
   // Per-App Traffic Monitor state
   const appSearch = signal("");
-  const appSort = signal<AppSortKey>("down");
+  const appSort = signal<DataTableSort>({ key: "down", direction: "descending" });
   const appFilter = signal<AppFilterMode>("all");
+  const appSelectedRow = signal<number | null>(null);
+  let appTableRef: DataTableRef | null = null;
 
   // Per-Socket detail state
   const filter = signal<ConnFilter>("all");
   const localQuery = signal("");
+  const socketSort = signal<DataTableSort>({ key: "down", direction: "descending" });
+  let socketTableRef: DataTableRef | null = null;
 
-  const dark = () => isDark();
   const accent = () => useAccentPalette();
 
   const configuredAppIndex = computed(() => {
@@ -105,6 +124,30 @@ export function ConnectionsPage() {
       if (byPathHit) return byPathHit;
     }
     return idx.byName.get(entry.name.toLowerCase()) ?? null;
+  };
+
+  const resolveAppPolicy = (
+    entry: AppTrafficSnapshot,
+  ): {
+    configured: AppRule | null;
+    label: string;
+    tone: "destructive" | "primary" | "warning" | "neutral";
+  } => {
+    const cfg = findConfiguredApp(entry);
+    if (!cfg) return { configured: null, label: t("connUnmanagedBadge"), tone: "neutral" };
+    if (!cfg.enabled) return { configured: cfg, label: t("commonDisabled"), tone: "neutral" };
+    const pipeList = pipes();
+    const group = cfg.pipeGroupId ? pipeList.find((p) => p.id === cfg.pipeGroupId) ?? null : null;
+    const resolved = resolveBindingPipe(cfg.binding, pipeList, group);
+    if (!resolved.pipe) return { configured: cfg, label: t("commonUnlimited"), tone: "neutral" };
+    if (resolved.pipe.action === "block") {
+      return { configured: cfg, label: resolved.sourceName, tone: "destructive" };
+    }
+    return {
+      configured: cfg,
+      label: `${resolved.sourceName} · ${formatPipeSummary(resolved.pipe)}`,
+      tone: "primary",
+    };
   };
 
   const quickAddAppRule = (
@@ -146,10 +189,16 @@ export function ConnectionsPage() {
     }
   };
 
+  const openAppSockets = (entry: AppTrafficSnapshot) => {
+    localQuery.set(entry.name);
+    monitorView.set("sockets");
+  };
+
   const filteredSortedApps = computed(() => {
     const q = (appSearch() || searchQuery()).trim().toLowerCase();
     const mode = appFilter();
-    const sortBy = appSort();
+    const sort = appSort();
+    const dir = sort.direction === "ascending" ? 1 : -1;
 
     const filtered = appTrafficList().filter((entry) => {
       if (q && !entry.name.toLowerCase().includes(q) && !entry.exePath.toLowerCase().includes(q)) {
@@ -164,38 +213,48 @@ export function ConnectionsPage() {
 
     const list = [...filtered];
     list.sort((a, b) => {
-      if (sortBy === "down") {
-        return (
-          b.liveDownBps - a.liveDownBps ||
-          b.liveUpBps - a.liveUpBps ||
-          b.connectionCount - a.connectionCount ||
-          a.name.localeCompare(b.name)
-        );
+      let cmp = 0;
+      switch (sort.key) {
+        case "name":
+          cmp = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+          break;
+        case "policy": {
+          const pa = resolveAppPolicy(a).label.toLowerCase();
+          const pb = resolveAppPolicy(b).label.toLowerCase();
+          cmp = pa.localeCompare(pb);
+          break;
+        }
+        case "up":
+          cmp = a.liveUpBps - b.liveUpBps;
+          break;
+        case "conns":
+          cmp = a.connectionCount - b.connectionCount;
+          break;
+        default:
+          cmp = a.liveDownBps - b.liveDownBps;
+          break;
       }
-      if (sortBy === "up") {
-        return (
-          b.liveUpBps - a.liveUpBps ||
-          b.liveDownBps - a.liveDownBps ||
-          b.connectionCount - a.connectionCount ||
-          a.name.localeCompare(b.name)
-        );
-      }
-      if (sortBy === "total") {
-        const ta = a.liveDownBps + a.liveUpBps;
-        const tb = b.liveDownBps + b.liveUpBps;
-        return tb - ta || b.connectionCount - a.connectionCount || a.name.localeCompare(b.name);
-      }
-      if (sortBy === "conns") {
-        return (
-          b.connectionCount - a.connectionCount ||
-          b.liveDownBps + b.liveUpBps - (a.liveDownBps + a.liveUpBps) ||
-          a.name.localeCompare(b.name)
-        );
-      }
-      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+      if (cmp !== 0) return cmp * dir;
+      return (
+        b.liveDownBps - a.liveDownBps ||
+        b.liveUpBps - a.liveUpBps ||
+        b.connectionCount - a.connectionCount ||
+        a.name.localeCompare(b.name)
+      );
     });
     return list;
   });
+
+  const appTableRows = computed<AppTableRowData[]>(() =>
+    filteredSortedApps().map((entry) => ({
+      name: entry.name,
+      policy: resolveAppPolicy(entry).label,
+      down: formatSpeed(entry.liveDownBps),
+      up: formatSpeed(entry.liveUpBps),
+      conns: String(entry.connectionCount),
+      action: findConfiguredApp(entry) ? t("connConfigureBtn") : t("connQuickAddBtn"),
+    })),
+  );
 
   const socketTraceMap = computed(() =>
     monitorView() === "sockets"
@@ -211,11 +270,19 @@ export function ConnectionsPage() {
       : new Map<string, RuleEvaluationResult>(),
   );
 
-  const filteredConnections = computed(() => {
+  const socketHostText = (conn: LiveConnection): string =>
+    conn.remoteDomain
+      ? `${conn.remoteDomain} (${conn.remoteAddr}:${conn.remotePort})`
+      : `${conn.remoteAddr}:${conn.remotePort}`;
+
+  const filteredSortedConnections = computed(() => {
     const q = (localQuery() || searchQuery()).trim().toLowerCase();
     const traceMap = socketTraceMap();
     const mode = filter();
-    return connections().filter((conn) => {
+    const sort = socketSort();
+    const dir = sort.direction === "ascending" ? 1 : -1;
+
+    const filtered = connections().filter((conn) => {
       if (q) {
         const hitText =
           conn.appName.toLowerCase().includes(q) ||
@@ -240,372 +307,543 @@ export function ConnectionsPage() {
       }
       return true;
     });
+
+    const list = [...filtered];
+    list.sort((a, b) => {
+      let cmp = 0;
+      switch (sort.key) {
+        case "proto":
+          cmp = a.protocol.localeCompare(b.protocol);
+          break;
+        case "app":
+          cmp = a.appName.toLowerCase().localeCompare(b.appName.toLowerCase());
+          break;
+        case "remote":
+          cmp = socketHostText(a).toLowerCase().localeCompare(socketHostText(b).toLowerCase());
+          break;
+        case "rule": {
+          const ra = (traceMap.get(a.id) ?? FALLBACK_TRACE_RESULT).effectiveLabel;
+          const rb = (traceMap.get(b.id) ?? FALLBACK_TRACE_RESULT).effectiveLabel;
+          cmp = ra.localeCompare(rb);
+          break;
+        }
+        case "up":
+          cmp = a.liveUpBps - b.liveUpBps;
+          break;
+        default:
+          cmp = a.liveDownBps - b.liveDownBps;
+          break;
+      }
+      if (cmp !== 0) return cmp * dir;
+      return (
+        b.liveDownBps - a.liveDownBps ||
+        b.liveUpBps - a.liveUpBps ||
+        a.appName.localeCompare(b.appName)
+      );
+    });
+    return list;
   });
 
-  const renderAppRow = (entry: () => AppTrafficSnapshot) => {
-    const configured = () => findConfiguredApp(entry());
-    const effectiveSummary = (): { label: string; tone: "destructive" | "primary" | "warning" | "neutral" } => {
-      const cfg = configured();
-      if (!cfg) return { label: t("connUnmanagedBadge"), tone: "neutral" };
-      if (!cfg.enabled) return { label: t("commonDisabled"), tone: "neutral" };
-      const group = cfg.pipeGroupId ? pipes().find((p) => p.id === cfg.pipeGroupId) ?? null : null;
-      const resolved = resolveBindingPipe(cfg.binding, pipes(), group);
-      if (!resolved.pipe) return { label: t("commonUnlimited"), tone: "neutral" };
-      if (resolved.pipe.action === "block") return { label: resolved.sourceName, tone: "destructive" };
-      return { label: `${resolved.sourceName} · ${formatPipeSummary(resolved.pipe)}`, tone: "primary" };
-    };
+  const socketTableRows = computed<SocketTableRowData[]>(() => {
+    const traceMap = socketTraceMap();
+    return filteredSortedConnections().map((conn) => ({
+      proto: conn.protocol.toUpperCase(),
+      app: conn.appName,
+      remote: socketHostText(conn),
+      rule: (traceMap.get(conn.id) ?? FALLBACK_TRACE_RESULT).effectiveLabel,
+      down: formatSpeed(conn.liveDownBps),
+      up: formatSpeed(conn.liveUpBps),
+    }));
+  });
 
-    const openAppSockets = () => {
-      localQuery.set(entry().name);
-      monitorView.set("sockets");
-    };
+  const appColumns = computed<DataTableColumn[]>(() => [
+    {
+      key: "name",
+      title: t("connColApp"),
+      width: 204,
+      minWidth: 140,
+      grow: 1.4,
+      sortable: true,
+      align: "start",
+    },
+    {
+      key: "policy",
+      title: t("connColPolicy"),
+      width: 158,
+      minWidth: 108,
+      grow: 1.0,
+      sortable: true,
+      align: "start",
+    },
+    {
+      key: "down",
+      title: t("connColDown"),
+      width: 112,
+      minWidth: 92,
+      sortable: true,
+      align: "end",
+    },
+    {
+      key: "up",
+      title: t("connColUp"),
+      width: 112,
+      minWidth: 92,
+      sortable: true,
+      align: "end",
+    },
+    {
+      key: "conns",
+      title: t("connColSockets"),
+      width: 94,
+      minWidth: 84,
+      sortable: true,
+      align: "end",
+    },
+    {
+      key: "action",
+      title: t("connColAction"),
+      width: 86,
+      minWidth: 78,
+      sortable: false,
+      selectable: false,
+      align: "center",
+    },
+  ]);
 
-    return (
-      <UiContextMenu
-        trigger={
-          <View
-            testID={`app-traffic-row-${entry().appKey}`}
-            class={`rounded-[12px] px-3.5 py-2.5 ${cardSurfaceClass()} transition-colors duration-150 ${
-              isWinAcrylic()
-                ? "hover:bg-white/62 dark:hover:bg-white/[0.12]"
-                : "hover:bg-white/95 dark:hover:bg-[#323236]/88"
+  const socketColumns = computed<DataTableColumn[]>(() => [
+    {
+      key: "proto",
+      title: t("connColProto"),
+      width: 82,
+      minWidth: 74,
+      sortable: true,
+      align: "center",
+    },
+    {
+      key: "app",
+      title: t("connColApp"),
+      width: 168,
+      minWidth: 120,
+      grow: 0.9,
+      sortable: true,
+      align: "start",
+    },
+    {
+      key: "remote",
+      title: t("connColRemote"),
+      width: 230,
+      minWidth: 150,
+      grow: 1.8,
+      sortable: true,
+      align: "start",
+    },
+    {
+      key: "rule",
+      title: t("connColRule"),
+      width: 132,
+      minWidth: 96,
+      grow: 0.7,
+      sortable: true,
+      align: "start",
+    },
+    {
+      key: "down",
+      title: t("connColDown"),
+      width: 102,
+      minWidth: 86,
+      sortable: true,
+      align: "end",
+    },
+    {
+      key: "up",
+      title: t("connColUp"),
+      width: 102,
+      minWidth: 86,
+      sortable: true,
+      align: "end",
+    },
+  ]);
+
+  const renderAppCell = (cell: DataTableCell) => {
+    const entry = filteredSortedApps()[cell.row];
+    if (!entry) {
+      return (
+        <Text class="text-[12.5px] text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+          {cell.text}
+        </Text>
+      );
+    }
+
+    switch (cell.key) {
+      case "name":
+        return (
+          <View class="flex-row items-center gap-2 min-w-0 w-full">
+            <View
+              class="w-6 h-6 rounded-[6px] items-center justify-center shrink-0"
+              style={{ backgroundColor: accent().softBg }}
+            >
+              <Icon name="appWindow" size={12.5} color={accent().icon} />
+            </View>
+            <Text class="text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
+              {entry.name}
+            </Text>
+            {entry.processCount > 1 && (
+              <UiBadge
+                label={t("connProcInstances", { count: entry.processCount })}
+                tone="neutral"
+              />
+            )}
+          </View>
+        );
+      case "policy": {
+        const policy = resolveAppPolicy(entry);
+        return (
+          <View class="flex-row items-center min-w-0 w-full">
+            <UiBadge label={policy.label} tone={policy.tone} class="max-w-full" />
+          </View>
+        );
+      }
+      case "down":
+        return (
+          <Text
+            style={TABULAR_NUMS_STYLE}
+            class={`text-[12px] font-semibold truncate ${
+              entry.liveDownBps > 0
+                ? "text-[#248A3D] dark:text-[#30D158]"
+                : "text-[#8E8E93] dark:text-[#8E8E93] font-normal"
             }`}
           >
-            <View class="flex-row items-center justify-between gap-3 min-w-0">
-              {/* Left: Icon + Name + Rule Status + Path/Connection Counts (clicking opens app sockets) */}
-              <View
-                role="button"
-                accessible
-                accessibilityLabel={`${entry().name} ${t("connSocketsSummary", {
-                  total: entry().connectionCount,
-                  wan: entry().wanConnectionCount,
-                  lan: entry().lanConnectionCount,
-                })}`}
-                onPress={openAppSockets}
-                class="flex-row items-center gap-2.5 flex-1 min-w-0 py-0.5 rounded-[8px]"
-              >
-                <View
-                  class="w-8 h-8 rounded-[9px] items-center justify-center shrink-0"
-                  style={{ backgroundColor: accent().softBg }}
-                >
-                  <Icon name="appWindow" size={15} color={accent().icon} />
-                </View>
-
-                <View class="flex-1 min-w-0 gap-0.5">
-                  <View class="flex-row items-center gap-1.5 min-w-0">
-                    <Text class="text-[13px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
-                      {entry().name}
-                    </Text>
-                    {entry().processCount > 1 && (
-                      <UiBadge
-                        label={t("connProcInstances", { count: entry().processCount })}
-                        tone="neutral"
-                      />
-                    )}
-                    <UiBadge label={effectiveSummary().label} tone={effectiveSummary().tone} />
-                  </View>
-
-                  <Text
-                    style={TABULAR_NUMS_STYLE}
-                    class="text-[11px] text-[#5C5C62] dark:text-[#8E8E93] truncate"
-                  >
-                    {t("connSocketsSummary", {
-                      total: entry().connectionCount,
-                      wan: entry().wanConnectionCount,
-                      lan: entry().lanConnectionCount,
-                    })}
-                    {entry().hasFullPath ? ` · ${entry().exePath}` : ` · PID ${entry().pid}`}
-                  </Text>
-                </View>
-              </View>
-
-              {/* Right: Live Download / Upload Speeds + Quick Add/Edit Button */}
-              <View class="flex-row items-center gap-3 shrink-0">
-                <View class="w-[152px] flex-row items-center justify-end gap-2.5 shrink-0">
-                  <Text
-                    style={TABULAR_NUMS_STYLE}
-                    class="text-[12px] font-semibold text-[#248A3D] dark:text-[#30D158] truncate"
-                  >
-                    ↓ {formatSpeed(entry().liveDownBps)}
-                  </Text>
-                  <Text
-                    style={TABULAR_NUMS_STYLE}
-                    class="text-[12px] font-semibold text-[#D97706] dark:text-[#FF9F0A] truncate"
-                  >
-                    ↑ {formatSpeed(entry().liveUpBps)}
-                  </Text>
-                </View>
-
-                {configured() ? (
-                  <UiButton
-                    size="xs"
-                    variant="secondary"
-                    icon="sliders"
-                    label={t("connConfigureBtn")}
-                    accessibilityLabel={`配置应用 ${entry().name}`}
-                    onPress={() => {
-                      const cfg = configured();
-                      if (cfg) openAppDetail(cfg.id, { pushBack: true });
-                    }}
-                  />
-                ) : (
-                  <UiButton
-                    size="xs"
-                    variant="primary"
-                    icon="plus"
-                    label={t("connQuickAddBtn")}
-                    accessibilityLabel={`加入应用规则 ${entry().name}`}
-                    onPress={() => quickAddAppRule(entry(), null, false)}
-                  />
-                )}
-              </View>
-            </View>
-          </View>
-        }
-      >
-        {configured() ? (
-          <UiMenuItem
-            label={t("connCtxOpenAppRule")}
-            icon="sliders"
-            onSelect={() => {
-              const cfg = configured();
-              if (cfg) openAppDetail(cfg.id, { pushBack: true });
-            }}
+            {formatSpeed(entry.liveDownBps)}
+          </Text>
+        );
+      case "up":
+        return (
+          <Text
+            style={TABULAR_NUMS_STYLE}
+            class={`text-[12px] font-semibold truncate ${
+              entry.liveUpBps > 0
+                ? "text-[#D97706] dark:text-[#FF9F0A]"
+                : "text-[#8E8E93] dark:text-[#8E8E93] font-normal"
+            }`}
+          >
+            {formatSpeed(entry.liveUpBps)}
+          </Text>
+        );
+      case "conns":
+        return (
+          <Text
+            style={TABULAR_NUMS_STYLE}
+            class="text-[12px] font-medium text-[#515156] dark:text-[#AEAEB2]"
+          >
+            {entry.connectionCount}
+          </Text>
+        );
+      case "action": {
+        const cfg = findConfiguredApp(entry);
+        return cfg ? (
+          <UiButton
+            size="xs"
+            variant="secondary"
+            label={t("connConfigureBtn")}
+            accessibilityLabel={`配置应用 ${entry.name}`}
+            onPress={() => openAppDetail(cfg.id, { pushBack: true })}
           />
         ) : (
-          <UiMenuItem
-            label={t("connCtxQuickAddApp")}
-            icon="plus"
-            onSelect={() => quickAddAppRule(entry(), null, false)}
+          <UiButton
+            size="xs"
+            variant="tinted"
+            label={t("connQuickAddBtn")}
+            accessibilityLabel={`加入应用规则 ${entry.name}`}
+            onPress={() => quickAddAppRule(entry, null, false)}
           />
-        )}
-        {!configured() && (
-          <UiMenuItem
-            label={t("connCtxAddAndEditApp")}
-            icon="appWindow"
-            onSelect={() => quickAddAppRule(entry(), null, true)}
-          />
-        )}
-        <UiSubmenu label={t("connCtxBindPipe")} icon="sliders">
-          {pipes().map((p) => (
-            <UiMenuItem
-              label={p.name}
-              icon="sliders"
-              onSelect={() => quickAddAppRule(entry(), p.id, false)}
-            />
-          ))}
-        </UiSubmenu>
-        <UiMenuItem label={t("connCtxViewSockets")} icon="activity" onSelect={openAppSockets} />
-        <UiMenuSeparator />
-        <UiMenuItem
-          label={t("connCtxCopyPath")}
-          icon="copy"
-          onSelect={() => {
-            void Clipboard.writeText(entry().exePath);
-            pushToast({ title: entry().exePath, tone: "info" });
-          }}
-        />
-        <UiMenuItem
-          label={t("connCtxBlockApp")}
-          icon="wifiOff"
-          destructive
-          onSelect={() => {
-            quickAddAppRule(entry(), "pipe-block-all", false);
-          }}
-        />
-      </UiContextMenu>
-    );
+        );
+      }
+      default:
+        return (
+          <Text class="text-[12.5px] text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+            {cell.text}
+          </Text>
+        );
+    }
   };
 
-  const renderSocketRow = (conn: () => LiveConnection) => {
-    const isSelected = () => inspectedConnectionId() === conn().id;
-    const evalRes = () => socketTraceMap().get(conn().id) ?? FALLBACK_TRACE_RESULT;
+  const renderSocketCell = (cell: DataTableCell) => {
+    const conn = filteredSortedConnections()[cell.row];
+    if (!conn) {
+      return (
+        <Text class="text-[12.5px] text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+          {cell.text}
+        </Text>
+      );
+    }
 
+    const evalRes = socketTraceMap().get(conn.id) ?? FALLBACK_TRACE_RESULT;
     const badgeTone = (): "destructive" | "primary" | "warning" | "neutral" => {
-      const res = evalRes();
-      if (res.blocked) return "destructive";
-      if (res.effectiveLabel.startsWith("豁免")) return "warning";
+      if (evalRes.blocked) return "destructive";
+      if (evalRes.effectiveLabel.startsWith("豁免")) return "warning";
       if (
-        res.effectiveLabel !== "直通" &&
-        res.effectiveLabel !== "全局直通" &&
-        res.effectiveLabel !== "未启动"
+        evalRes.effectiveLabel !== "直通" &&
+        evalRes.effectiveLabel !== "全局直通" &&
+        evalRes.effectiveLabel !== "未启动"
       ) {
         return "primary";
       }
       return "neutral";
     };
 
-    const hostTitle = () =>
-      conn().remoteDomain
-        ? `${conn().remoteDomain} (${conn().remoteAddr}:${conn().remotePort})`
-        : `${conn().remoteAddr}:${conn().remotePort}`;
-
-    return (
-      <UiContextMenu
-        trigger={
-          <View
-            testID={`conn-row-${conn().id}`}
-            role="button"
-            onPress={() => inspectedConnectionId.set(conn().id)}
-            class={`rounded-[12px] px-3.5 py-2.5 ${cardSurfaceClass()} transition-colors duration-150 ${
-              isSelected()
-                ? isWinAcrylic()
-                  ? "border-black/[0.24] dark:border-white/[0.32] bg-white/68 dark:bg-white/[0.15]"
-                  : "border-black/[0.22] dark:border-white/[0.26] bg-white/95 dark:bg-[#343438]/90"
-                : isWinAcrylic()
-                  ? "hover:bg-white/60 dark:hover:bg-white/[0.12]"
-                  : "hover:bg-white/92 dark:hover:bg-[#323236]/84"
-            }`}
-          >
-            <View class="flex-row items-center justify-between gap-2 min-w-0">
-              <View class="flex-row items-center gap-2 flex-1 min-w-0">
-                <View class="px-1.5 py-0.5 rounded-[5px] bg-black/[0.06] dark:bg-white/[0.10] shrink-0">
-                  <Text class="text-[10.5px] font-bold uppercase text-[#3A3A3C] dark:text-[#D1D1D6]">
-                    {conn().protocol}
-                  </Text>
-                </View>
-                <Text
-                  class="text-[13px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] flex-1 truncate"
-                  style={TABULAR_NUMS_STYLE}
-                >
-                  {hostTitle()}
-                </Text>
-              </View>
-
-              <UiBadge label={evalRes().effectiveLabel} tone={badgeTone()} />
-            </View>
-
-            <View class="flex-row items-center justify-between gap-2 mt-1.5 min-w-0">
-              <Text
-                class="text-[11.5px] text-[#515156] dark:text-[#98989D] flex-1 truncate"
-                style={TABULAR_NUMS_STYLE}
-              >
-                {conn().appName} · PID {conn().pid}
-                {conn().parentAppName ? ` · ↳ ${conn().parentAppName}` : ""}
-                {conn().isLan ? " · LAN" : ""}
-              </Text>
-              <Text
-                class="text-[11.5px] font-medium text-[#515156] dark:text-[#AEAEB2] shrink-0"
-                style={TABULAR_NUMS_STYLE}
-              >
-                ↓ {formatSpeed(conn().liveDownBps)} · ↑ {formatSpeed(conn().liveUpBps)}
-                {evalRes().effectiveLatencyMs > 0 ? ` · +${evalRes().effectiveLatencyMs}ms` : ""}
-                {conn().injectedLostPkts > 0 ? ` · 丢${conn().injectedLostPkts}` : ""}
+    switch (cell.key) {
+      case "proto":
+        return (
+          <View class="flex-row items-center justify-center w-full">
+            <View class="px-1.5 py-0.5 rounded-[5px] bg-black/[0.06] dark:bg-white/[0.10] shrink-0">
+              <Text class="text-[10px] font-bold uppercase text-[#3A3A3C] dark:text-[#D1D1D6]">
+                {conn.protocol}
               </Text>
             </View>
           </View>
-        }
-      >
-        <UiMenuItem
-          label="查看命中链诊断…"
-          icon="info"
-          onSelect={() => inspectedConnectionId.set(conn().id)}
-        />
-        <UiMenuItem
-          label={`配置 ${conn().appName} 管道…`}
-          icon="appWindow"
-          onSelect={() => {
-            const c = conn();
-            const existing = apps().find((a) => a.name.toLowerCase() === c.appName.toLowerCase());
-            if (existing) {
-              openAppDetail(existing.id, { pushBack: true });
-            } else {
-              const created = addAppFromProcess(
-                { name: c.appName, exePath: c.exePath, pid: c.pid, childCount: 0 },
-                null,
-              );
-              openAppDetail(created.id, { pushBack: true });
-            }
-          }}
-        />
-        <UiMenuSeparator />
-        <UiMenuItem
-          label={`对目标 IP (${conn().remoteAddr}) 建规则…`}
-          icon="filter"
-          onSelect={() => {
-            const c = conn();
-            const created = createFilterRule({
-              name: `${c.appName} → ${c.remoteAddr}`,
-              draft: buildVisualDraftForConnection({
-                appName: c.appName,
-                remoteAddr: c.remoteAddr,
-                remotePort: c.remotePort,
-                protocol: c.protocol,
-              }),
-            });
-            openRuleDetail(created.id, { pushBack: true });
-          }}
-        />
-        {conn().remoteDomain && (
-          <UiMenuItem
-            label={`对域名 (${conn().remoteDomain}) 建规则…`}
-            icon="code"
-            onSelect={() => {
-              const c = conn();
-              const created = createFilterRule({
-                name: `域名 ${c.remoteDomain}`,
-                draft: buildVisualDraftForConnection({
-                  remoteDomain: c.remoteDomain ?? "",
-                }),
-              });
-              openRuleDetail(created.id, { pushBack: true });
-            }}
-          />
-        )}
-        <UiSubmenu label={t("connCtxBindPipe")} icon="sliders">
-          {pipes().map((p) => (
-            <UiMenuItem
-              label={p.name}
-              icon="sliders"
-              onSelect={() => {
-                const c = conn();
-                const existing = apps().find((a) => a.name.toLowerCase() === c.appName.toLowerCase());
-                if (existing) {
-                  updateAppRule(existing.id, (prev) => ({
-                    ...prev,
-                    enabled: true,
-                    pipeGroupId: p.id,
-                    binding: { kind: "followPipeGroup" },
-                  }));
-                  pushToast({ title: `已将 ${c.appName} 归入「${p.name}」`, tone: "success" });
-                } else {
-                  addAppFromProcess({ name: c.appName, exePath: c.exePath, pid: c.pid, childCount: 0 }, p.id);
-                }
-              }}
-            />
-          ))}
-        </UiSubmenu>
-        <UiMenuSeparator />
-        <UiMenuItem
-          label={`复制 ${conn().remoteAddr}:${conn().remotePort}`}
-          icon="copy"
-          onSelect={() => {
-            void Clipboard.writeText(`${conn().remoteAddr}:${conn().remotePort}`);
-            pushToast({ title: "已复制目标地址到剪贴板", tone: "info" });
-          }}
-        />
-        <UiMenuItem
-          label={`立即拦截 ${conn().appName}`}
-          icon="wifiOff"
-          destructive
-          onSelect={() => {
-            const c = conn();
-            const created = addAppFromProcess(
-              { name: c.appName, exePath: c.exePath, pid: c.pid, childCount: 0 },
-              "pipe-block-all",
-            );
-            updateAppRule(created.id, (prev) => ({
-              ...prev,
-              enabled: true,
-              pipeGroupId: "pipe-block-all",
-              binding: { kind: "followPipeGroup" },
-            }));
-            pushToast({ title: `已拦截 ${c.appName}`, tone: "destructive" });
-          }}
-        />
-      </UiContextMenu>
-    );
+        );
+      case "app":
+        return (
+          <View class="flex-row items-center gap-1.5 min-w-0 w-full pr-1">
+            <Text class="text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
+              {conn.appName}
+            </Text>
+            <Text
+              style={TABULAR_NUMS_STYLE}
+              class="text-[10.5px] text-[#8E8E93] dark:text-[#8E8E93] shrink-0"
+            >
+              {conn.pid}
+            </Text>
+          </View>
+        );
+      case "remote":
+        return (
+          <View class="flex-row items-center gap-1.5 min-w-0 w-full">
+            <Text
+              style={TABULAR_NUMS_STYLE}
+              class="text-[12px] text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0"
+            >
+              {socketHostText(conn)}
+            </Text>
+            {conn.isLan && <UiBadge label="LAN" tone="neutral" />}
+          </View>
+        );
+      case "rule":
+        return (
+          <View class="flex-row items-center min-w-0 w-full">
+            <UiBadge label={evalRes.effectiveLabel} tone={badgeTone()} class="max-w-full" />
+          </View>
+        );
+      case "down":
+        return (
+          <Text
+            style={TABULAR_NUMS_STYLE}
+            class={`text-[12px] font-semibold truncate ${
+              conn.liveDownBps > 0
+                ? "text-[#248A3D] dark:text-[#30D158]"
+                : "text-[#8E8E93] dark:text-[#8E8E93] font-normal"
+            }`}
+          >
+            {formatSpeed(conn.liveDownBps)}
+          </Text>
+        );
+      case "up":
+        return (
+          <Text
+            style={TABULAR_NUMS_STYLE}
+            class={`text-[12px] font-semibold truncate ${
+              conn.liveUpBps > 0
+                ? "text-[#D97706] dark:text-[#FF9F0A]"
+                : "text-[#8E8E93] dark:text-[#8E8E93] font-normal"
+            }`}
+          >
+            {formatSpeed(conn.liveUpBps)}
+          </Text>
+        );
+      default:
+        return (
+          <Text class="text-[12.5px] text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+            {cell.text}
+          </Text>
+        );
+    }
   };
+
+  const handleAppContextMenu = (ev: DataTableContextMenu) => {
+    if (!desktopAvailable || ev.row === null || ev.row === undefined) {
+      appTableRef?.clearMenuTarget();
+      return;
+    }
+    const entry = filteredSortedApps()[ev.row];
+    if (!entry) {
+      appTableRef?.clearMenuTarget();
+      return;
+    }
+    const cfg = findConfiguredApp(entry);
+    const items: (MenuItem | false | null | undefined)[] = [
+      cfg
+        ? {
+            label: t("connCtxOpenAppRule"),
+            onSelect: () => openAppDetail(cfg.id, { pushBack: true }),
+          }
+        : {
+            label: t("connCtxQuickAddApp"),
+            onSelect: () => quickAddAppRule(entry, null, false),
+          },
+      !cfg && {
+        label: t("connCtxAddAndEditApp"),
+        onSelect: () => quickAddAppRule(entry, null, true),
+      },
+      {
+        label: t("connCtxBindPipe"),
+        submenu: pipes().map((p) => ({
+          label: p.name,
+          onSelect: () => quickAddAppRule(entry, p.id, false),
+        })),
+      },
+      {
+        label: t("connCtxViewSockets"),
+        onSelect: () => openAppSockets(entry),
+      },
+      { type: "separator" },
+      {
+        label: t("connCtxCopyPath"),
+        onSelect: () => {
+          void Clipboard.writeText(entry.exePath);
+          pushToast({ title: entry.exePath, tone: "info" });
+        },
+      },
+      {
+        label: t("connCtxBlockApp"),
+        destructive: true,
+        onSelect: () => quickAddAppRule(entry, "pipe-block-all", false),
+      },
+    ];
+
+    void Menu.popup(items, { x: ev.x, y: ev.y }).finally(() => {
+      appTableRef?.clearMenuTarget();
+    });
+  };
+
+  const handleSocketContextMenu = (ev: DataTableContextMenu) => {
+    if (!desktopAvailable || ev.row === null || ev.row === undefined) {
+      socketTableRef?.clearMenuTarget();
+      return;
+    }
+    const conn = filteredSortedConnections()[ev.row];
+    if (!conn) {
+      socketTableRef?.clearMenuTarget();
+      return;
+    }
+    const items: (MenuItem | false | null | undefined)[] = [
+      {
+        label: "查看命中链诊断…",
+        onSelect: () => inspectedConnectionId.set(conn.id),
+      },
+      {
+        label: `配置 ${conn.appName} 管道…`,
+        onSelect: () => {
+          const existing = apps().find((a) => a.name.toLowerCase() === conn.appName.toLowerCase());
+          if (existing) {
+            openAppDetail(existing.id, { pushBack: true });
+          } else {
+            const created = addAppFromProcess(
+              { name: conn.appName, exePath: conn.exePath, pid: conn.pid, childCount: 0 },
+              null,
+            );
+            openAppDetail(created.id, { pushBack: true });
+          }
+        },
+      },
+      { type: "separator" },
+      {
+        label: `对目标 IP (${conn.remoteAddr}) 建规则…`,
+        onSelect: () => {
+          const created = createFilterRule({
+            name: `${conn.appName} → ${conn.remoteAddr}`,
+            draft: buildVisualDraftForConnection({
+              appName: conn.appName,
+              remoteAddr: conn.remoteAddr,
+              remotePort: conn.remotePort,
+              protocol: conn.protocol,
+            }),
+          });
+          openRuleDetail(created.id, { pushBack: true });
+        },
+      },
+      Boolean(conn.remoteDomain) && {
+        label: `对域名 (${conn.remoteDomain}) 建规则…`,
+        onSelect: () => {
+          const created = createFilterRule({
+            name: `域名 ${conn.remoteDomain}`,
+            draft: buildVisualDraftForConnection({
+              remoteDomain: conn.remoteDomain ?? "",
+            }),
+          });
+          openRuleDetail(created.id, { pushBack: true });
+        },
+      },
+      {
+        label: t("connCtxBindPipe"),
+        submenu: pipes().map((p) => ({
+          label: p.name,
+          onSelect: () => {
+            const existing = apps().find((a) => a.name.toLowerCase() === conn.appName.toLowerCase());
+            if (existing) {
+              updateAppRule(existing.id, (prev) => ({
+                ...prev,
+                enabled: true,
+                pipeGroupId: p.id,
+                binding: { kind: "followPipeGroup" },
+              }));
+              pushToast({ title: `已将 ${conn.appName} 归入「${p.name}」`, tone: "success" });
+            } else {
+              addAppFromProcess(
+                { name: conn.appName, exePath: conn.exePath, pid: conn.pid, childCount: 0 },
+                p.id,
+              );
+            }
+          },
+        })),
+      },
+      { type: "separator" },
+      {
+        label: `复制 ${conn.remoteAddr}:${conn.remotePort}`,
+        onSelect: () => {
+          void Clipboard.writeText(`${conn.remoteAddr}:${conn.remotePort}`);
+          pushToast({ title: "已复制目标地址到剪贴板", tone: "info" });
+        },
+      },
+      {
+        label: `立即拦截 ${conn.appName}`,
+        destructive: true,
+        onSelect: () => {
+          const created = addAppFromProcess(
+            { name: conn.appName, exePath: conn.exePath, pid: conn.pid, childCount: 0 },
+            "pipe-block-all",
+          );
+          updateAppRule(created.id, (prev) => ({
+            ...prev,
+            enabled: true,
+            pipeGroupId: "pipe-block-all",
+            binding: { kind: "followPipeGroup" },
+          }));
+          pushToast({ title: `已拦截 ${conn.appName}`, tone: "destructive" });
+        },
+      },
+    ];
+
+    void Menu.popup(items, { x: ev.x, y: ev.y }).finally(() => {
+      socketTableRef?.clearMenuTarget();
+    });
+  };
+
+  const inspectedRow = computed<number | null>(() => {
+    const id = inspectedConnectionId();
+    if (!id) return null;
+    const idx = filteredSortedConnections().findIndex((c) => c.id === id);
+    return idx >= 0 ? idx : null;
+  });
 
   return (
     <View class="relative flex-1 flex-col min-h-0 min-w-0 p-3.5 gap-2.5">
@@ -648,7 +886,7 @@ export function ConnectionsPage() {
               class="text-[12px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
               style={TABULAR_NUMS_STYLE}
             >
-              {monitorView() === "apps" ? filteredSortedApps().length : filteredConnections().length}
+              {monitorView() === "apps" ? filteredSortedApps().length : filteredSortedConnections().length}
             </Text>
           </View>
         </View>
@@ -656,7 +894,7 @@ export function ConnectionsPage() {
 
       {monitorView() === "apps" ? (
         <View class="flex-1 flex-col min-h-0 min-w-0 gap-2.5">
-          {/* Row 2: Search + Filter + Sort */}
+          {/* Row 2: Search + Filter */}
           <View class="flex-row items-center justify-between gap-2 shrink-0 flex-wrap">
             <UiInput
               value={appSearch()}
@@ -666,43 +904,48 @@ export function ConnectionsPage() {
               class="flex-1 min-w-[160px]"
             />
 
-            <View class="flex-row items-center gap-2 shrink-0">
-              <AppleSegmented<AppFilterMode>
-                size="sm"
-                class="w-[244px]"
-                value={appFilter()}
-                options={[
-                  { value: "all", label: t("connAppFilterAll") },
-                  { value: "active", label: t("connAppFilterActive") },
-                  { value: "managed", label: t("connAppFilterManaged") },
-                  { value: "unmanaged", label: t("connAppFilterUnmanaged") },
-                ]}
-                onChange={(v) => appFilter.set(v)}
-              />
-
-              <UiSelect
-                value={appSort()}
-                accessibilityLabel="排序方式"
-                class="w-[122px]"
-                items={[
-                  { value: "down", title: t("connSortDown") },
-                  { value: "up", title: t("connSortUp") },
-                  { value: "total", title: t("connSortTotal") },
-                  { value: "conns", title: t("connSortConns") },
-                  { value: "name", title: t("connSortName") },
-                ]}
-                onChange={(v) => appSort.set(v as AppSortKey)}
-              />
-            </View>
+            <AppleSegmented<AppFilterMode>
+              size="sm"
+              class="w-[244px]"
+              value={appFilter()}
+              options={[
+                { value: "all", label: t("connAppFilterAll") },
+                { value: "active", label: t("connAppFilterActive") },
+                { value: "managed", label: t("connAppFilterManaged") },
+                { value: "unmanaged", label: t("connAppFilterUnmanaged") },
+              ]}
+              onChange={(v) => appFilter.set(v)}
+            />
           </View>
 
-          <List
-            testID="app-traffic-list"
-            class="flex-1 min-h-0"
-            contentClass="gap-2 pb-2"
-            estimatedItemSize={64}
-            each={filteredSortedApps()}
-            keyExtractor={(item) => item.appKey}
+          <AppleDataTable<AppTableRowData>
+            testID="app-traffic-table"
+            ref={(r) => {
+              appTableRef = r;
+            }}
+            accessibilityLabel={t("connViewByApp")}
+            columns={appColumns()}
+            data={appTableRows()}
+            sort={appSort()}
+            selection={appSelectedRow() !== null ? { row: appSelectedRow() } : null}
+            onSelectionChange={({ selection }) => {
+              appSelectedRow.set(selection?.row ?? null);
+            }}
+            onSortChange={({ sort }) => {
+              appSort.set(sort ?? { key: "down", direction: "descending" });
+            }}
+            onDoublePress={({ target }) => {
+              if (target.row !== null && target.row !== undefined) {
+                const entry = filteredSortedApps()[target.row];
+                if (entry) openAppSockets(entry);
+              }
+            }}
+            onRowActivate={({ row }) => {
+              const entry = filteredSortedApps()[row];
+              if (entry) openAppSockets(entry);
+            }}
+            onContextMenu={handleAppContextMenu}
+            renderCell={renderAppCell}
             empty={
               <UiEmpty
                 icon="appWindow"
@@ -710,9 +953,7 @@ export function ConnectionsPage() {
                 description={t("connAppEmptyDesc")}
               />
             }
-          >
-            {(item) => renderAppRow(item)}
-          </List>
+          />
         </View>
       ) : (
         <View class="flex-1 flex-col min-h-0 min-w-0 gap-2.5">
@@ -740,13 +981,29 @@ export function ConnectionsPage() {
             />
           </View>
 
-          <List
-            testID="connections-list"
-            class="flex-1 min-h-0"
-            contentClass="gap-2 pb-2"
-            estimatedItemSize={68}
-            each={filteredConnections()}
-            keyExtractor={(item) => item.id}
+          <AppleDataTable<SocketTableRowData>
+            testID="connections-table"
+            ref={(r) => {
+              socketTableRef = r;
+            }}
+            accessibilityLabel={t("connViewSockets")}
+            columns={socketColumns()}
+            data={socketTableRows()}
+            sort={socketSort()}
+            selection={inspectedRow() !== null ? { row: inspectedRow() } : null}
+            onSortChange={({ sort }) => {
+              socketSort.set(sort ?? { key: "down", direction: "descending" });
+            }}
+            onRowPress={({ row }) => {
+              const conn = filteredSortedConnections()[row];
+              if (conn) inspectedConnectionId.set(conn.id);
+            }}
+            onRowActivate={({ row }) => {
+              const conn = filteredSortedConnections()[row];
+              if (conn) inspectedConnectionId.set(conn.id);
+            }}
+            onContextMenu={handleSocketContextMenu}
+            renderCell={renderSocketCell}
             empty={
               <UiEmpty
                 icon="activity"
@@ -754,9 +1011,7 @@ export function ConnectionsPage() {
                 description={t("connEmptyDesc")}
               />
             }
-          >
-            {(item) => renderSocketRow(item)}
-          </List>
+          />
         </View>
       )}
 

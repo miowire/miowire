@@ -137,18 +137,23 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
   await app.press("label:返回列表");
   await app.waitFor("新建规则 #1");
 
-  // 5. Connections: Dual-view (By App w/ sorting & quick-add + Sockets) & Pause/Resume
+  // 5. Connections: Apple Activity Monitor style sortable DataTable (By App + Sockets) & Pause/Resume
   await app.press("label:连接");
   await app.waitFor("按应用汇总");
   await app.waitFor("按连接明细");
-  await app.waitFor("label:排序方式");
+  await app.waitFor("控流策略");
+  await app.waitFor("下载速率");
+  await app.waitFor("上传速率");
+  await app.waitFor("连接数");
   await app.waitFor("暂停列表");
   await app.press("暂停列表");
   await app.waitFor("恢复刷新");
   await app.press("恢复刷新");
   await app.waitFor("暂停列表");
   await app.press("按连接明细");
-  await app.waitFor("按应用汇总");
+  await app.waitFor("协议");
+  await app.waitFor("目标地址");
+  await app.waitFor("命中策略");
   await app.press("按应用汇总");
 
   // 6. Settings: 4 Category Tabs (General / Engine / AI & Skill / Data) + Bilingual Switching
