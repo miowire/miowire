@@ -1966,4 +1966,93 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[ignore = "Manual Wirefilter rule engine throughput benchmark"]
+    fn perf_benchmark_wirefilter_throughput() {
+        use std::time::Instant;
+
+        let rules = [
+            r#"dst.port == 443 and not dst.ip in $lan"#,
+            r#"app == "chrome.exe" and tcp and dst.port in {80 443 8000..9000}"#,
+            r#"any(proc.tree[*] == "explorer.exe") and dst.domain wildcard "*.cloudflare.com""#,
+            r#"not dst.ip in $lan and dst.ip in {104.16.0.0/12 1.1.1.0/24 8.8.8.0/24}"#,
+            r##"starts_with(proc.path, r#"C:\Program Files"#) and outbound"##,
+            r#"dst.port >= 10000 and dst.port <= 65000 and pkt.len > 64"#,
+            r#"app matches "^(chrome|msedge|firefox)\\.exe$" and not is_lan"#,
+            r#"udp and (dst.port == 3478 or dst.port in {27000..27100})"#,
+            r#"proc.parent == "explorer.exe" and src.port > 1024"#,
+            r#"dst.domain contains "google" or dst.domain ends_with ".googleapis.com""#,
+            r#"app != "system" and dst.ip in $public and dst.port != 22"#,
+            r#"tcp.dstport in {80 443 8080 8443} and len(app) > 3"#,
+            r#"cidr(dst.ip, 24) == 104.16.123.0/24 or dst.port == 53"#,
+            r#"outbound and tcp and pkt.len >= 512 and pkt.len <= 1500"#,
+            r#"app wildcard "steam*" or app wildcard "*aria2*""#,
+            r#"not (dst.ip in $private) and not is_dns"#,
+            r#"src.port in {50000..65535} and dst.port == 443"#,
+            r#"lower(app) == "chrome.exe" and pid > 100"#,
+            r#"proc.path contains "Application" and not dst.ip in $loopback"#,
+            r#"dst.domain == "dash.cloudflare.com" and tcp"#,
+        ];
+
+        let mut conns = Vec::with_capacity(200);
+        for i in 0..200u32 {
+            let mut c = sample_conn();
+            c.pid = 1000 + i;
+            c.app_name = match i % 4 {
+                0 => "chrome.exe".to_owned(),
+                1 => "firefox.exe".to_owned(),
+                2 => "steam.exe".to_owned(),
+                _ => "curl.exe".to_owned(),
+            };
+            c.remote_port = if i % 2 == 0 { 443 } else { 8080 };
+            c.local_port = 50000 + i;
+            conns.push(c);
+        }
+
+        // Warm compile cache
+        for expr in rules {
+            let _ = ExprEngine::eval_connection(expr.to_owned(), conns[0].clone());
+        }
+
+        // Single-eval throughput: 20 rules * 5000 conns = 100,000 evals
+        let mut hits_single = 0usize;
+        let t_single = Instant::now();
+        for iter in 0..5_000usize {
+            let c = &conns[iter % conns.len()];
+            for expr in rules {
+                if eval(expr, c) {
+                    hits_single += 1;
+                }
+            }
+        }
+        let dt_single_ms = t_single.elapsed().as_secs_f64() * 1000.0;
+        let evals_single = 5_000.0 * 20.0;
+        let us_single = (dt_single_ms * 1000.0) / evals_single;
+        let pps_single = evals_single / (dt_single_ms / 1000.0);
+
+        // Batch-eval throughput (native eval_batch): 25 batches * 20 rules * 200 conns = 100,000 evals
+        let mut hits_batch = 0usize;
+        let t_batch = Instant::now();
+        for _ in 0..25 {
+            for expr in rules {
+                let res = ExprEngine::eval_batch(expr.to_owned(), conns.clone());
+                hits_batch += res.into_iter().filter(|&b| b).count();
+            }
+        }
+        let dt_batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
+        let evals_batch = 25.0 * 20.0 * 200.0;
+        let us_batch = (dt_batch_ms * 1000.0) / evals_batch;
+        let pps_batch = evals_batch / (dt_batch_ms / 1000.0);
+
+        assert_eq!(hits_single, hits_batch);
+        println!(
+            "[RUST_BENCH] wirefilter_single evals=100000 total={:.2}ms per_eval={:.3}us throughput={:.0} evals/s hits={hits_single}",
+            dt_single_ms, us_single, pps_single
+        );
+        println!(
+            "[RUST_BENCH] wirefilter_batch evals=100000 total={:.2}ms per_eval={:.3}us throughput={:.0} evals/s hits={hits_batch}",
+            dt_batch_ms, us_batch, pps_batch
+        );
+    }
 }

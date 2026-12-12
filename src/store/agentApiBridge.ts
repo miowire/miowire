@@ -17,6 +17,7 @@ import {
   deleteFilterRule,
   deletePipeGroup,
   engineRunning,
+  getAppRuntime,
   globalBypass,
   globalExpiresAt,
   helperInstalled,
@@ -411,6 +412,7 @@ function serializePipe(p: PipeGroup) {
 function serializeApp(a: AppRule) {
   const group = a.pipeGroupId ? pipes().find((p) => p.id === a.pipeGroupId) ?? null : null;
   const resolved = resolveBindingPipe(a.binding, pipes(), group);
+  const rt = getAppRuntime(a);
   return {
     id: a.id,
     name: a.name,
@@ -424,9 +426,9 @@ function serializeApp(a: AppRule) {
     pipeGroupName: group?.name ?? null,
     binding: a.binding,
     effectiveSummary: resolved.pipe ? formatPipeSummary(resolved.pipe) : "直通",
-    running: a.running,
-    mainPid: a.mainPid,
-    childCount: a.childTree.length,
+    running: rt.running,
+    mainPid: rt.mainPid,
+    childCount: rt.childTree.length,
   };
 }
 

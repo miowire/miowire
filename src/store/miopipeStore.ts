@@ -1,8 +1,9 @@
-import { Storage, effect, setColorScheme, signal } from "nsh";
+import { Storage, batch, computed, effect, setColorScheme, signal } from "nsh";
 import { SystemProbe, type RawProcessNode } from "miopipe-native";
 import type {
   AppPreferences,
   AppRule,
+  AppTrafficSnapshot,
   ChildProcessNode,
   DirectionalPipe,
   FilterRule,
@@ -10,6 +11,7 @@ import type {
   LanguageCode,
   LiveConnection,
   NavTab,
+  PerAppSpeedSource,
   PipeBinding,
   PipeColorRole,
   PipeGroup,
@@ -154,16 +156,43 @@ export const searchQuery = signal<string>("");
 export const connectionsPaused = signal<boolean>(false);
 export const helperInstalled = signal<boolean>(false);
 
+export const windowVisible = signal<boolean>(true);
+export const windowMinimized = signal<boolean>(false);
+export const uiActive = computed<boolean>(() => windowVisible() && !windowMinimized());
+
+export interface AppRuntimeSnapshot {
+  running: boolean;
+  mainPid: number | null;
+  childTree: ChildProcessNode[];
+  liveDownBps: number;
+  liveUpBps: number;
+}
+
+const EMPTY_APP_RUNTIME: AppRuntimeSnapshot = {
+  running: false,
+  mainPid: null,
+  childTree: [],
+  liveDownBps: 0,
+  liveUpBps: 0,
+};
+
 export const pipes = signal<PipeGroup[]>(INITIAL_PIPES);
 export const apps = signal<AppRule[]>([]);
+export const appRuntimeMap = signal<Record<string, AppRuntimeSnapshot>>({});
 export const rules = signal<FilterRule[]>([]);
 export const connections = signal<LiveConnection[]>([]);
+export const appTrafficList = signal<AppTrafficSnapshot[]>([]);
+export const perAppSpeedSource = signal<PerAppSpeedSource>("needs_elevation");
 export const runningProcesses = signal<RunningProcessOption[]>([]);
 export const processesLoading = signal<boolean>(false);
 export const systemLiveDownBps = signal<number>(0);
 export const systemLiveUpBps = signal<number>(0);
 export const trafficHistory = signal<TrafficSample[]>(buildInitialHistory());
 export const toasts = signal<ToastNotice[]>([]);
+
+export function getAppRuntime(app: AppRule): AppRuntimeSnapshot {
+  return appRuntimeMap()[app.id] ?? EMPTY_APP_RUNTIME;
+}
 
 export const selectedPipeId = signal<string | null>(null);
 export const selectedAppId = signal<string | null>(null);
@@ -187,14 +216,14 @@ export function getPipeLiveSpeed(pipe: PipeGroup): { down: number; up: number } 
 }
 
 /** Download speed history in bytes/sec for MioBox-style TrafficChart. */
-export function downloadHistory(): number[] {
-  return trafficHistory().map((s) => Math.round((s.downMbps * 1_000_000) / 8));
-}
+export const downloadHistory = computed<number[]>(() =>
+  trafficHistory().map((s) => Math.round((s.downMbps * 1_000_000) / 8)),
+);
 
 /** Upload speed history in bytes/sec for MioBox-style TrafficChart. */
-export function uploadHistory(): number[] {
-  return trafficHistory().map((s) => Math.round((s.upMbps * 1_000_000) / 8));
-}
+export const uploadHistory = computed<number[]>(() =>
+  trafficHistory().map((s) => Math.round((s.upMbps * 1_000_000) / 8)),
+);
 
 export const STORAGE_KEY = "miopipe.state.v1";
 
@@ -450,11 +479,13 @@ export function setGlobalCountdown(minutes: number | null): void {
   if (minutes === null) {
     globalExpiresAt.set(null);
     pushToast({ title: "已清除全局定时恢复", tone: "info" });
+    syncBackgroundExpiryTimer();
     return;
   }
   engineRunning.set(true);
   globalBypass.set(false);
   globalExpiresAt.set(Date.now() + minutes * 60_000);
+  syncBackgroundExpiryTimer();
   pushToast({
     title: `已开启 ${minutes} 分钟临时控流`,
     description: "倒计时结束后将自动暂停全部管道并恢复直连",
@@ -475,6 +506,7 @@ export function setItemCountdown(
   } else {
     rules.update((list) => list.map((r) => (r.id === id ? { ...r, enabled: true, expiresAt } : r)));
   }
+  syncBackgroundExpiryTimer();
   pushToast({
     title: minutes === null ? "已取消规则定时" : `规则将在 ${minutes} 分钟后自动关闭`,
     tone: "info",
@@ -531,6 +563,9 @@ export function navigateTab(tab: NavTab): void {
   selectedAppId.set(null);
   selectedRuleId.set(null);
   inspectedConnectionId.set(null);
+  if (uiActive() && (tab === "connections" || tab === "apps" || tab === "overview")) {
+    void telemetryPollFn?.();
+  }
 }
 
 export function openPipeDetail(id: string, opts?: { pushBack?: boolean }): void {
@@ -826,6 +861,12 @@ export function addCustomAppPath(
 export function deleteAppRule(id: string): void {
   const target = apps().find((a) => a.id === id);
   apps.update((list) => list.filter((a) => a.id !== id));
+  appRuntimeMap.update((prev) => {
+    if (!(id in prev)) return prev;
+    const next = { ...prev };
+    delete next[id];
+    return next;
+  });
   if (selectedAppId() === id) {
     selectedAppId.set(null);
   }
@@ -897,19 +938,71 @@ export function deleteFilterRule(id: string): void {
   if (target) pushToast({ title: `已删除规则「${target.name}」`, tone: "info" });
 }
 
+const wildcardRegexCache = new Map<string, RegExp>();
+
 function matchWildcardPath(pattern: string, target: string): boolean {
-  const escaped = pattern
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*\*/g, ".*")
-    .replace(/\*/g, "[^/\\\\]*");
-  return new RegExp(`^${escaped}$`, "i").test(target);
+  let re = wildcardRegexCache.get(pattern);
+  if (!re) {
+    const escaped = pattern
+      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+      .replace(/\*\*/g, ".*")
+      .replace(/\*/g, "[^/\\\\]*");
+    re = new RegExp(`^${escaped}$`, "i");
+    if (wildcardRegexCache.size >= 128) {
+      const oldest = wildcardRegexCache.keys().next().value;
+      if (oldest !== undefined) wildcardRegexCache.delete(oldest);
+    }
+    wildcardRegexCache.set(pattern, re);
+  }
+  return re.test(target);
 }
 
-function syncAppProcesses(currentApps: AppRule[], rawNodes: RawProcessNode[]): AppRule[] | null {
-  if (currentApps.length === 0) return null;
-  let changed = false;
+function computeAppRuntimeState(
+  currentApps: AppRule[],
+  rawNodes: RawProcessNode[],
+  appTraffic: {
+    name: string;
+    exePath: string;
+    liveDownBps: number;
+    liveUpBps: number;
+    hasFullPath: boolean;
+  }[],
+  prevRuntimeMap: Record<string, AppRuntimeSnapshot>,
+  prevPipeStats: Record<string, { down: number; up: number }>,
+): {
+  nextRuntimeMap: Record<string, AppRuntimeSnapshot> | null;
+  nextPipeStats: Record<string, { down: number; up: number }> | null;
+} {
+  const rateByPath = new Map<string, { down: number; up: number }>();
+  const rateByName = new Map<string, { down: number; up: number }>();
+  for (const entry of appTraffic) {
+    const pair = {
+      down: Math.max(0, Math.round(entry.liveDownBps)),
+      up: Math.max(0, Math.round(entry.liveUpBps)),
+    };
+    if (entry.hasFullPath) {
+      rateByPath.set(entry.exePath.toLowerCase(), pair);
+    }
+    const lowName = entry.name.toLowerCase();
+    const prevName = rateByName.get(lowName);
+    rateByName.set(lowName, {
+      down: (prevName?.down ?? 0) + pair.down,
+      up: (prevName?.up ?? 0) + pair.up,
+    });
+  }
 
-  const updated = currentApps.map((app) => {
+  const childrenByParent = new Map<number, RawProcessNode[]>();
+  for (const node of rawNodes) {
+    const list = childrenByParent.get(node.parentPid);
+    if (list) list.push(node);
+    else childrenByParent.set(node.parentPid, [node]);
+  }
+
+  const nextMap: Record<string, AppRuntimeSnapshot> = {};
+  const nextPipes: Record<string, { down: number; up: number }> = {};
+  let runtimeChanged = Object.keys(prevRuntimeMap).length !== currentApps.length;
+
+  for (const app of currentApps) {
     const matched = rawNodes.filter((n) => {
       if (app.isWildcard) {
         return matchWildcardPath(app.exePath, n.exePath) || matchWildcardPath(app.exePath, n.name);
@@ -926,35 +1019,214 @@ function syncAppProcesses(currentApps: AppRule[], rawNodes: RawProcessNode[]): A
     const nextMainPid = primary ? primary.pid : null;
     const matchedPids = new Set(matched.map((m) => m.pid));
 
-    const children: ChildProcessNode[] = rawNodes
-      .filter((n) => !matchedPids.has(n.pid) && matchedPids.has(n.parentPid))
-      .slice(0, 24)
-      .map((n) => ({
-        pid: n.pid,
-        name: n.name,
-        exePath: n.exePath,
-        liveDownBps: 0,
-        liveUpBps: 0,
-      }));
+    const children: ChildProcessNode[] = [];
+    for (const parent of matched) {
+      const candidates = childrenByParent.get(parent.pid);
+      if (!candidates) continue;
+      for (const child of candidates) {
+        if (matchedPids.has(child.pid)) continue;
+        children.push({
+          pid: child.pid,
+          name: child.name,
+          exePath: child.exePath,
+          liveDownBps: 0,
+          liveUpBps: 0,
+        });
+        if (children.length >= 24) break;
+      }
+      if (children.length >= 24) break;
+    }
 
-    const prevChildKey = app.childTree.map((c) => c.pid).join(",");
+    const hit =
+      (!app.isWildcard ? rateByPath.get(app.exePath.toLowerCase()) : undefined) ??
+      rateByName.get(app.name.toLowerCase());
+    const liveDownBps = hit?.down ?? 0;
+    const liveUpBps = hit?.up ?? 0;
+
+    const prev = prevRuntimeMap[app.id];
+    const prevChildKey = prev ? prev.childTree.map((c) => c.pid).join(",") : "";
     const nextChildKey = children.map((c) => c.pid).join(",");
-    if (app.running !== isRunning || app.mainPid !== nextMainPid || prevChildKey !== nextChildKey) {
-      changed = true;
-      return {
-        ...app,
+    if (
+      !prev ||
+      prev.running !== isRunning ||
+      prev.mainPid !== nextMainPid ||
+      prevChildKey !== nextChildKey ||
+      prev.liveDownBps !== liveDownBps ||
+      prev.liveUpBps !== liveUpBps
+    ) {
+      runtimeChanged = true;
+      nextMap[app.id] = {
         running: isRunning,
         mainPid: nextMainPid,
         childTree: children,
+        liveDownBps,
+        liveUpBps,
       };
+    } else {
+      nextMap[app.id] = prev;
     }
-    return app;
-  });
 
-  return changed ? updated : null;
+    if (app.enabled && (liveDownBps > 0 || liveUpBps > 0)) {
+      const targetPipeId =
+        app.binding.kind === "followPipeGroup"
+          ? app.pipeGroupId
+          : app.binding.kind === "pipeRef"
+            ? app.binding.pipeId
+            : null;
+      if (targetPipeId) {
+        const cur = nextPipes[targetPipeId];
+        nextPipes[targetPipeId] = {
+          down: (cur?.down ?? 0) + liveDownBps,
+          up: (cur?.up ?? 0) + liveUpBps,
+        };
+      }
+    }
+  }
+
+  let pipeChanged = Object.keys(prevPipeStats).length !== Object.keys(nextPipes).length;
+  if (!pipeChanged) {
+    for (const [k, v] of Object.entries(nextPipes)) {
+      const prevV = prevPipeStats[k];
+      if (!prevV || prevV.down !== v.down || prevV.up !== v.up) {
+        pipeChanged = true;
+        break;
+      }
+    }
+  }
+
+  return {
+    nextRuntimeMap: runtimeChanged ? nextMap : null,
+    nextPipeStats: pipeChanged ? nextPipes : null,
+  };
 }
 
 let simStarted = false;
+let foregroundTimer: ReturnType<typeof setInterval> | null = null;
+let backgroundExpiryTimer: ReturnType<typeof setInterval> | null = null;
+let telemetryPollFn: (() => Promise<void>) | null = null;
+
+function hasAnyActiveCountdown(): boolean {
+  return (
+    globalExpiresAt() !== null ||
+    pipes().some((p) => p.expiresAt !== null) ||
+    apps().some((a) => a.expiresAt !== null) ||
+    rules().some((r) => r.expiresAt !== null)
+  );
+}
+
+function processExpiriesAndUptime(tickUiClock: boolean): void {
+  const now = Date.now();
+  const hasAnyExpiry = hasAnyActiveCountdown();
+  if (tickUiClock && hasAnyExpiry) {
+    nowTickMs.set(now);
+  }
+  if (tickUiClock && engineRunning()) {
+    uptimeSeconds.update((s) => s + 1);
+  }
+
+  batch(() => {
+    const gExp = globalExpiresAt();
+    if (gExp && now >= gExp) {
+      globalExpiresAt.set(null);
+      globalBypass.set(true);
+      pushToast({ title: "全局临时控流倒计时已结束", description: "已自动切回直通模式", tone: "info" });
+    }
+
+    if (pipes().some((p) => p.expiresAt !== null && now >= p.expiresAt)) {
+      pipes.update((list) =>
+        list.map((p) => (p.expiresAt && now >= p.expiresAt ? { ...p, enabled: false, expiresAt: null } : p)),
+      );
+    }
+    if (apps().some((a) => a.expiresAt !== null && now >= a.expiresAt)) {
+      apps.update((list) =>
+        list.map((a) => (a.expiresAt && now >= a.expiresAt ? { ...a, enabled: false, expiresAt: null } : a)),
+      );
+    }
+    if (rules().some((r) => r.expiresAt !== null && now >= r.expiresAt)) {
+      rules.update((list) =>
+        list.map((r) => (r.expiresAt && now >= r.expiresAt ? { ...r, enabled: false, expiresAt: null } : r)),
+      );
+    }
+  });
+}
+
+function stopForegroundTimer(): void {
+  if (foregroundTimer !== null) {
+    clearInterval(foregroundTimer);
+    foregroundTimer = null;
+  }
+}
+
+function stopBackgroundExpiryTimer(): void {
+  if (backgroundExpiryTimer !== null) {
+    clearInterval(backgroundExpiryTimer);
+    backgroundExpiryTimer = null;
+  }
+}
+
+function syncBackgroundExpiryTimer(): void {
+  if (!simStarted) return;
+  if (uiActive()) {
+    stopBackgroundExpiryTimer();
+    return;
+  }
+  if (hasAnyActiveCountdown()) {
+    if (backgroundExpiryTimer === null) {
+      backgroundExpiryTimer = setInterval(() => {
+        processExpiriesAndUptime(false);
+        if (!hasAnyActiveCountdown()) {
+          stopBackgroundExpiryTimer();
+        }
+      }, 1000);
+    }
+  } else {
+    stopBackgroundExpiryTimer();
+  }
+}
+
+function startForegroundTimer(): void {
+  stopBackgroundExpiryTimer();
+  if (foregroundTimer !== null) return;
+  foregroundTimer = setInterval(() => {
+    pollAgentApiHistoryIfChanged();
+    processExpiriesAndUptime(true);
+    void telemetryPollFn?.();
+  }, 1000);
+}
+
+/** Suspends or resumes foreground GUI telemetry & native ETW accumulation on tray/minimize transitions. */
+export function onWindowVisibilityChanged(active: boolean): void {
+  try {
+    SystemProbe.setTelemetryActive(active);
+  } catch {
+    // Ignore in environments where native probe is unavailable
+  }
+  if (!simStarted) return;
+  if (active) {
+    startForegroundTimer();
+    pollAgentApiHistoryIfChanged();
+    void telemetryPollFn?.();
+  } else {
+    stopForegroundTimer();
+    syncBackgroundExpiryTimer();
+  }
+}
+
+/** Flushes pending persisted configuration and stops telemetry timers prior to app exit. */
+export async function shutdownCleanup(): Promise<void> {
+  stopForegroundTimer();
+  stopBackgroundExpiryTimer();
+  try {
+    SystemProbe.setTelemetryActive(false);
+  } catch {
+    // Ignore
+  }
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+    persistStateNow();
+  }
+}
 
 export function startSimulationLoop(): () => void {
   if (simStarted) return () => {};
@@ -976,69 +1248,104 @@ export function startSimulationLoop(): () => void {
   let inFlight = false;
 
   const pollRealTelemetry = async () => {
-    if (inFlight) return;
+    if (!uiActive() || inFlight) return;
     inFlight = true;
     try {
-      const sample = await SystemProbe.sampleNetwork();
+      const tab = activeTab();
+      const paused = connectionsPaused();
+      const tier: "minimal" | "apps" | "full" =
+        tab === "connections" && !paused
+          ? "full"
+          : tab === "overview" || tab === "apps" || apps().length > 0
+            ? "apps"
+            : "minimal";
+
+      const sample = await SystemProbe.sampleNetworkTiered(tier);
+      if (!uiActive()) return;
+
       const downBps = Math.max(0, Math.round(sample.totalDownBps));
       const upBps = Math.max(0, Math.round(sample.totalUpBps));
 
-      systemLiveDownBps.set(downBps);
-      systemLiveUpBps.set(upBps);
-
-      runningProcesses.set(
-        sample.processes.map((p) => ({
-          name: p.name,
-          exePath: p.exePath,
-          pid: p.pid,
-          parentPid: p.parentPid,
-          childCount: p.childCount,
-          hasFullPath: p.hasFullPath,
-        })),
+      const { nextRuntimeMap, nextPipeStats } = computeAppRuntimeState(
+        apps(),
+        sample.rawProcesses,
+        sample.appTraffic,
+        appRuntimeMap(),
+        pipeLiveStats(),
       );
 
-      if (!connectionsPaused()) {
-        connections.set(
-          sample.connections.map((c) => ({
-            id: c.id,
-            appName: c.appName,
-            exePath: c.exePath,
-            pid: c.pid,
-            parentAppName: c.parentAppName ?? null,
-            protocol: "TCP",
-            localAddr: c.localAddr,
-            localPort: c.localPort,
-            remoteAddr: c.remoteAddr,
-            remotePort: c.remotePort,
-            remoteDomain: null,
-            isLan: c.isLan,
-            isDns: false,
-            direction: "outbound",
-            demandDownBps: 0,
-            demandUpBps: 0,
-            liveDownBps: 0,
-            liveUpBps: 0,
-            injectedDelayedPkts: 0,
-            injectedLostPkts: 0,
-          })),
-        );
-      }
-
-      const syncedApps = syncAppProcesses(apps(), sample.rawProcesses);
-      if (syncedApps) {
-        apps.set(syncedApps);
-      }
-
       seq += 1;
-      trafficHistory.update((hist) => [
-        ...hist.slice(-39),
-        {
-          idx: seq,
-          label: "实时",
-          downMbps: Number(((downBps * 8) / 1_000_000).toFixed(2)),
-          upMbps: Number(((upBps * 8) / 1_000_000).toFixed(2)),
-        },
-      ]);
+      batch(() => {
+        systemLiveDownBps.set(downBps);
+        systemLiveUpBps.set(upBps);
+
+        const src = sample.perAppSpeedSource;
+        if (src === "etw" || src === "needs_elevation" || src === "unsupported") {
+          perAppSpeedSource.set(src);
+        }
+
+        if (tier === "full" && !connectionsPaused()) {
+          connections.set(
+            sample.connections.map((c) => ({
+              id: c.id,
+              appName: c.appName,
+              exePath: c.exePath,
+              pid: c.pid,
+              parentAppName: c.parentAppName ?? null,
+              protocol: "TCP",
+              localAddr: c.localAddr,
+              localPort: c.localPort,
+              remoteAddr: c.remoteAddr,
+              remotePort: c.remotePort,
+              remoteDomain: null,
+              isLan: c.isLan,
+              isDns: false,
+              direction: "outbound",
+              demandDownBps: 0,
+              demandUpBps: 0,
+              liveDownBps: 0,
+              liveUpBps: 0,
+              injectedDelayedPkts: 0,
+              injectedLostPkts: 0,
+            })),
+          );
+
+          appTrafficList.set(
+            sample.appTraffic.map((a) => ({
+              appKey: a.appKey,
+              name: a.name,
+              exePath: a.exePath,
+              pid: a.pid,
+              processCount: a.processCount,
+              connectionCount: a.connectionCount,
+              lanConnectionCount: a.lanConnectionCount,
+              wanConnectionCount: a.wanConnectionCount,
+              liveDownBps: Math.max(0, Math.round(a.liveDownBps)),
+              liveUpBps: Math.max(0, Math.round(a.liveUpBps)),
+              totalDownBytes: Math.max(0, Math.round(a.totalDownBytes)),
+              totalUpBytes: Math.max(0, Math.round(a.totalUpBytes)),
+              hasFullPath: a.hasFullPath,
+            })),
+          );
+        }
+
+        if (nextRuntimeMap !== null) {
+          appRuntimeMap.set(nextRuntimeMap);
+        }
+        if (nextPipeStats !== null) {
+          pipeLiveStats.set(nextPipeStats);
+        }
+
+        trafficHistory.update((hist) => [
+          ...hist.slice(-39),
+          {
+            idx: seq,
+            label: "实时",
+            downMbps: Number(((downBps * 8) / 1_000_000).toFixed(2)),
+            upMbps: Number(((upBps * 8) / 1_000_000).toFixed(2)),
+          },
+        ]);
+      });
     } catch {
       // Ignore transient telemetry errors
     } finally {
@@ -1046,54 +1353,19 @@ export function startSimulationLoop(): () => void {
     }
   };
 
-  void pollRealTelemetry();
+  telemetryPollFn = pollRealTelemetry;
 
-  const timer = setInterval(() => {
-    pollAgentApiHistoryIfChanged();
-    const now = Date.now();
-    const hasAnyExpiry =
-      globalExpiresAt() !== null ||
-      pipes().some((p) => p.expiresAt !== null) ||
-      apps().some((a) => a.expiresAt !== null) ||
-      rules().some((r) => r.expiresAt !== null);
-    if (hasAnyExpiry) {
-      nowTickMs.set(now);
-    }
-
-    if (engineRunning()) {
-      uptimeSeconds.update((s) => s + 1);
-    }
-
-    // Expire global countdown
-    const gExp = globalExpiresAt();
-    if (gExp && now >= gExp) {
-      globalExpiresAt.set(null);
-      globalBypass.set(true);
-      pushToast({ title: "全局临时控流倒计时已结束", description: "已自动切回直通模式", tone: "info" });
-    }
-
-    // Expire per-item countdowns (only mutate arrays when an expiry actually triggers)
-    if (pipes().some((p) => p.expiresAt !== null && now >= p.expiresAt)) {
-      pipes.update((list) =>
-        list.map((p) => (p.expiresAt && now >= p.expiresAt ? { ...p, enabled: false, expiresAt: null } : p)),
-      );
-    }
-    if (apps().some((a) => a.expiresAt !== null && now >= a.expiresAt)) {
-      apps.update((list) =>
-        list.map((a) => (a.expiresAt && now >= a.expiresAt ? { ...a, enabled: false, expiresAt: null } : a)),
-      );
-    }
-    if (rules().some((r) => r.expiresAt !== null && now >= r.expiresAt)) {
-      rules.update((list) =>
-        list.map((r) => (r.expiresAt && now >= r.expiresAt ? { ...r, enabled: false, expiresAt: null } : r)),
-      );
-    }
-
+  if (uiActive()) {
     void pollRealTelemetry();
-  }, 1000);
+    startForegroundTimer();
+  } else {
+    syncBackgroundExpiryTimer();
+  }
 
   return () => {
-    clearInterval(timer);
+    stopForegroundTimer();
+    stopBackgroundExpiryTimer();
+    telemetryPollFn = null;
     simStarted = false;
   };
 }

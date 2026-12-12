@@ -1,4 +1,4 @@
-import { Scroll, Text, View } from "nsh";
+import { Scroll, Text, View, computed } from "nsh";
 import {
   AppleCard,
   Icon,
@@ -24,6 +24,7 @@ import {
   connections,
   downloadHistory,
   engineRunning,
+  getAppRuntime,
   getPipeLiveSpeed,
   globalBypass,
   helperInstalled,
@@ -54,12 +55,19 @@ export function OverviewPage() {
 
   const totalDownBps = () => systemLiveDownBps();
   const totalUpBps = () => systemLiveUpBps();
-  const totalDelayedPkts = () => connections().reduce((s, c) => s + c.injectedDelayedPkts, 0);
-  const totalLostPkts = () => connections().reduce((s, c) => s + c.injectedLostPkts, 0);
+  const totalDelayedPkts = computed(() =>
+    connections().reduce((s, c) => s + c.injectedDelayedPkts, 0),
+  );
+  const totalLostPkts = computed(() =>
+    connections().reduce((s, c) => s + c.injectedLostPkts, 0),
+  );
 
-  const activePipes = () => pipes().filter((p) => p.enabled);
-  const activeCustomApps = () => apps().filter((a) => a.enabled && a.binding.kind !== "followPipeGroup");
-  const activeRules = () => rules().filter((r) => r.enabled);
+  const activePipes = computed(() => pipes().filter((p) => p.enabled));
+  const enabledAppCount = computed(() => apps().filter((a) => a.enabled).length);
+  const activeCustomApps = computed(() =>
+    apps().filter((a) => a.enabled && a.binding.kind !== "followPipeGroup"),
+  );
+  const activeRules = computed(() => rules().filter((r) => r.enabled));
   const hasAnyActiveControl = () =>
     activePipes().length > 0 || activeCustomApps().length > 0 || activeRules().length > 0;
 
@@ -126,7 +134,7 @@ export function OverviewPage() {
                 {engineRunning() && !globalBypass()
                   ? t("overviewShapedSummary", {
                       pipes: activePipes().length,
-                      apps: apps().filter((a) => a.enabled).length,
+                      apps: enabledAppCount(),
                     })
                   : t("overviewBypassUnlimited")}
               </Text>
@@ -264,7 +272,7 @@ export function OverviewPage() {
                   class="text-[18px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
                   style={TABULAR_NUMS_STYLE}
                 >
-                  {apps().filter((a) => a.enabled).length}
+                  {enabledAppCount()}
                 </Text>
               </View>
             </View>
@@ -386,6 +394,7 @@ export function OverviewPage() {
 
             {activeCustomApps().map((app) => {
               const resolved = resolveBindingPipe(app.binding, pipes(), null);
+              const rt = () => getAppRuntime(app);
               const cd = () => formatCountdown(app.expiresAt, nowTickMs());
               return (
                 <View class="flex-row items-center justify-between gap-3 px-3 py-2.5 rounded-[11px] bg-black/[0.02] hover:bg-black/[0.04] dark:bg-white/[0.03] dark:hover:bg-white/[0.06] border border-black/[0.04] dark:border-white/[0.06]">
@@ -407,8 +416,8 @@ export function OverviewPage() {
                           {t("overviewAppPrefix", { name: app.name })}
                         </Text>
                         <UiBadge label={t("overviewSelfPriority")} tone="primary" />
-                        {app.includeChildren && app.childTree.length > 0 && (
-                          <UiBadge label={t("overviewChildCount", { count: app.childTree.length })} tone="neutral" icon="gitBranch" />
+                        {app.includeChildren && rt().childTree.length > 0 && (
+                          <UiBadge label={t("overviewChildCount", { count: rt().childTree.length })} tone="neutral" icon="gitBranch" />
                         )}
                         {cd() && <UiBadge label={t("commonRemaining", { time: cd()! })} tone="warning" icon="clock" />}
                       </View>
@@ -416,7 +425,7 @@ export function OverviewPage() {
                         class="text-[11.5px] text-[#5C5C62] dark:text-[#8E8E93] truncate"
                         style={TABULAR_NUMS_STYLE}
                       >
-                        {resolved.pipe ? formatPipeSummary(resolved.pipe) : t("commonUnlimited")} · {t("commonRealtime")} ↓{formatSpeed(app.liveDownBps)} ↑{formatSpeed(app.liveUpBps)}
+                        {resolved.pipe ? formatPipeSummary(resolved.pipe) : t("commonUnlimited")} · {t("commonRealtime")} ↓{formatSpeed(rt().liveDownBps)} ↑{formatSpeed(rt().liveUpBps)}
                       </Text>
                     </View>
                   </View>

@@ -1,4 +1,8 @@
 use nsh_core::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static TELEMETRY_ACTIVE: AtomicBool = AtomicBool::new(true);
 
 /// Deduplicated running application process entry for the Add App picker.
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -57,7 +61,38 @@ pub struct LiveConnEntry {
     pub is_lan: bool,
 }
 
-/// Combined real Windows network throughput, socket table, and process snapshot.
+/// Per-application aggregated network telemetry and live speed snapshot.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct AppTrafficEntry {
+    /// Stable normalized grouping key (lowercased full path or process name).
+    pub app_key: String,
+    /// Executable file name (e.g. "chrome.exe").
+    pub name: String,
+    /// Full path when resolved, or process name fallback.
+    pub exe_path: String,
+    /// Primary representative PID.
+    pub pid: u32,
+    /// Number of running instances merged into this application entry.
+    pub process_count: u32,
+    /// Total active remote TCP sockets owned by this application.
+    pub connection_count: u32,
+    /// Active LAN/loopback sockets owned by this application.
+    pub lan_connection_count: u32,
+    /// Active WAN/Internet sockets owned by this application.
+    pub wan_connection_count: u32,
+    /// Measured live download rate in bytes per second (ETW).
+    pub live_down_bps: f64,
+    /// Measured live upload rate in bytes per second (ETW).
+    pub live_up_bps: f64,
+    /// Cumulative download bytes observed in this session (ETW).
+    pub total_down_bytes: f64,
+    /// Cumulative upload bytes observed in this session (ETW).
+    pub total_up_bytes: f64,
+    /// Whether the full filesystem path was resolved.
+    pub has_full_path: bool,
+}
+
+/// Combined real Windows network throughput, per-app rates, socket table, and process snapshot.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct NetworkSample {
     /// Measured physical/active NIC download throughput in bytes per second.
@@ -66,6 +101,10 @@ pub struct NetworkSample {
     pub total_up_bps: f64,
     /// Active remote TCP connections mapped to owning processes.
     pub connections: Vec<LiveConnEntry>,
+    /// Aggregated per-application traffic summary sorted by bandwidth/connections.
+    pub app_traffic: Vec<AppTrafficEntry>,
+    /// Data source for per-app live speeds (`"etw"` | `"needs_elevation"` | `"unsupported"`).
+    pub per_app_speed_source: String,
     /// Deduplicated running processes.
     pub processes: Vec<ProcessEntry>,
     /// Full raw process list for parent-child matching.
@@ -85,17 +124,34 @@ impl SystemProbe {
             .unwrap_or_default()
     }
 
-    /// Samples real NIC throughput delta (bytes/sec), active TCP sockets, and running processes.
+    /// Samples real NIC throughput delta (bytes/sec), per-app ETW rates, TCP sockets, and processes.
     pub async fn sample_network() -> NetworkSample {
-        blocking(platform::sample_network_sync)
+        Self::sample_network_tiered("full_picker".to_owned()).await
+    }
+
+    /// Samples Windows network telemetry at the requested detail tier:
+    /// `"minimal"` (NIC throughput only), `"apps"` (+ cached processes & ETW app traffic),
+    /// `"full"` (+ active TCP connections), or `"full_picker"` (+ deduped process picker list).
+    pub async fn sample_network_tiered(mode: String) -> NetworkSample {
+        blocking(move || platform::sample_network_tiered_sync(&mode))
             .await
             .unwrap_or_else(|_| NetworkSample {
                 total_down_bps: 0.0,
                 total_up_bps: 0.0,
                 connections: Vec::new(),
+                app_traffic: Vec::new(),
+                per_app_speed_source: "unsupported".to_owned(),
                 processes: Vec::new(),
                 raw_processes: Vec::new(),
             })
+    }
+
+    /// Enables or suspends native background ETW accumulation and clears stale delta baselines on pause.
+    pub fn set_telemetry_active(active: bool) {
+        TELEMETRY_ACTIVE.store(active, Ordering::Relaxed);
+        if !active {
+            platform::reset_telemetry_baselines();
+        }
     }
 
     /// Opens the native executable file picker and returns the selected path, if any.
@@ -113,15 +169,282 @@ impl SystemProbe {
     }
 }
 
+/// Monotonic generation-based cache mapping `(pid, lowercase_name)` to resolved executable path.
+#[derive(Debug, Default)]
+pub(crate) struct PidPathCache {
+    generation: u64,
+    entries: HashMap<(u32, String), (u64, String)>,
+}
+
+impl PidPathCache {
+    pub(crate) fn begin_frame(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    pub(crate) fn resolve<F>(&mut self, pid: u32, name: &str, frame_gen: u64, lookup: F) -> String
+    where
+        F: FnOnce(u32) -> Option<String>,
+    {
+        let key = (pid, name.to_lowercase());
+        if let Some((entry_gen, cached_path)) = self.entries.get_mut(&key) {
+            *entry_gen = frame_gen;
+            return cached_path.clone();
+        }
+        let resolved = lookup(pid).unwrap_or_else(|| name.to_owned());
+        self.entries.insert(key, (frame_gen, resolved.clone()));
+        resolved
+    }
+
+    pub(crate) fn prune_stale(&mut self, frame_gen: u64) {
+        self.entries.retain(|_, (entry_gen, _)| *entry_gen == frame_gen);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Drops ETW byte counters for PIDs that are no longer running to keep memory bounded.
+pub(crate) fn prune_totals_to_live_pids(
+    totals: &mut HashMap<u32, (u64, u64)>,
+    live_pids: &HashSet<u32>,
+) {
+    totals.retain(|pid, _| live_pids.contains(pid));
+}
+
+/// Parses `Microsoft-Windows-Kernel-Network` ETW Send/Recv events into `(pid, down_bytes, up_bytes)`.
+pub(crate) fn parse_kernel_network_event(
+    event_id: u16,
+    header_pid: u32,
+    user_data: &[u8],
+) -> Option<(u32, u64, u64)> {
+    // 10/11: TCPv4 Send/Recv, 26/27: TCPv6 Send/Recv, 42/43: UDPv4 Send/Recv, 58/59: UDPv6 Send/Recv
+    let is_up = matches!(event_id, 10 | 26 | 42 | 58);
+    let is_down = matches!(event_id, 11 | 27 | 43 | 59);
+    if !is_up && !is_down {
+        return None;
+    }
+    if user_data.len() < 8 {
+        return None;
+    }
+    let payload_pid = u32::from_le_bytes([user_data[0], user_data[1], user_data[2], user_data[3]]);
+    let size = u32::from_le_bytes([user_data[4], user_data[5], user_data[6], user_data[7]]) as u64;
+    if size == 0 {
+        return None;
+    }
+    let pid = if payload_pid != 0 {
+        payload_pid
+    } else if header_pid != 0 && header_pid != u32::MAX {
+        header_pid
+    } else {
+        return None;
+    };
+    if is_down {
+        Some((pid, size, 0))
+    } else {
+        Some((pid, 0, size))
+    }
+}
+
+/// Merges per-PID ETW rates and active TCP sockets into per-application summaries sorted by activity.
+pub(crate) fn aggregate_app_traffic(
+    raw: &[RawProcessNode],
+    conns: &[LiveConnEntry],
+    pid_metrics: &std::collections::HashMap<u32, (f64, f64, u64, u64)>,
+) -> Vec<AppTrafficEntry> {
+    use std::collections::{HashMap, HashSet};
+
+    let proc_by_pid: HashMap<u32, &RawProcessNode> = raw.iter().map(|n| (n.pid, n)).collect();
+
+    struct Acc {
+        app_key: String,
+        name: String,
+        exe_path: String,
+        pid: u32,
+        has_full_path: bool,
+        pids: HashSet<u32>,
+        connection_count: u32,
+        lan_connection_count: u32,
+        wan_connection_count: u32,
+        live_down_bps: f64,
+        live_up_bps: f64,
+        total_down_bytes: u64,
+        total_up_bytes: u64,
+    }
+
+    let mut groups: HashMap<String, Acc> = HashMap::new();
+
+    fn ensure_group<'a>(
+        groups: &'a mut HashMap<String, Acc>,
+        proc_by_pid: &HashMap<u32, &RawProcessNode>,
+        pid: u32,
+    ) -> Option<&'a mut Acc> {
+        let node = proc_by_pid.get(&pid)?;
+        let has_full = node.exe_path.contains('\\') || node.exe_path.contains('/');
+        let key = if has_full {
+            node.exe_path.to_lowercase()
+        } else {
+            node.name.to_lowercase()
+        };
+        let entry = groups
+            .entry(key.clone())
+            .and_modify(|g| {
+                g.pids.insert(pid);
+                if !g.has_full_path && has_full {
+                    g.has_full_path = true;
+                    g.exe_path = node.exe_path.clone();
+                    g.pid = pid;
+                }
+            })
+            .or_insert_with(|| {
+                let mut pids = HashSet::new();
+                pids.insert(pid);
+                Acc {
+                    app_key: key,
+                    name: node.name.clone(),
+                    exe_path: node.exe_path.clone(),
+                    pid,
+                    has_full_path: has_full,
+                    pids,
+                    connection_count: 0,
+                    lan_connection_count: 0,
+                    wan_connection_count: 0,
+                    live_down_bps: 0.0,
+                    live_up_bps: 0.0,
+                    total_down_bytes: 0,
+                    total_up_bytes: 0,
+                }
+            });
+        Some(entry)
+    }
+
+    for conn in conns {
+        let g = if let Some(found) = ensure_group(&mut groups, &proc_by_pid, conn.pid) {
+            found
+        } else {
+            let fallback_key = conn.app_name.to_lowercase();
+            groups
+                .entry(fallback_key.clone())
+                .and_modify(|g| {
+                    g.pids.insert(conn.pid);
+                })
+                .or_insert_with(|| {
+                    let mut pids = HashSet::new();
+                    pids.insert(conn.pid);
+                    Acc {
+                        app_key: fallback_key,
+                        name: conn.app_name.clone(),
+                        exe_path: conn.exe_path.clone(),
+                        pid: conn.pid,
+                        has_full_path: conn.exe_path.contains('\\') || conn.exe_path.contains('/'),
+                        pids,
+                        connection_count: 0,
+                        lan_connection_count: 0,
+                        wan_connection_count: 0,
+                        live_down_bps: 0.0,
+                        live_up_bps: 0.0,
+                        total_down_bytes: 0,
+                        total_up_bytes: 0,
+                    }
+                })
+        };
+        g.connection_count = g.connection_count.saturating_add(1);
+        if conn.is_lan {
+            g.lan_connection_count = g.lan_connection_count.saturating_add(1);
+        } else {
+            g.wan_connection_count = g.wan_connection_count.saturating_add(1);
+        }
+    }
+
+    for (&pid, &(down_bps, up_bps, tot_down, tot_up)) in pid_metrics {
+        if down_bps <= 0.0 && up_bps <= 0.0 && tot_down == 0 && tot_up == 0 {
+            continue;
+        }
+        let Some(g) = ensure_group(&mut groups, &proc_by_pid, pid) else {
+            continue;
+        };
+        g.live_down_bps += down_bps;
+        g.live_up_bps += up_bps;
+        g.total_down_bytes = g.total_down_bytes.saturating_add(tot_down);
+        g.total_up_bytes = g.total_up_bytes.saturating_add(tot_up);
+    }
+
+    // Count all sibling PIDs sharing an active app_key for accurate process_count
+    let mut all_key_pids: HashMap<String, usize> = HashMap::new();
+    for node in raw {
+        let full = node.exe_path.contains('\\') || node.exe_path.contains('/');
+        let key = if full {
+            node.exe_path.to_lowercase()
+        } else {
+            node.name.to_lowercase()
+        };
+        if groups.contains_key(&key) {
+            *all_key_pids.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    let mut out: Vec<AppTrafficEntry> = groups
+        .into_values()
+        .filter(|g| {
+            g.connection_count > 0
+                || g.live_down_bps > 0.0
+                || g.live_up_bps > 0.0
+                || g.total_down_bytes > 0
+                || g.total_up_bytes > 0
+        })
+        .map(|g| {
+            let proc_count = all_key_pids
+                .get(&g.app_key)
+                .copied()
+                .unwrap_or_else(|| g.pids.len())
+                .max(1) as u32;
+            AppTrafficEntry {
+                app_key: g.app_key,
+                name: g.name,
+                exe_path: g.exe_path,
+                pid: g.pid,
+                process_count: proc_count,
+                connection_count: g.connection_count,
+                lan_connection_count: g.lan_connection_count,
+                wan_connection_count: g.wan_connection_count,
+                live_down_bps: g.live_down_bps,
+                live_up_bps: g.live_up_bps,
+                total_down_bytes: g.total_down_bytes as f64,
+                total_up_bytes: g.total_up_bytes as f64,
+                has_full_path: g.has_full_path,
+            }
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        let ta = a.live_down_bps + a.live_up_bps;
+        let tb = b.live_down_bps + b.live_up_bps;
+        tb.partial_cmp(&ta)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.connection_count.cmp(&a.connection_count))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    out
+}
+
 #[cfg(windows)]
 mod platform {
-    use super::{LiveConnEntry, NetworkSample, ProcessEntry, RawProcessNode};
-    use std::collections::HashMap;
+    use super::{
+        LiveConnEntry, NetworkSample, PidPathCache, ProcessEntry, RawProcessNode,
+        TELEMETRY_ACTIVE, aggregate_app_traffic, parse_kernel_network_event,
+        prune_totals_to_live_pids,
+    };
+    use std::collections::{HashMap, HashSet};
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
-    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, NO_ERROR,
+    };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         FreeMibTable, GetExtendedTcpTable, GetIfTable2, MIB_IF_TABLE2, MIB_TCPTABLE_OWNER_PID,
         TCP_TABLE_OWNER_PID_ALL,
@@ -131,12 +454,20 @@ mod platform {
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
+    use windows_sys::Win32::System::Diagnostics::Etw::{
+        CloseTrace, CONTROLTRACE_HANDLE, ControlTraceW, ENABLE_TRACE_PARAMETERS, EnableTraceEx2,
+        EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
+        EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, OpenTraceW,
+        PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, ProcessTrace, StartTraceW,
+        WNODE_FLAG_TRACED_GUID,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
     };
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -145,8 +476,276 @@ mod platform {
         BIF_NEWDIALOGSTYLE, BIF_NONEWFOLDERBUTTON, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
         SHBrowseForFolderW, SHGetPathFromIDListW,
     };
+    use windows_sys::core::GUID;
+
+    // Microsoft-Windows-Kernel-Network {7dd42a49-5329-4832-8dfd-43d979153a88}
+    const KERNEL_NETWORK_GUID: GUID = GUID {
+        data1: 0x7dd42a49,
+        data2: 0x5329,
+        data3: 0x4832,
+        data4: [0x8d, 0xfd, 0x43, 0xd9, 0x79, 0x15, 0x3a, 0x88],
+    };
+
+    struct EtwCollectorState {
+        totals: HashMap<u32, (u64, u64)>,
+        prev_sample: Option<(Instant, HashMap<u32, (u64, u64)>)>,
+        source_mode: &'static str,
+    }
 
     static PREV_NET: Mutex<Option<(Instant, u64, u64)>> = Mutex::new(None);
+    static ETW_STATE: OnceLock<Mutex<EtwCollectorState>> = OnceLock::new();
+    static ETW_INIT: OnceLock<()> = OnceLock::new();
+    static PID_PATH_CACHE: OnceLock<Mutex<PidPathCache>> = OnceLock::new();
+
+    fn pid_path_cache() -> &'static Mutex<PidPathCache> {
+        PID_PATH_CACHE.get_or_init(|| Mutex::new(PidPathCache::default()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn pid_path_cache_for_bench() -> &'static Mutex<PidPathCache> {
+        pid_path_cache()
+    }
+
+    pub fn reset_telemetry_baselines() {
+        if let Ok(mut guard) = PREV_NET.lock() {
+            *guard = None;
+        }
+        if let Some(etw_mutex) = ETW_STATE.get() {
+            if let Ok(mut guard) = etw_mutex.lock() {
+                guard.prev_sample = None;
+            }
+        }
+    }
+
+    fn etw_state() -> &'static Mutex<EtwCollectorState> {
+        ETW_STATE.get_or_init(|| {
+            Mutex::new(EtwCollectorState {
+                totals: HashMap::new(),
+                prev_sample: None,
+                source_mode: "needs_elevation",
+            })
+        })
+    }
+
+    pub(super) unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
+        if !TELEMETRY_ACTIVE.load(Ordering::Relaxed) || record.is_null() {
+            return;
+        }
+        let rec = unsafe { &*record };
+        let pid_guid = rec.EventHeader.ProviderId;
+        if pid_guid.data1 != KERNEL_NETWORK_GUID.data1
+            || pid_guid.data2 != KERNEL_NETWORK_GUID.data2
+            || pid_guid.data3 != KERNEL_NETWORK_GUID.data3
+            || pid_guid.data4 != KERNEL_NETWORK_GUID.data4
+        {
+            return;
+        }
+        let user_data: &[u8] = if !rec.UserData.is_null() && rec.UserDataLength > 0 {
+            unsafe {
+                std::slice::from_raw_parts(rec.UserData as *const u8, rec.UserDataLength as usize)
+            }
+        } else {
+            &[]
+        };
+        if let Some((pid, down, up)) = parse_kernel_network_event(
+            rec.EventHeader.EventDescriptor.Id,
+            rec.EventHeader.ProcessId,
+            user_data,
+        ) {
+            if let Ok(mut guard) = etw_state().lock() {
+                let entry = guard.totals.entry(pid).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(down);
+                entry.1 = entry.1.saturating_add(up);
+            }
+        }
+    }
+
+    fn run_etw_network_loop() {
+        let pid = unsafe { GetCurrentProcessId() };
+        let session_name: Vec<u16> = format!("MioPipeNetTrace_{pid}\0").encode_utf16().collect();
+        let props_size = size_of::<EVENT_TRACE_PROPERTIES>() + (session_name.len() * 2) + 64;
+        let mut props_buf = vec![0u8; props_size];
+
+        let init_props = |buf: &mut [u8]| {
+            buf.fill(0);
+            let props = unsafe { &mut *(buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES) };
+            props.Wnode.BufferSize = buf.len() as u32;
+            props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+            props.Wnode.ClientContext = 1;
+            props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+            props.BufferSize = 64;
+            props.MinimumBuffers = 4;
+            props.MaximumBuffers = 16;
+            props.FlushTimer = 1;
+            props.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+            let name_dst = unsafe {
+                buf.as_mut_ptr()
+                    .add(size_of::<EVENT_TRACE_PROPERTIES>()) as *mut u16
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    session_name.as_ptr(),
+                    name_dst,
+                    session_name.len(),
+                );
+            }
+        };
+
+        // Clean any leftover session with same name first
+        init_props(&mut props_buf);
+        unsafe {
+            ControlTraceW(
+                CONTROLTRACE_HANDLE { Value: 0 },
+                session_name.as_ptr(),
+                props_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                EVENT_TRACE_CONTROL_STOP,
+            );
+        }
+
+        init_props(&mut props_buf);
+        let mut session_handle = CONTROLTRACE_HANDLE { Value: 0 };
+        let start_rc = unsafe {
+            StartTraceW(
+                &mut session_handle,
+                session_name.as_ptr(),
+                props_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+            )
+        };
+        if start_rc != NO_ERROR && start_rc != ERROR_ALREADY_EXISTS {
+            if let Ok(mut guard) = etw_state().lock() {
+                guard.source_mode = "needs_elevation";
+            }
+            return;
+        }
+
+        let enable_params = ENABLE_TRACE_PARAMETERS {
+            Version: 2,
+            EnableProperty: 0,
+            ControlFlags: 0,
+            SourceId: GUID {
+                data1: 0,
+                data2: 0,
+                data3: 0,
+                data4: [0; 8],
+            },
+            EnableFilterDesc: null_mut(),
+            FilterDescCount: 0,
+        };
+        // Keywords 0x10 (IPV4) | 0x20 (IPV6) on Microsoft-Windows-Kernel-Network
+        let enable_rc = unsafe {
+            EnableTraceEx2(
+                session_handle,
+                &KERNEL_NETWORK_GUID,
+                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                4,
+                0x10 | 0x20,
+                0,
+                0,
+                &enable_params,
+            )
+        };
+        if enable_rc != NO_ERROR {
+            unsafe {
+                ControlTraceW(
+                    session_handle,
+                    session_name.as_ptr(),
+                    props_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+            }
+            return;
+        }
+
+        let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { zeroed() };
+        logfile.LoggerName = session_name.as_ptr() as *mut u16;
+        logfile.Anonymous1.ProcessTraceMode =
+            PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        logfile.Anonymous2.EventRecordCallback = Some(etw_event_record_callback);
+
+        let trace_handle = unsafe { OpenTraceW(&mut logfile) };
+        if trace_handle.Value == u64::MAX {
+            unsafe {
+                ControlTraceW(
+                    session_handle,
+                    session_name.as_ptr(),
+                    props_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+            }
+            return;
+        }
+
+        if let Ok(mut guard) = etw_state().lock() {
+            guard.source_mode = "etw";
+        }
+
+        let handles = [trace_handle];
+        let _ = unsafe { ProcessTrace(handles.as_ptr(), 1, null(), null()) };
+
+        unsafe {
+            CloseTrace(trace_handle);
+            ControlTraceW(
+                session_handle,
+                session_name.as_ptr(),
+                props_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                EVENT_TRACE_CONTROL_STOP,
+            );
+        }
+    }
+
+    fn ensure_etw_collector_started() {
+        ETW_INIT.get_or_init(|| {
+            let _ = std::thread::Builder::new()
+                .name("miopipe-etw-net".to_owned())
+                .spawn(run_etw_network_loop);
+        });
+    }
+
+    fn current_etw_source_mode() -> &'static str {
+        match etw_state().lock() {
+            Ok(g) => g.source_mode,
+            Err(p) => p.into_inner().source_mode,
+        }
+    }
+
+    fn snapshot_pid_metrics(
+        live_pids: Option<&HashSet<u32>>,
+    ) -> (&'static str, HashMap<u32, (f64, f64, u64, u64)>) {
+        ensure_etw_collector_started();
+        let now = Instant::now();
+        let mut guard = match etw_state().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(live) = live_pids {
+            prune_totals_to_live_pids(&mut guard.totals, live);
+        }
+        let source = guard.source_mode;
+        let current = guard.totals.clone();
+        let mut metrics = HashMap::with_capacity(current.len());
+
+        if let Some((prev_time, ref prev_map)) = guard.prev_sample {
+            let dt = now.duration_since(prev_time).as_secs_f64();
+            for (&pid, &(down_tot, up_tot)) in &current {
+                let (prev_d, prev_u) = prev_map.get(&pid).copied().unwrap_or((down_tot, up_tot));
+                let (down_bps, up_bps) = if dt >= 0.05 {
+                    (
+                        down_tot.saturating_sub(prev_d) as f64 / dt,
+                        up_tot.saturating_sub(prev_u) as f64 / dt,
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                metrics.insert(pid, (down_bps, up_bps, down_tot, up_tot));
+            }
+        } else {
+            for (&pid, &(down_tot, up_tot)) in &current {
+                metrics.insert(pid, (0.0, 0.0, down_tot, up_tot));
+            }
+        }
+        guard.prev_sample = Some((now, current));
+        (source, metrics)
+    }
 
     fn utf16_z_to_string(buf: &[u16]) -> String {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -176,8 +775,13 @@ mod platform {
         }
     }
 
-    fn snapshot_processes() -> (Vec<RawProcessNode>, Vec<ProcessEntry>) {
+    pub(super) fn snapshot_processes(build_deduped: bool) -> (Vec<RawProcessNode>, Vec<ProcessEntry>) {
         let mut raw = Vec::new();
+        let mut cache_guard = match pid_path_cache().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let frame_gen = cache_guard.begin_frame();
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap == -1isize as *mut core::ffi::c_void || snap.is_null() {
@@ -196,7 +800,8 @@ mod platform {
                         && !name.eq_ignore_ascii_case("[System Process]")
                         && !name.eq_ignore_ascii_case("Registry")
                     {
-                        let exe_path = query_full_process_path(pid).unwrap_or_else(|| name.clone());
+                        let exe_path =
+                            cache_guard.resolve(pid, &name, frame_gen, query_full_process_path);
                         raw.push(RawProcessNode {
                             pid,
                             parent_pid,
@@ -210,6 +815,12 @@ mod platform {
                 }
             }
             CloseHandle(snap);
+        }
+        cache_guard.prune_stale(frame_gen);
+        drop(cache_guard);
+
+        if !build_deduped {
+            return (raw, Vec::new());
         }
 
         let mut grouped: HashMap<String, ProcessEntry> = HashMap::new();
@@ -252,7 +863,7 @@ mod platform {
     }
 
     pub fn list_processes_sync() -> Vec<ProcessEntry> {
-        let (_, deduped) = snapshot_processes();
+        let (_, deduped) = snapshot_processes(true);
         deduped
     }
 
@@ -423,14 +1034,37 @@ mod platform {
         conns
     }
 
-    pub fn sample_network_sync() -> NetworkSample {
+    pub fn sample_network_tiered_sync(mode: &str) -> NetworkSample {
         let (total_down_bps, total_up_bps) = sample_throughput_bps();
-        let (raw_processes, processes) = snapshot_processes();
-        let connections = sample_tcp_connections(&raw_processes);
+        if mode == "minimal" {
+            return NetworkSample {
+                total_down_bps,
+                total_up_bps,
+                connections: Vec::new(),
+                app_traffic: Vec::new(),
+                per_app_speed_source: current_etw_source_mode().to_owned(),
+                processes: Vec::new(),
+                raw_processes: Vec::new(),
+            };
+        }
+
+        let include_picker_processes = mode == "full_picker";
+        let include_connections = mode == "full" || mode == "full_picker";
+        let (raw_processes, processes) = snapshot_processes(include_picker_processes);
+        let live_pids: HashSet<u32> = raw_processes.iter().map(|n| n.pid).collect();
+        let connections = if include_connections {
+            sample_tcp_connections(&raw_processes)
+        } else {
+            Vec::new()
+        };
+        let (per_app_speed_source, pid_metrics) = snapshot_pid_metrics(Some(&live_pids));
+        let app_traffic = aggregate_app_traffic(&raw_processes, &connections, &pid_metrics);
         NetworkSample {
             total_down_bps,
             total_up_bps,
             connections,
+            app_traffic,
+            per_app_speed_source: per_app_speed_source.to_owned(),
             processes,
             raw_processes,
         }
@@ -504,11 +1138,15 @@ mod platform {
         Vec::new()
     }
 
-    pub fn sample_network_sync() -> NetworkSample {
+    pub fn reset_telemetry_baselines() {}
+
+    pub fn sample_network_tiered_sync(_mode: &str) -> NetworkSample {
         NetworkSample {
             total_down_bps: 0.0,
             total_up_bps: 0.0,
             connections: Vec::new(),
+            app_traffic: Vec::new(),
+            per_app_speed_source: "unsupported".to_owned(),
             processes: Vec::new(),
             raw_processes: Vec::new(),
         }
@@ -520,5 +1158,255 @@ mod platform {
 
     pub fn pick_directory_sync() -> Option<String> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn parse_kernel_network_event_handles_tcp_udp_send_recv() {
+        let mut data = [0u8; 8];
+        data[0..4].copy_from_slice(&4321u32.to_le_bytes());
+        data[4..8].copy_from_slice(&1460u32.to_le_bytes());
+
+        // TCPv4 Send (10) & Recv (11)
+        assert_eq!(parse_kernel_network_event(10, 9999, &data), Some((4321, 0, 1460)));
+        assert_eq!(parse_kernel_network_event(11, 9999, &data), Some((4321, 1460, 0)));
+        // UDPv6 Send (58) & Recv (59)
+        assert_eq!(parse_kernel_network_event(58, 9999, &data), Some((4321, 0, 1460)));
+        assert_eq!(parse_kernel_network_event(59, 9999, &data), Some((4321, 1460, 0)));
+
+        // Falls back to header_pid if payload PID is 0
+        data[0..4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_kernel_network_event(27, 8888, &data), Some((8888, 1460, 0)));
+
+        // Ignores unrelated event IDs & truncated buffers
+        assert_eq!(parse_kernel_network_event(99, 8888, &data), None);
+        assert_eq!(parse_kernel_network_event(10, 8888, &[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn aggregate_app_traffic_merges_multi_process_apps_and_sorts() {
+        let raw = vec![
+            RawProcessNode {
+                pid: 100,
+                parent_pid: 1,
+                name: "chrome.exe".into(),
+                exe_path: r"C:\Program Files\Google\Chrome\chrome.exe".into(),
+            },
+            RawProcessNode {
+                pid: 101,
+                parent_pid: 100,
+                name: "chrome.exe".into(),
+                exe_path: r"C:\Program Files\Google\Chrome\chrome.exe".into(),
+            },
+            RawProcessNode {
+                pid: 200,
+                parent_pid: 1,
+                name: "steam.exe".into(),
+                exe_path: r"C:\Program Files (x86)\Steam\steam.exe".into(),
+            },
+            RawProcessNode {
+                pid: 300,
+                parent_pid: 1,
+                name: "notepad.exe".into(),
+                exe_path: r"C:\Windows\notepad.exe".into(),
+            },
+        ];
+
+        let conns = vec![
+            LiveConnEntry {
+                id: "c1".into(),
+                pid: 100,
+                app_name: "chrome.exe".into(),
+                exe_path: r"C:\Program Files\Google\Chrome\chrome.exe".into(),
+                parent_app_name: None,
+                protocol: "TCP".into(),
+                local_addr: "192.168.1.10".into(),
+                local_port: 50001,
+                remote_addr: "1.1.1.1".into(),
+                remote_port: 443,
+                is_lan: false,
+            },
+            LiveConnEntry {
+                id: "c2".into(),
+                pid: 101,
+                app_name: "chrome.exe".into(),
+                exe_path: r"C:\Program Files\Google\Chrome\chrome.exe".into(),
+                parent_app_name: None,
+                protocol: "TCP".into(),
+                local_addr: "192.168.1.10".into(),
+                local_port: 50002,
+                remote_addr: "192.168.1.1".into(),
+                remote_port: 80,
+                is_lan: true,
+            },
+            LiveConnEntry {
+                id: "c3".into(),
+                pid: 200,
+                app_name: "steam.exe".into(),
+                exe_path: r"C:\Program Files (x86)\Steam\steam.exe".into(),
+                parent_app_name: None,
+                protocol: "TCP".into(),
+                local_addr: "192.168.1.10".into(),
+                local_port: 50003,
+                remote_addr: "8.8.8.8".into(),
+                remote_port: 443,
+                is_lan: false,
+            },
+        ];
+
+        let mut pid_metrics = HashMap::new();
+        pid_metrics.insert(100, (1000.0, 200.0, 5000, 1000));
+        pid_metrics.insert(101, (500.0, 100.0, 2500, 500));
+        pid_metrics.insert(200, (9000.0, 300.0, 90000, 3000));
+
+        let agg = aggregate_app_traffic(&raw, &conns, &pid_metrics);
+        // Idle notepad.exe has neither sockets nor traffic so it is excluded
+        assert_eq!(agg.len(), 2);
+        // Steam is fastest -> sorted first
+        assert_eq!(agg[0].name, "steam.exe");
+        assert_eq!(agg[0].live_down_bps, 9000.0);
+        assert_eq!(agg[0].wan_connection_count, 1);
+
+        // Chrome multi-PID rows merged cleanly
+        assert_eq!(agg[1].name, "chrome.exe");
+        assert_eq!(agg[1].process_count, 2);
+        assert_eq!(agg[1].connection_count, 2);
+        assert_eq!(agg[1].wan_connection_count, 1);
+        assert_eq!(agg[1].lan_connection_count, 1);
+        assert_eq!(agg[1].live_down_bps, 1500.0);
+        assert_eq!(agg[1].live_up_bps, 300.0);
+        assert_eq!(agg[1].total_down_bytes, 7500.0);
+    }
+
+    #[test]
+    fn pid_path_cache_reuses_entries_and_prunes_exited_pids() {
+        let mut cache = PidPathCache::default();
+        let mut lookups = 0usize;
+
+        let g1 = cache.begin_frame();
+        let p1 = cache.resolve(101, "chrome.exe", g1, |_| {
+            lookups += 1;
+            Some(r"C:\Chrome\chrome.exe".to_owned())
+        });
+        let p2 = cache.resolve(202, "svchost.exe", g1, |_| {
+            lookups += 1;
+            None
+        });
+        cache.prune_stale(g1);
+        assert_eq!(p1, r"C:\Chrome\chrome.exe");
+        assert_eq!(p2, "svchost.exe");
+        assert_eq!(lookups, 2);
+        assert_eq!(cache.len(), 2);
+
+        // Frame 2: PID 101 stays (cache hit), PID 202 exited and is pruned
+        let g2 = cache.begin_frame();
+        let p1_again = cache.resolve(101, "Chrome.exe", g2, |_| {
+            lookups += 1;
+            Some(r"C:\ShouldNotBeCalled\chrome.exe".to_owned())
+        });
+        cache.prune_stale(g2);
+        assert_eq!(p1_again, r"C:\Chrome\chrome.exe");
+        assert_eq!(lookups, 2);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn prune_totals_to_live_pids_removes_exited_pids_without_touching_active_ones() {
+        let mut totals = HashMap::new();
+        totals.insert(100, (1024, 512));
+        totals.insert(200, (2048, 256));
+        totals.insert(300, (4096, 128));
+
+        let mut live = HashSet::new();
+        live.insert(100);
+        live.insert(300);
+
+        prune_totals_to_live_pids(&mut totals, &live);
+        assert_eq!(totals.len(), 2);
+        assert_eq!(totals.get(&100), Some(&(1024, 512)));
+        assert_eq!(totals.get(&200), None);
+        assert_eq!(totals.get(&300), Some(&(4096, 128)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Manual Windows host telemetry performance benchmark"]
+    fn perf_benchmark_win_telemetry() {
+        use std::time::Instant;
+
+        fn stats(mut samples: Vec<f64>) -> (f64, f64, f64) {
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let sum: f64 = samples.iter().sum();
+            let avg = sum / samples.len().max(1) as f64;
+            let p50 = samples[samples.len() / 2];
+            let p95_idx = ((samples.len() as f64) * 0.95).floor() as usize;
+            let p95 = samples[p95_idx.min(samples.len().saturating_sub(1))];
+            (avg, p50, p95)
+        }
+
+        // 1. Cold vs Warm snapshot_processes (PID_PATH_CACHE)
+        if let Ok(mut g) = platform::pid_path_cache_for_bench().lock() {
+            *g = PidPathCache::default();
+        }
+        let t_cold = Instant::now();
+        let (cold_raw, _) = platform::snapshot_processes(false);
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+        let mut warm_proc_ms = Vec::with_capacity(30);
+        for _ in 0..30 {
+            let t = Instant::now();
+            let _ = platform::snapshot_processes(false);
+            warm_proc_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let (warm_avg, warm_p50, warm_p95) = stats(warm_proc_ms);
+        println!(
+            "[RUST_BENCH] process_snapshot raw_procs={} cold={:.3}ms warm_avg={:.3}ms warm_p50={:.3}ms warm_p95={:.3}ms speedup={:.2}x",
+            cold_raw.len(),
+            cold_ms,
+            warm_avg,
+            warm_p50,
+            warm_p95,
+            cold_ms / warm_avg.max(0.001)
+        );
+
+        // 2. Tiered sampling (minimal / apps / full / full_picker)
+        for mode in ["minimal", "apps", "full", "full_picker"] {
+            // Warmup once
+            let warmup = platform::sample_network_tiered_sync(mode);
+            let mut times = Vec::with_capacity(30);
+            let mut last_conns = warmup.connections.len();
+            let mut last_apps = warmup.app_traffic.len();
+            let mut last_procs = warmup.processes.len();
+            for _ in 0..30 {
+                let t = Instant::now();
+                let s = platform::sample_network_tiered_sync(mode);
+                times.push(t.elapsed().as_secs_f64() * 1000.0);
+                last_conns = s.connections.len();
+                last_apps = s.app_traffic.len();
+                last_procs = s.processes.len();
+            }
+            let (avg, p50, p95) = stats(times);
+            println!(
+                "[RUST_BENCH] tier={mode} avg={:.3}ms p50={:.3}ms p95={:.3}ms conns={last_conns} apps={last_apps} picker_procs={last_procs}",
+                avg, p50, p95
+            );
+        }
+
+        // 3. Suspended ETW callback overhead (TELEMETRY_ACTIVE = false)
+        TELEMETRY_ACTIVE.store(false, Ordering::Relaxed);
+        let t_etw = Instant::now();
+        for _ in 0..1_000_000 {
+            unsafe {
+                platform::etw_event_record_callback(std::ptr::null_mut());
+            }
+        }
+        let etw_ns = t_etw.elapsed().as_nanos() as f64 / 1_000_000.0;
+        TELEMETRY_ACTIVE.store(true, Ordering::Relaxed);
+        println!("[RUST_BENCH] suspended_etw_gate={:.2}ns/call (1M calls)", etw_ns);
     }
 }

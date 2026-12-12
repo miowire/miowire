@@ -1,5 +1,5 @@
 import { expect, open, test } from "nsh/test";
-import { AgentApi } from "miopipe-native";
+import { AgentApi, SystemProbe } from "miopipe-native";
 
 test("MioPipe preserves scroll position on edits and supports bandwidth toggle + numeric presets", async () => {
   const app = await open("./App.tsx", {
@@ -137,23 +137,37 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
   await app.press("label:返回列表");
   await app.waitFor("新建规则 #1");
 
-  // 5. Connections: Real sockets list + Pause/Resume
+  // 5. Connections: Dual-view (By App w/ sorting & quick-add + Sockets) & Pause/Resume
   await app.press("label:连接");
+  await app.waitFor("按应用汇总");
+  await app.waitFor("按连接明细");
+  await app.waitFor("label:排序方式");
   await app.waitFor("暂停列表");
   await app.press("暂停列表");
   await app.waitFor("恢复刷新");
   await app.press("恢复刷新");
   await app.waitFor("暂停列表");
+  await app.press("按连接明细");
+  await app.waitFor("按应用汇总");
+  await app.press("按应用汇总");
 
-  // 6. Settings: Driver Stop/Start + Accent / Dark Theme
+  // 6. Settings: 4 Category Tabs (General / Engine / AI & Skill / Data) + Bilingual Switching
   await app.press("label:设置");
+  await app.waitFor("通用与外观");
   await app.waitFor("外观与桌面材质");
+  await app.press("label:紫色");
+  await app.press("深色");
+  await app.press("浅色");
+  await app.press("label:蓝色");
+
+  await app.press("引擎与安全阀");
+  await app.waitFor("特权分离与 WinDivert 2.2 驱动");
   await app.press("停止驱动引擎");
   await app.waitFor("驱动已停止");
   await app.press("启动驱动引擎");
   await app.waitFor("控流生效中");
-  await app.press("label:紫色");
-  await app.press("深色");
+
+  await app.press("AI 代理与 Skill");
   await app.waitFor("AI 代理访问 (Local API + Skill)");
   await app.waitFor("启用本地 AI HTTP API 服务");
   await app.waitFor("查看请求历史");
@@ -161,23 +175,35 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
   await app.waitFor("MioPipe AI Skill（薄 Skill · 动态发现）");
   await app.waitFor("复制 MD");
   await app.waitFor("重新检测");
-  await app.press("浅色");
-  await app.press("label:蓝色");
+  await app.press("label:查看 API 请求历史");
+  await app.waitFor("暂无 API 请求记录");
+  await app.press("label:关闭对话框");
 
-  // Language switcher + API Call History modal (works on both headless and --target windows)
+  await app.press("数据与诊断");
+  await app.waitFor("导出配置 JSON");
+  await app.waitFor("从剪贴板导入配置");
+  await app.waitFor("重置默认偏好");
+
+  // Language switcher + English tabs verification
+  await app.press("通用与外观");
+  await app.waitFor("关闭主窗口时最小化到系统托盘");
+  await app.press("label:关闭时最小化到托盘");
+  await app.press("label:关闭时最小化到托盘");
   await app.press("English");
   await app.waitFor("Appearance & Material");
   await app.waitFor("Overview");
+  await app.waitFor("Engine");
+  await app.waitFor("AI & Skill");
+  await app.waitFor("Data & Info");
+  await app.press("AI & Skill");
   await app.waitFor("AI Agent Access (Local API + Skill)");
   await app.press("label:查看 API 请求历史");
   await app.waitFor("No API requests yet");
   await app.press("label:关闭对话框");
 
+  await app.press("General");
   await app.press("简体中文");
   await app.waitFor("外观与桌面材质");
-  await app.press("label:查看 API 请求历史");
-  await app.waitFor("暂无 API 请求记录");
-  await app.press("label:关闭对话框");
 
   // Verify local Storage persistence snapshot (headless or supported hosts)
   try {
@@ -356,6 +382,7 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
 
       // Verify recorded API requests live in ApiHistoryDialog
       await app.press("label:设置");
+      await app.press("AI 代理与 Skill");
       await app.waitFor("label:查看 API 请求历史");
       await app.press("label:查看 API 请求历史");
       await app.waitFor("记录最近 100 条本机 AI HTTP 请求与耗时；敏感凭据字段已自动脱敏");
@@ -365,9 +392,23 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
       await app.waitFor("响应详情");
       await app.waitFor("请求详情");
       await app.press("label:关闭对话框");
+
+      // Headless-only: verify native tiered sampling & ETW telemetry pause/resume gate
+      SystemProbe.setTelemetryActive(false);
+      SystemProbe.setTelemetryActive(true);
+      const minimalSample = await SystemProbe.sampleNetworkTiered("minimal");
+      expect(minimalSample.connections.length).toBe(0);
+      expect(minimalSample.rawProcesses.length).toBe(0);
     } finally {
       AgentApi.stopEphemeral();
       AgentApi.clearHistory();
     }
   }
+  // Verify page transitions with computed runtime decoupling
+  await app.press("label:概览");
+  await app.waitFor("下载速率 (↓)");
+  await app.press("label:应用");
+  await app.waitFor("demo.exe");
+  await app.press("label:连接");
+  await app.waitFor("按应用汇总");
 }, 90_000);

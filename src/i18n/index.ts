@@ -118,7 +118,7 @@ const zhCN = {
   settingsAccentGreen: "绿色",
   settingsAccentGraphite: "石墨",
   settingsTrayTitle: "关闭主窗口时最小化到系统托盘",
-  settingsTrayDesc: "完全退出程序时将自动释放全部 WinDivert 驱动句柄",
+  settingsTrayDesc: "托盘后台时界面与采集自动休眠（几乎零开销），限速控流与 AI API 持续生效；完全退出时释放全部 WinDivert 驱动句柄",
 
   // SettingsPage - Section 2: AI Agent Local HTTP API + Skill
   settingsAiTitle: "AI 代理访问 (Local API + Skill)",
@@ -249,7 +249,41 @@ const zhCN = {
   rulesEmptyDesc: "通过 IP/CIDR、进程、域名或 Wirefilter 表达式匹配特定流量并绑定管道。",
   rulesCreateModalTitle: "新建匹配规则",
 
-  // ConnectionsPage
+  // Settings 4 Category Tabs
+  settingsTabGeneral: "通用与外观",
+  settingsTabEngine: "引擎与安全阀",
+  settingsTabAi: "AI 代理与 Skill",
+  settingsTabData: "数据与诊断",
+
+  // ConnectionsPage & Per-App Traffic Monitor
+  connViewByApp: "按应用汇总",
+  connViewSockets: "按连接明细",
+  connSortLabel: "排序",
+  connSortDown: "下载 ↓",
+  connSortUp: "上传 ↑",
+  connSortTotal: "总流量",
+  connSortConns: "连接数",
+  connSortName: "名称",
+  connAppFilterAll: "全部",
+  connAppFilterActive: "有流量",
+  connAppFilterManaged: "已控流",
+  connAppFilterUnmanaged: "未配置",
+  connAppSearchPlaceholder: "搜索联网应用名称或 .exe 路径…",
+  connEtwHint: "单应用实时速率采集需管理员权限（或 M2 后台助手）· 当前按活跃连接实时聚合，右键或右侧可直接加入应用规则",
+  connAppEmptyTitle: "当前没有活跃联网应用",
+  connAppEmptyDesc: "调整搜索或筛选条件，或等待本机应用建立网络连接。",
+  connCtxQuickAddApp: "快速添加到应用规则",
+  connCtxAddAndEditApp: "添加到应用规则并编辑…",
+  connCtxOpenAppRule: "打开应用规则配置",
+  connCtxBindPipe: "快速绑定管道",
+  connCtxViewSockets: "查看该应用的连接明细",
+  connCtxCopyPath: "复制程序路径",
+  connCtxBlockApp: "立即断网拦截",
+  connQuickAddBtn: "加入规则",
+  connConfigureBtn: "配置",
+  connUnmanagedBadge: "未配置",
+  connSocketsSummary: "{total} 连接（外网 {wan} · 内网 {lan}）",
+  connProcInstances: "×{count} 实例",
   connSearchPlaceholder: "过滤进程 / IP / 域名 / 端口…",
   connPauseBtn: "暂停列表",
   connResumeBtn: "恢复刷新",
@@ -259,6 +293,16 @@ const zhCN = {
   connFilterImpaired: "弱网",
   connEmptyTitle: "没有符合条件的连接",
   connEmptyDesc: "你可以清除过滤条件，或切换到其他页面查看配置。",
+
+  // System Tray
+  trayShowWindow: "显示主窗口",
+  trayHideWindow: "隐藏到系统托盘",
+  trayQuit: "退出 MioPipe",
+  trayPipesMenu: "管道快捷开关",
+  trayCountdownMenu: "全局临时控流定时",
+  trayTooltipActive: "MioPipe — 控流运行中",
+  trayTooltipBypass: "MioPipe — 全局直通模式",
+  trayTooltipStopped: "MioPipe — 引擎已停止",
 } as const;
 
 export type TranslationKey = keyof typeof zhCN;
@@ -380,7 +424,7 @@ const enUS: Record<TranslationKey, string> = {
   settingsAccentGreen: "Green",
   settingsAccentGraphite: "Graphite",
   settingsTrayTitle: "Minimize to system tray on close",
-  settingsTrayDesc: "Exiting MioPipe completely releases all WinDivert driver handles",
+  settingsTrayDesc: "Suspends UI & telemetry in tray (near-zero CPU) while keeping shaping & AI API active; quitting releases all WinDivert handles",
 
   // SettingsPage - Section 2: AI Agent Local HTTP API + Skill
   settingsAiTitle: "AI Agent Access (Local API + Skill)",
@@ -511,7 +555,41 @@ const enUS: Record<TranslationKey, string> = {
   rulesEmptyDesc: "Match traffic by IP/CIDR, process tree, domain, or Wirefilter expressions.",
   rulesCreateModalTitle: "Create Filter Rule",
 
-  // ConnectionsPage
+  // Settings 4 Category Tabs
+  settingsTabGeneral: "General",
+  settingsTabEngine: "Engine",
+  settingsTabAi: "AI & Skill",
+  settingsTabData: "Data & Info",
+
+  // ConnectionsPage & Per-App Traffic Monitor
+  connViewByApp: "By App",
+  connViewSockets: "Connections",
+  connSortLabel: "Sort",
+  connSortDown: "Download ↓",
+  connSortUp: "Upload ↑",
+  connSortTotal: "Total Rate",
+  connSortConns: "Sockets",
+  connSortName: "Name",
+  connAppFilterAll: "All",
+  connAppFilterActive: "Active",
+  connAppFilterManaged: "Managed",
+  connAppFilterUnmanaged: "Unmanaged",
+  connAppSearchPlaceholder: "Search networked app or .exe path…",
+  connEtwHint: "Per-app live speed requires Administrator privilege (or M2 helper) · Apps are aggregated by sockets; right-click to add rules",
+  connAppEmptyTitle: "No active networked apps",
+  connAppEmptyDesc: "Adjust filters or wait for local applications to open network connections.",
+  connCtxQuickAddApp: "Quick Add to App Rules",
+  connCtxAddAndEditApp: "Add & Configure Rule…",
+  connCtxOpenAppRule: "Open App Rule",
+  connCtxBindPipe: "Bind to Pipe",
+  connCtxViewSockets: "Inspect App Connections",
+  connCtxCopyPath: "Copy Executable Path",
+  connCtxBlockApp: "Block App Immediately",
+  connQuickAddBtn: "Add Rule",
+  connConfigureBtn: "Edit",
+  connUnmanagedBadge: "Unmanaged",
+  connSocketsSummary: "{total} sockets (WAN {wan} · LAN {lan})",
+  connProcInstances: "×{count} procs",
   connSearchPlaceholder: "Filter process / IP / domain / port…",
   connPauseBtn: "Pause List",
   connResumeBtn: "Resume",
@@ -521,6 +599,16 @@ const enUS: Record<TranslationKey, string> = {
   connFilterImpaired: "Impaired",
   connEmptyTitle: "No matching connections",
   connEmptyDesc: "Clear active filters or switch tabs to inspect configuration.",
+
+  // System Tray
+  trayShowWindow: "Show MioPipe",
+  trayHideWindow: "Hide to Tray",
+  trayQuit: "Quit MioPipe",
+  trayPipesMenu: "Quick Toggle Pipes",
+  trayCountdownMenu: "Timed Shaping",
+  trayTooltipActive: "MioPipe — Traffic Shaping Active",
+  trayTooltipBypass: "MioPipe — Global Bypass",
+  trayTooltipStopped: "MioPipe — Engine Stopped",
 };
 
 const TRANSLATIONS: Record<LanguageCode, Record<TranslationKey, string>> = {

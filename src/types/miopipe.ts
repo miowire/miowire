@@ -278,3 +278,21 @@ export interface ToastNotice {
   description?: string;
   tone: "info" | "success" | "warning" | "destructive";
 }
+
+export type PerAppSpeedSource = "etw" | "needs_elevation" | "unsupported";
+
+export interface AppTrafficSnapshot {
+  appKey: string;
+  name: string;
+  exePath: string;
+  pid: number;
+  processCount: number;
+  connectionCount: number;
+  lanConnectionCount: number;
+  wanConnectionCount: number;
+  liveDownBps: number;
+  liveUpBps: number;
+  totalDownBytes: number;
+  totalUpBytes: number;
+  hasFullPath: boolean;
+}

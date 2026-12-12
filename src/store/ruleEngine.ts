@@ -800,194 +800,36 @@ export function resolveBindingPipe(
   return { pipe: binding.pipe, sourceName: "行内自定义", isPipeEnabled: true };
 }
 
-export function evaluateConnectionTrace(
+function resolveBindingPipeFast(
+  binding: PipeBinding,
+  pipeById: Map<string, PipeGroup>,
+  assignedGroup: PipeGroup | null,
+): { pipe: DirectionalPipe | null; sourceName: string; isPipeEnabled: boolean } {
+  if (binding.kind === "followPipeGroup") {
+    if (!assignedGroup) return { pipe: null, sourceName: "直通", isPipeEnabled: false };
+    return {
+      pipe: assignedGroup.enabled ? assignedGroup.pipe : null,
+      sourceName: assignedGroup.name,
+      isPipeEnabled: assignedGroup.enabled,
+    };
+  }
+  if (binding.kind === "pipeRef") {
+    const p = pipeById.get(binding.pipeId) ?? null;
+    if (!p) return { pipe: null, sourceName: "未找到管道", isPipeEnabled: false };
+    return {
+      pipe: p.enabled ? p.pipe : null,
+      sourceName: p.name,
+      isPipeEnabled: p.enabled,
+    };
+  }
+  return { pipe: binding.pipe, sourceName: "行内自定义", isPipeEnabled: true };
+}
+
+function finalizeConnectionTrace(
   conn: LiveConnection,
-  apps: AppRule[],
-  pipes: PipeGroup[],
-  rules: FilterRule[],
-  prefs: AppPreferences,
-  engineRunning: boolean,
-  globalBypass: boolean,
+  activePipes: Array<{ label: string; pipe: DirectionalPipe }>,
+  steps: RuleTraceStep[],
 ): RuleEvaluationResult {
-  const steps: RuleTraceStep[] = [];
-
-  if (!engineRunning || globalBypass) {
-    steps.push({
-      layer: "failsafe",
-      title: globalBypass ? "全局紧急直通已开启" : "引擎已暂停",
-      detail: "当前全部流量直通放行，仅维持实时连接与速率观测。",
-      status: "bypassed",
-    });
-    return {
-      blocked: false,
-      effectiveLabel: globalBypass ? "全局直通" : "未启动",
-      effectiveDownCapBps: null,
-      effectiveUpCapBps: null,
-      effectiveLatencyMs: 0,
-      effectiveLossPct: 0,
-      steps,
-    };
-  }
-
-  if (prefs.bypassLan && conn.isLan) {
-    steps.push({
-      layer: "failsafe",
-      title: "全局安全豁免: 局域网 (LAN)",
-      detail: `${conn.remoteAddr} 属于私有内网段，已自动豁免直通。`,
-      status: "bypassed",
-    });
-    return {
-      blocked: false,
-      effectiveLabel: "豁免 · LAN",
-      effectiveDownCapBps: null,
-      effectiveUpCapBps: null,
-      effectiveLatencyMs: 0,
-      effectiveLossPct: 0,
-      steps,
-    };
-  }
-
-  if (prefs.bypassDns && conn.isDns) {
-    steps.push({
-      layer: "failsafe",
-      title: "全局安全豁免: DNS (53)",
-      detail: "DNS 解析流量已启用全局豁免，避免域名超时卡顿。",
-      status: "bypassed",
-    });
-    return {
-      blocked: false,
-      effectiveLabel: "豁免 · DNS",
-      effectiveDownCapBps: null,
-      effectiveUpCapBps: null,
-      effectiveLatencyMs: 0,
-      effectiveLossPct: 0,
-      steps,
-    };
-  }
-
-  const activePipes: Array<{ label: string; pipe: DirectionalPipe }> = [];
-  let stopLowerLayers = false;
-
-  const sortedRules = [...rules].sort((a, b) => a.priority - b.priority);
-  for (const rule of sortedRules) {
-    if (!rule.enabled) continue;
-    if (connectionMatchesRule(conn, rule)) {
-      const resolved = resolveBindingPipe(rule.binding, pipes, null);
-      if (resolved.pipe) {
-        activePipes.push({ label: `${rule.name} (${resolved.sourceName})`, pipe: resolved.pipe });
-        if (rule.conflictMode === "override") {
-          steps.push({
-            layer: "rule",
-            title: `规则 #${rule.priority}: ${rule.name}`,
-            detail: `绑定「${resolved.sourceName}」· 模式: 覆盖下方层 → ${formatPipeSummary(resolved.pipe)}`,
-            status: "applied",
-          });
-          stopLowerLayers = true;
-          break;
-        }
-        steps.push({
-          layer: "rule",
-          title: `规则 #${rule.priority}: ${rule.name}`,
-          detail: `绑定「${resolved.sourceName}」· 模式: 叠加 → ${formatPipeSummary(resolved.pipe)}`,
-          status: "stacked",
-        });
-      }
-    }
-  }
-
-  const matchedApp =
-    apps.find((a) => a.enabled && a.name.toLowerCase() === conn.appName.toLowerCase()) ??
-    apps.find(
-      (a) =>
-        a.enabled &&
-        a.includeChildren &&
-        conn.parentAppName &&
-        a.name.toLowerCase() === conn.parentAppName.toLowerCase(),
-    ) ??
-    null;
-
-  const assignedGroup =
-    matchedApp?.pipeGroupId ? pipes.find((g) => g.id === matchedApp.pipeGroupId) ?? null : null;
-
-  if (stopLowerLayers) {
-    if (matchedApp) {
-      steps.push({
-        layer: "app",
-        title: `应用: ${matchedApp.name}`,
-        detail: "已被上方表达式规则「覆盖 (Override)」屏蔽。",
-        status: "overridden",
-      });
-    }
-    if (assignedGroup) {
-      steps.push({
-        layer: "pipeGroup",
-        title: `绑定管道: ${assignedGroup.name}`,
-        detail: "已被上方表达式规则「覆盖 (Override)」屏蔽。",
-        status: "overridden",
-      });
-    }
-  } else if (matchedApp) {
-    if (matchedApp.binding.kind === "followPipeGroup") {
-      if (assignedGroup && assignedGroup.enabled) {
-        activePipes.push({ label: assignedGroup.name, pipe: assignedGroup.pipe });
-        steps.push({
-          layer: "app",
-          title: `应用: ${matchedApp.name}`,
-          detail:
-            conn.parentAppName && matchedApp.name.toLowerCase() !== conn.appName.toLowerCase()
-              ? `子进程继承自 ${matchedApp.name}，配置为跟随绑定管道。`
-              : "配置为跟随绑定管道。",
-          status: "skipped",
-        });
-        steps.push({
-          layer: "pipeGroup",
-          title: `管道: ${assignedGroup.name}`,
-          detail: `${assignedGroup.bandwidthMode === "shared" ? "共享总带宽" : "成员独立"} · ${formatPipeSummary(assignedGroup.pipe)}`,
-          status: "applied",
-        });
-      }
-    } else {
-      const appResolved = resolveBindingPipe(matchedApp.binding, pipes, assignedGroup);
-      if (appResolved.pipe) {
-        activePipes.push({
-          label: `${matchedApp.name} → ${appResolved.sourceName}`,
-          pipe: appResolved.pipe,
-        });
-        steps.push({
-          layer: "app",
-          title: `应用: ${matchedApp.name}（自身优先）`,
-          detail: `绑定「${appResolved.sourceName}」→ ${formatPipeSummary(appResolved.pipe)}`,
-          status: "applied",
-        });
-      }
-      if (assignedGroup && assignedGroup.enabled) {
-        if (assignedGroup.bandwidthMode === "shared") {
-          const groupDown = assignedGroup.pipe.inbound.bandwidthBps;
-          const groupUp = assignedGroup.pipe.outbound.bandwidthBps;
-          steps.push({
-            layer: "pipeGroup",
-            title: `管道: ${assignedGroup.name}（弱网已被单应用覆盖）`,
-            detail: `延迟/丢包已被单应用覆盖；共享总带宽上限 (↓${formatCapShort(groupDown)} · ↑${formatCapShort(groupUp)}) 仍作外层约束。`,
-            status: "stacked",
-          });
-          if (groupDown !== null || groupUp !== null) {
-            const capOnlyPipe = defaultDirectionalPipe();
-            capOnlyPipe.inbound.bandwidthBps = groupDown;
-            capOnlyPipe.outbound.bandwidthBps = groupUp;
-            activePipes.push({ label: `${assignedGroup.name} 总上限`, pipe: capOnlyPipe });
-          }
-        } else {
-          steps.push({
-            layer: "pipeGroup",
-            title: `管道: ${assignedGroup.name}`,
-            detail: "单应用优先级更高，已覆盖绑定管道。",
-            status: "overridden",
-          });
-        }
-      }
-    }
-  }
-
   if (activePipes.length === 0) {
     steps.push({
       layer: "failsafe",
@@ -1053,4 +895,365 @@ export function evaluateConnectionTrace(
     effectiveLossPct: Math.round((1 - surviveProb) * 1000) / 10,
     steps,
   };
+}
+
+function makeExemptResult(
+  layer: RuleTraceStep["layer"],
+  title: string,
+  detail: string,
+  effectiveLabel: string,
+): RuleEvaluationResult {
+  return {
+    blocked: false,
+    effectiveLabel,
+    effectiveDownCapBps: null,
+    effectiveUpCapBps: null,
+    effectiveLatencyMs: 0,
+    effectiveLossPct: 0,
+    steps: [{ layer, title, detail, status: "bypassed" }],
+  };
+}
+
+function appendAppAndGroupSteps(
+  conn: LiveConnection,
+  matchedApp: AppRule | null,
+  assignedGroup: PipeGroup | null,
+  stopLowerLayers: boolean,
+  pipeById: Map<string, PipeGroup>,
+  activePipes: Array<{ label: string; pipe: DirectionalPipe }>,
+  steps: RuleTraceStep[],
+): void {
+  if (stopLowerLayers) {
+    if (matchedApp) {
+      steps.push({
+        layer: "app",
+        title: `应用: ${matchedApp.name}`,
+        detail: "已被上方表达式规则「覆盖 (Override)」屏蔽。",
+        status: "overridden",
+      });
+    }
+    if (assignedGroup) {
+      steps.push({
+        layer: "pipeGroup",
+        title: `绑定管道: ${assignedGroup.name}`,
+        detail: "已被上方表达式规则「覆盖 (Override)」屏蔽。",
+        status: "overridden",
+      });
+    }
+    return;
+  }
+
+  if (!matchedApp) return;
+
+  if (matchedApp.binding.kind === "followPipeGroup") {
+    if (assignedGroup && assignedGroup.enabled) {
+      activePipes.push({ label: assignedGroup.name, pipe: assignedGroup.pipe });
+      steps.push({
+        layer: "app",
+        title: `应用: ${matchedApp.name}`,
+        detail:
+          conn.parentAppName && matchedApp.name.toLowerCase() !== conn.appName.toLowerCase()
+            ? `子进程继承自 ${matchedApp.name}，配置为跟随绑定管道。`
+            : "配置为跟随绑定管道。",
+        status: "skipped",
+      });
+      steps.push({
+        layer: "pipeGroup",
+        title: `管道: ${assignedGroup.name}`,
+        detail: `${assignedGroup.bandwidthMode === "shared" ? "共享总带宽" : "成员独立"} · ${formatPipeSummary(assignedGroup.pipe)}`,
+        status: "applied",
+      });
+    }
+    return;
+  }
+
+  const appResolved = resolveBindingPipeFast(matchedApp.binding, pipeById, assignedGroup);
+  if (appResolved.pipe) {
+    activePipes.push({
+      label: `${matchedApp.name} → ${appResolved.sourceName}`,
+      pipe: appResolved.pipe,
+    });
+    steps.push({
+      layer: "app",
+      title: `应用: ${matchedApp.name}（自身优先）`,
+      detail: `绑定「${appResolved.sourceName}」→ ${formatPipeSummary(appResolved.pipe)}`,
+      status: "applied",
+    });
+  }
+  if (assignedGroup && assignedGroup.enabled) {
+    if (assignedGroup.bandwidthMode === "shared") {
+      const groupDown = assignedGroup.pipe.inbound.bandwidthBps;
+      const groupUp = assignedGroup.pipe.outbound.bandwidthBps;
+      steps.push({
+        layer: "pipeGroup",
+        title: `管道: ${assignedGroup.name}（弱网已被单应用覆盖）`,
+        detail: `延迟/丢包已被单应用覆盖；共享总带宽上限 (↓${formatCapShort(groupDown)} · ↑${formatCapShort(groupUp)}) 仍作外层约束。`,
+        status: "stacked",
+      });
+      if (groupDown !== null || groupUp !== null) {
+        const capOnlyPipe = defaultDirectionalPipe();
+        capOnlyPipe.inbound.bandwidthBps = groupDown;
+        capOnlyPipe.outbound.bandwidthBps = groupUp;
+        activePipes.push({ label: `${assignedGroup.name} 总上限`, pipe: capOnlyPipe });
+      }
+    } else {
+      steps.push({
+        layer: "pipeGroup",
+        title: `管道: ${assignedGroup.name}`,
+        detail: "单应用优先级更高，已覆盖绑定管道。",
+        status: "overridden",
+      });
+    }
+  }
+}
+
+export function evaluateConnectionsTraceBatch(
+  conns: LiveConnection[],
+  apps: AppRule[],
+  pipes: PipeGroup[],
+  rules: FilterRule[],
+  prefs: AppPreferences,
+  engineRunning: boolean,
+  globalBypass: boolean,
+): Map<string, RuleEvaluationResult> {
+  const resultMap = new Map<string, RuleEvaluationResult>();
+  if (conns.length === 0) return resultMap;
+
+  if (!engineRunning || globalBypass) {
+    const shared = makeExemptResult(
+      "failsafe",
+      globalBypass ? "全局紧急直通已开启" : "引擎已暂停",
+      "当前全部流量直通放行，仅维持实时连接与速率观测。",
+      globalBypass ? "全局直通" : "未启动",
+    );
+    for (const conn of conns) {
+      resultMap.set(conn.id, shared);
+    }
+    return resultMap;
+  }
+
+  const nonExempt: LiveConnection[] = [];
+  for (const conn of conns) {
+    if (prefs.bypassLan && conn.isLan) {
+      resultMap.set(
+        conn.id,
+        makeExemptResult(
+          "failsafe",
+          "全局安全豁免: 局域网 (LAN)",
+          `${conn.remoteAddr} 属于私有内网段，已自动豁免直通。`,
+          "豁免 · LAN",
+        ),
+      );
+    } else if (prefs.bypassDns && conn.isDns) {
+      resultMap.set(
+        conn.id,
+        makeExemptResult(
+          "failsafe",
+          "全局安全豁免: DNS (53)",
+          "DNS 解析流量已启用全局豁免，避免域名超时卡顿。",
+          "豁免 · DNS",
+        ),
+      );
+    } else {
+      nonExempt.push(conn);
+    }
+  }
+
+  if (nonExempt.length === 0) return resultMap;
+
+  const pipeById = new Map<string, PipeGroup>(pipes.map((p) => [p.id, p]));
+  const appByName = new Map<string, AppRule>();
+  const appWithChildrenByName = new Map<string, AppRule>();
+  for (const a of apps) {
+    if (!a.enabled) continue;
+    const low = a.name.toLowerCase();
+    if (!appByName.has(low)) appByName.set(low, a);
+    if (a.includeChildren && !appWithChildrenByName.has(low)) {
+      appWithChildrenByName.set(low, a);
+    }
+  }
+
+  const inputs = nonExempt.map((c) => toEvalConnectionInput(c));
+  const perConnSteps: RuleTraceStep[][] = nonExempt.map(() => []);
+  const perConnPipes: Array<Array<{ label: string; pipe: DirectionalPipe }>> = nonExempt.map(
+    () => [],
+  );
+  const perConnStopped = new Uint8Array(nonExempt.length);
+  let pendingIndices = nonExempt.map((_, idx) => idx);
+
+  const sortedEnabledRules = rules
+    .filter((r) => r.enabled)
+    .sort((a, b) => a.priority - b.priority);
+
+  for (const rule of sortedEnabledRules) {
+    if (pendingIndices.length === 0) break;
+    const resolvedPipe = resolveBindingPipeFast(rule.binding, pipeById, null);
+    if (!resolvedPipe.pipe) continue;
+    const expr = (
+      rule.mode === "visual" ? buildExpressionFromVisual(rule.visualDraft) : rule.expression
+    ).trim();
+    if (!expr) continue;
+
+    const pendingInputs =
+      pendingIndices.length === inputs.length
+        ? inputs
+        : pendingIndices.map((idx) => inputs[idx]!);
+    const matches = ExprEngine.evalBatch(expr, pendingInputs);
+    const nextPending: number[] = [];
+    const pipe = resolvedPipe.pipe;
+    const isOverride = rule.conflictMode === "override";
+
+    for (let k = 0; k < pendingIndices.length; k += 1) {
+      const idx = pendingIndices[k]!;
+      if (!matches[k]) {
+        nextPending.push(idx);
+        continue;
+      }
+      perConnPipes[idx]!.push({
+        label: `${rule.name} (${resolvedPipe.sourceName})`,
+        pipe,
+      });
+      if (isOverride) {
+        perConnSteps[idx]!.push({
+          layer: "rule",
+          title: `规则 #${rule.priority}: ${rule.name}`,
+          detail: `绑定「${resolvedPipe.sourceName}」· 模式: 覆盖下方层 → ${formatPipeSummary(pipe)}`,
+          status: "applied",
+        });
+        perConnStopped[idx] = 1;
+      } else {
+        perConnSteps[idx]!.push({
+          layer: "rule",
+          title: `规则 #${rule.priority}: ${rule.name}`,
+          detail: `绑定「${resolvedPipe.sourceName}」· 模式: 叠加 → ${formatPipeSummary(pipe)}`,
+          status: "stacked",
+        });
+        nextPending.push(idx);
+      }
+    }
+    pendingIndices = nextPending;
+  }
+
+  for (let i = 0; i < nonExempt.length; i += 1) {
+    const conn = nonExempt[i]!;
+    const steps = perConnSteps[i]!;
+    const activePipes = perConnPipes[i]!;
+    const stopLowerLayers = perConnStopped[i] === 1;
+
+    const matchedApp =
+      appByName.get(conn.appName.toLowerCase()) ??
+      (conn.parentAppName ? appWithChildrenByName.get(conn.parentAppName.toLowerCase()) : undefined) ??
+      null;
+    const assignedGroup =
+      matchedApp?.pipeGroupId ? pipeById.get(matchedApp.pipeGroupId) ?? null : null;
+
+    appendAppAndGroupSteps(
+      conn,
+      matchedApp,
+      assignedGroup,
+      stopLowerLayers,
+      pipeById,
+      activePipes,
+      steps,
+    );
+
+    resultMap.set(conn.id, finalizeConnectionTrace(conn, activePipes, steps));
+  }
+
+  return resultMap;
+}
+
+export function evaluateConnectionTrace(
+  conn: LiveConnection,
+  apps: AppRule[],
+  pipes: PipeGroup[],
+  rules: FilterRule[],
+  prefs: AppPreferences,
+  engineRunning: boolean,
+  globalBypass: boolean,
+): RuleEvaluationResult {
+  if (!engineRunning || globalBypass) {
+    return makeExemptResult(
+      "failsafe",
+      globalBypass ? "全局紧急直通已开启" : "引擎已暂停",
+      "当前全部流量直通放行，仅维持实时连接与速率观测。",
+      globalBypass ? "全局直通" : "未启动",
+    );
+  }
+
+  if (prefs.bypassLan && conn.isLan) {
+    return makeExemptResult(
+      "failsafe",
+      "全局安全豁免: 局域网 (LAN)",
+      `${conn.remoteAddr} 属于私有内网段，已自动豁免直通。`,
+      "豁免 · LAN",
+    );
+  }
+
+  if (prefs.bypassDns && conn.isDns) {
+    return makeExemptResult(
+      "failsafe",
+      "全局安全豁免: DNS (53)",
+      "DNS 解析流量已启用全局豁免，避免域名超时卡顿。",
+      "豁免 · DNS",
+    );
+  }
+
+  const pipeById = new Map<string, PipeGroup>(pipes.map((p) => [p.id, p]));
+  const steps: RuleTraceStep[] = [];
+  const activePipes: Array<{ label: string; pipe: DirectionalPipe }> = [];
+  let stopLowerLayers = false;
+
+  const sortedRules = [...rules].sort((a, b) => a.priority - b.priority);
+  for (const rule of sortedRules) {
+    if (!rule.enabled) continue;
+    if (connectionMatchesRule(conn, rule)) {
+      const resolved = resolveBindingPipeFast(rule.binding, pipeById, null);
+      if (resolved.pipe) {
+        activePipes.push({ label: `${rule.name} (${resolved.sourceName})`, pipe: resolved.pipe });
+        if (rule.conflictMode === "override") {
+          steps.push({
+            layer: "rule",
+            title: `规则 #${rule.priority}: ${rule.name}`,
+            detail: `绑定「${resolved.sourceName}」· 模式: 覆盖下方层 → ${formatPipeSummary(resolved.pipe)}`,
+            status: "applied",
+          });
+          stopLowerLayers = true;
+          break;
+        }
+        steps.push({
+          layer: "rule",
+          title: `规则 #${rule.priority}: ${rule.name}`,
+          detail: `绑定「${resolved.sourceName}」· 模式: 叠加 → ${formatPipeSummary(resolved.pipe)}`,
+          status: "stacked",
+        });
+      }
+    }
+  }
+
+  const matchedApp =
+    apps.find((a) => a.enabled && a.name.toLowerCase() === conn.appName.toLowerCase()) ??
+    apps.find(
+      (a) =>
+        a.enabled &&
+        a.includeChildren &&
+        conn.parentAppName &&
+        a.name.toLowerCase() === conn.parentAppName.toLowerCase(),
+    ) ??
+    null;
+
+  const assignedGroup =
+    matchedApp?.pipeGroupId ? pipeById.get(matchedApp.pipeGroupId) ?? null : null;
+
+  appendAppAndGroupSteps(
+    conn,
+    matchedApp,
+    assignedGroup,
+    stopLowerLayers,
+    pipeById,
+    activePipes,
+    steps,
+  );
+
+  return finalizeConnectionTrace(conn, activePipes, steps);
 }

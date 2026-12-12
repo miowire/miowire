@@ -1,4 +1,4 @@
-import { Scroll, Text, View, signal } from "nsh";
+import { Scroll, Text, View, computed, signal } from "nsh";
 import {
   AppleCard,
   AppleSegmented,
@@ -28,6 +28,7 @@ import {
   apps,
   createPipeGroup,
   deleteAppRule,
+  getAppRuntime,
   openPipeDetail,
   pipes,
   searchQuery,
@@ -48,35 +49,36 @@ export function AppsPage() {
   const dark = () => isDark();
   const accent = () => useAccentPalette();
 
-  const filteredApps = () => {
+  const filteredApps = computed(() => {
     const q = (localSearch() || searchQuery()).trim().toLowerCase();
+    const pipeList = pipes();
     return apps().filter((app) => {
       if (q && !app.name.toLowerCase().includes(q) && !app.exePath.toLowerCase().includes(q)) {
         return false;
       }
-      if (filter() === "running") return app.running;
+      if (filter() === "running") return getAppRuntime(app).running;
       if (filter() === "all") return true;
-      const group = app.pipeGroupId ? pipes().find((g) => g.id === app.pipeGroupId) ?? null : null;
-      const resolved = resolveBindingPipe(app.binding, pipes(), group);
+      const group = app.pipeGroupId ? pipeList.find((g) => g.id === app.pipeGroupId) ?? null : null;
+      const resolved = resolveBindingPipe(app.binding, pipeList, group);
       if (filter() === "blocked") return app.enabled && resolved.pipe?.action === "block";
       if (filter() === "shaped") return app.enabled && resolved.pipe !== null;
       return true;
     });
-  };
+  });
 
-  const currentApp = () => {
+  const currentApp = computed(() => {
     const id = selectedAppId();
     return id ? apps().find((a) => a.id === id) ?? null : null;
-  };
+  });
 
-  const assignedGroup = () => {
+  const assignedGroup = computed(() => {
     const app = currentApp();
     if (!app) return null;
     const targetId =
       app.pipeGroupId ?? (app.binding.kind === "pipeRef" ? app.binding.pipeId : null);
     if (!targetId) return null;
     return pipes().find((g) => g.id === targetId) ?? null;
-  };
+  });
 
   const openAddModal = () => {
     showAddDialog.set(true);
@@ -128,6 +130,7 @@ export function AppsPage() {
           />
         ) : (
           filteredApps().map((app) => {
+            const rt = () => getAppRuntime(app);
             const group = app.pipeGroupId ? pipes().find((g) => g.id === app.pipeGroupId) ?? null : null;
             const resolved = resolveBindingPipe(app.binding, pipes(), group);
             const overridesGroup =
@@ -145,7 +148,7 @@ export function AppsPage() {
                     <View
                       class="w-9 h-9 rounded-[10px] items-center justify-center shrink-0"
                       style={
-                        app.running
+                        rt().running
                           ? { backgroundColor: accent().softBg }
                           : { backgroundColor: dark() ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.05)" }
                       }
@@ -153,7 +156,7 @@ export function AppsPage() {
                       <Icon
                         name="appWindow"
                         size={16}
-                        color={app.running ? accent().icon : dark() ? "#98989D" : "#515156"}
+                        color={rt().running ? accent().icon : dark() ? "#98989D" : "#515156"}
                       />
                     </View>
 
@@ -167,15 +170,15 @@ export function AppsPage() {
                         {!overridesGroup && group && (
                           <UiBadge label={`管道: ${group.name}`} tone="neutral" />
                         )}
-                        {app.includeChildren && app.childTree.length > 0 && (
-                          <UiBadge label={`+${app.childTree.length} 子进程`} tone="neutral" />
+                        {app.includeChildren && rt().childTree.length > 0 && (
+                          <UiBadge label={`+${rt().childTree.length} 子进程`} tone="neutral" />
                         )}
                       </View>
                       <Text
                         class="text-[11.5px] text-[#5C5C62] dark:text-[#8E8E93] truncate"
                         style={TABULAR_NUMS_STYLE}
                       >
-                        {app.running ? `PID ${app.mainPid}` : "离线"}
+                        {rt().running ? `PID ${rt().mainPid}` : "离线"}
                         {" · "}
                         {app.enabled && resolved.pipe ? formatPipeSummary(resolved.pipe) : "直通放行"}
                       </Text>
@@ -185,7 +188,7 @@ export function AppsPage() {
                       class="text-[11.5px] font-medium text-[#515156] dark:text-[#AEAEB2] shrink-0"
                       style={TABULAR_NUMS_STYLE}
                     >
-                      ↓{formatSpeed(app.liveDownBps)} · ↑{formatSpeed(app.liveUpBps)}
+                      ↓{formatSpeed(rt().liveDownBps)} · ↑{formatSpeed(rt().liveUpBps)}
                     </Text>
                     <Icon name="chevronRight" size={14} color={dark() ? "#636366" : "#AEAEB2"} />
                   </View>
@@ -210,6 +213,10 @@ export function AppsPage() {
 
   function AppDetailView() {
     const app = () => currentApp();
+    const rt = () => {
+      const a = app();
+      return a ? getAppRuntime(a) : null;
+    };
     const id = () => app()?.id ?? "";
     const linkedPipe = () => assignedGroup();
     const isCustomMode = () => {
@@ -230,12 +237,12 @@ export function AppsPage() {
           title={app()?.name ?? ""}
           subtitle={app()?.exePath ?? ""}
           icon="appWindow"
-          iconColor={app()?.running ? accent().icon : dark() ? "#98989D" : "#515156"}
+          iconColor={rt()?.running ? accent().icon : dark() ? "#98989D" : "#515156"}
           right={
             <View class="flex-row items-center gap-2">
               <UiBadge
-                label={app()?.running ? `运行中 · PID ${app()?.mainPid}` : "离线"}
-                tone={app()?.running ? "success" : "neutral"}
+                label={rt()?.running ? `运行中 · PID ${rt()?.mainPid}` : "离线"}
+                tone={rt()?.running ? "success" : "neutral"}
               />
               <UiSwitch
                 checked={app()?.enabled ?? false}
@@ -312,7 +319,7 @@ export function AppsPage() {
                   }}
                 />
 
-                {(app()?.childTree.length ?? 0) > 0 && (
+                {(rt()?.childTree.length ?? 0) > 0 && (
                   <View class="rounded-[10px] bg-black/[0.025] dark:bg-white/[0.04] border border-black/[0.05] dark:border-white/[0.07] overflow-hidden">
                     <View
                       role="button"
@@ -326,19 +333,19 @@ export function AppsPage() {
                           color={dark() ? "#98989D" : "#5C5C62"}
                         />
                         <Text class="text-[12px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
-                          活跃子进程树 ({app()?.childTree.length ?? 0})
+                          活跃子进程树 ({rt()?.childTree.length ?? 0})
                         </Text>
                       </View>
                       <Text
                         class="text-[11px] text-[#5C5C62] dark:text-[#8E8E93]"
                         style={TABULAR_NUMS_STYLE}
                       >
-                        主 PID {app()?.mainPid}
+                        主 PID {rt()?.mainPid}
                       </Text>
                     </View>
                     {showTree() && (
                       <View class="px-3 pb-2.5 pt-1.5 flex-col gap-1.5 border-t border-black/[0.05] dark:border-white/[0.06]">
-                        {(app()?.childTree ?? []).map((child) => (
+                        {(rt()?.childTree ?? []).map((child) => (
                           <View class="flex-row items-center justify-between gap-2 pl-2">
                             <Text class="text-[12px] text-[#1D1D1F] dark:text-[#E5E5EA] truncate flex-1">
                               {child.name} (PID {child.pid})

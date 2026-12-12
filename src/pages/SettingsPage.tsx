@@ -39,10 +39,13 @@ import { ApiHistoryDialog } from "../components/ApiHistoryDialog";
 import { t } from "../i18n";
 import type { LanguageCode, RuleConflictMode, ThemeAppearance, WindowBackdrop } from "../types/miopipe";
 
+type SettingsCategory = "general" | "engine" | "ai" | "data";
+
 export function SettingsPage() {
   const prefs = () => preferences();
   const dark = () => isDark();
   const apiStatus = () => agentApiStatus();
+  const activeSection = signal<SettingsCategory>("general");
   const historyOpen = signal(false);
   const skillBadge = (): { label: string; tone: "success" | "warning" | "neutral" } => {
     switch (apiStatus().skillState) {
@@ -71,8 +74,26 @@ export function SettingsPage() {
 
   return (
     <View class="flex-1 min-h-0 flex-col">
+      {/* Sticky Category Bar */}
+      <View class="px-3.5 pt-2.5 pb-2 border-b border-black/[0.05] dark:border-white/[0.06] flex-row items-center justify-between gap-3 shrink-0">
+        <AppleSegmented<SettingsCategory>
+          size="sm"
+          class="w-[476px] max-w-full"
+          accessibilityLabel="设置分类"
+          value={activeSection()}
+          options={[
+            { value: "general", label: t("settingsTabGeneral") },
+            { value: "engine", label: t("settingsTabEngine") },
+            { value: "ai", label: t("settingsTabAi") },
+            { value: "data", label: t("settingsTabData") },
+          ]}
+          onChange={(sec) => activeSection.set(sec)}
+        />
+      </View>
+
       <Scroll class="flex-1 min-h-0" contentClass="p-3.5 flex-col gap-3 pb-8">
       {/* Section 1: Appearance & Material + Language */}
+      {activeSection() === "general" && (
       <AppleCard title={t("settingsAppearanceTitle")} icon="sliders">
         <View class="flex-col gap-3">
           <View class="flex-row items-center justify-between gap-4">
@@ -194,8 +215,10 @@ export function SettingsPage() {
           </View>
         </View>
       </AppleCard>
+      )}
 
       {/* Section 2: AI Agent Local HTTP API + Dynamic Discovery + Thin Skill */}
+      {activeSection() === "ai" && (
       <AppleCard
         title={t("settingsAiTitle")}
         subtitle={t("settingsAiSubtitle")}
@@ -351,8 +374,11 @@ export function SettingsPage() {
           </View>
         </View>
       </AppleCard>
+      )}
 
       {/* Section 3: Privilege & WinDivert 2.2 Driver */}
+      {activeSection() === "engine" && (
+      <View class="flex-col gap-3">
       <AppleCard
         title={t("settingsDriverTitle")}
         subtitle={t("settingsDriverSubtitle")}
@@ -497,8 +523,11 @@ export function SettingsPage() {
           </View>
         </View>
       </AppleCard>
+      </View>
+      )}
 
       {/* Section 5: Data, Persistence & Diagnostics */}
+      {activeSection() === "data" && (
       <AppleCard title={t("settingsDataTitle")} icon="info">
         <View class="flex-row items-center justify-between gap-3 flex-wrap">
           <View class="flex-row items-center gap-2 flex-wrap">
@@ -565,6 +594,7 @@ export function SettingsPage() {
           </Text>
         </View>
       </AppleCard>
+      )}
       </Scroll>
 
       <ApiHistoryDialog
