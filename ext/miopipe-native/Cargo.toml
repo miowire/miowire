@@ -1,0 +1,31 @@
+[package]
+name = "miopipe-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+nsh-core = "0.9.0"
+nsh-base = { version = "0.9.0", default-features = false }
+wirefilter-engine = { git = "https://github.com/cloudflare/wirefilter", rev = "8273d21f28c6948f480e2eabd8a1ab29f1049907" }
+erased-serde = "0.4"
+getrandom = "0.4"
+ipnet = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
+  "Win32_System_Com",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Threading",
+  "Win32_UI_Controls_Dialogs",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+] }

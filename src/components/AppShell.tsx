@@ -1,0 +1,577 @@
+import {
+  ErrorBoundary,
+  Text,
+  View,
+  createAnimatedValue,
+  createMotion,
+  effect,
+  keymap,
+  reduceMotion,
+} from "nsh";
+import { isAvailable as desktopAvailable, titleBar } from "nsh/desktop";
+import {
+  Icon,
+  MOTION_SPRING,
+  MioPipeEmblem,
+  TABULAR_NUMS_STYLE,
+  UiButton,
+  UiMenu,
+  UiMenuItem,
+  UiMenuSeparator,
+  UiPageTransition,
+  UiStatusDot,
+  UiToastStack,
+  cardSurfaceClass,
+  isDark,
+  isWinAcrylic,
+  playActionAck,
+  playGlyphReplace,
+  useAccentPalette,
+  type IconName,
+} from "../ui";
+import { formatCountdown, formatSpeed } from "../store/ruleEngine";
+import {
+  activeTab,
+  apps,
+  connections,
+  dismissToast,
+  engineRunning,
+  globalBypass,
+  globalExpiresAt,
+  helperInstalled,
+  navBackStack,
+  navigateTab,
+  nowTickMs,
+  pipes,
+  popNavBack,
+  preferences,
+  rules,
+  selectedAppId,
+  selectedPipeId,
+  selectedRuleId,
+  setGlobalCountdown,
+  systemLiveDownBps,
+  systemLiveUpBps,
+  toasts,
+  toggleEngine,
+  toggleGlobalBypass,
+} from "../store/miopipeStore";
+import { AppsPage } from "../pages/AppsPage";
+import { ConnectionsPage } from "../pages/ConnectionsPage";
+import { OverviewPage } from "../pages/OverviewPage";
+import { PipesPage } from "../pages/PipesPage";
+import { RulesPage } from "../pages/RulesPage";
+import { SettingsPage } from "../pages/SettingsPage";
+import { t, type TranslationKey } from "../i18n";
+import type { NavTab } from "../types/miopipe";
+
+interface NavDef {
+  id: NavTab;
+  labelKey: TranslationKey;
+  ariaZh: string;
+  icon: IconName;
+}
+
+const NAV_ITEMS: NavDef[] = [
+  { id: "overview", labelKey: "navOverview", ariaZh: "概览", icon: "gauge" },
+  { id: "pipes", labelKey: "navPipes", ariaZh: "管道", icon: "sliders" },
+  { id: "apps", labelKey: "navApps", ariaZh: "应用", icon: "appWindow" },
+  { id: "rules", labelKey: "navRules", ariaZh: "规则", icon: "filter" },
+  { id: "connections", labelKey: "navConnections", ariaZh: "连接", icon: "activity" },
+  { id: "settings", labelKey: "navSettings", ariaZh: "设置", icon: "settings" },
+];
+
+const NAV_ITEM_HEIGHT = 35;
+const NAV_ITEM_GAP = 4;
+const NAV_STRIDE = NAV_ITEM_HEIGHT + NAV_ITEM_GAP;
+
+export function AppShell() {
+  const initialIdx = Math.max(
+    0,
+    NAV_ITEMS.findIndex((n) => n.id === activeTab()),
+  );
+  const pillY = createAnimatedValue(initialIdx * NAV_STRIDE);
+  const toggleGlyphMotion = createMotion();
+  const togglePillMotion = createMotion();
+
+  let prevTab: NavTab | null = null;
+  effect(() => {
+    const current = activeTab();
+    const idx = Math.max(
+      0,
+      NAV_ITEMS.findIndex((n) => n.id === current),
+    );
+    const targetY = idx * NAV_STRIDE;
+    if (prevTab === null || reduceMotion()) {
+      pillY.set(targetY);
+    } else if (current !== prevTab) {
+      void pillY.spring(targetY, MOTION_SPRING.selection);
+    }
+    prevTab = current;
+  });
+
+  let prevEngineState: string | null = null;
+  effect(() => {
+    const stateKey = `${engineRunning()}-${globalBypass()}`;
+    if (prevEngineState !== null && stateKey !== prevEngineState) {
+      playGlyphReplace(toggleGlyphMotion);
+      if (engineRunning() && !globalBypass()) {
+        playActionAck(togglePillMotion);
+      }
+    }
+    prevEngineState = stateKey;
+  });
+
+  keymap.bind({
+    "mod+1": () => navigateTab("overview"),
+    "mod+2": () => navigateTab("pipes"),
+    "mod+3": () => navigateTab("apps"),
+    "mod+4": () => navigateTab("rules"),
+    "mod+5": () => navigateTab("connections"),
+    "mod+6": () => navigateTab("settings"),
+    "mod+,": () => navigateTab("settings"),
+    "mod+shift+p": () => toggleGlobalBypass(),
+  });
+
+  const hasNativeBackdrop = () => preferences().windowBackdrop !== "none";
+  const dark = () => isDark();
+  const accent = () => useAccentPalette();
+
+  const totalDownBps = () => systemLiveDownBps();
+  const totalUpBps = () => systemLiveUpBps();
+
+  const statusLabel = () => {
+    if (!engineRunning()) return t("statusStopped");
+    if (globalBypass()) return t("statusBypass");
+    return t("statusActive");
+  };
+
+  const statusTone = (): "success" | "warning" | "muted" => {
+    if (!engineRunning()) return "muted";
+    if (globalBypass()) return "warning";
+    return "success";
+  };
+
+  const countdownLabel = () => formatCountdown(globalExpiresAt(), nowTickMs());
+
+  const navBadgeCount = (id: NavTab): number | null => {
+    if (id === "pipes") return pipes().filter((p) => p.enabled).length;
+    if (id === "apps") return apps().filter((a) => a.enabled).length;
+    if (id === "rules") return rules().filter((r) => r.enabled).length;
+    if (id === "connections") return connections().length;
+    return null;
+  };
+
+  const hasSecondary = () => {
+    if (navBackStack().length > 0) return true;
+    const tab = activeTab();
+    return (
+      (tab === "pipes" && selectedPipeId() !== null) ||
+      (tab === "apps" && selectedAppId() !== null) ||
+      (tab === "rules" && selectedRuleId() !== null)
+    );
+  };
+
+  const secondaryContext = (): {
+    backLabel: string;
+    backAccessibilityLabel: string;
+    title: string;
+    onBack: () => void;
+  } | null => {
+    const stack = navBackStack();
+    const topBack = stack.length > 0 ? stack[stack.length - 1] : null;
+    const tab = activeTab();
+
+    if (tab === "pipes" && selectedPipeId()) {
+      const p = pipes().find((x) => x.id === selectedPipeId());
+      if (p) {
+        return {
+          backLabel: topBack?.label ?? t("backPipes"),
+          backAccessibilityLabel: topBack?.label ?? "返回列表",
+          title: p.name,
+          onBack: popNavBack,
+        };
+      }
+    }
+    if (tab === "apps" && selectedAppId()) {
+      const a = apps().find((x) => x.id === selectedAppId());
+      if (a) {
+        return {
+          backLabel: topBack?.label ?? t("backApps"),
+          backAccessibilityLabel: topBack?.label ?? "返回列表",
+          title: a.name,
+          onBack: popNavBack,
+        };
+      }
+    }
+    if (tab === "rules" && selectedRuleId()) {
+      const r = rules().find((x) => x.id === selectedRuleId());
+      if (r) {
+        return {
+          backLabel: topBack?.label ?? t("backRules"),
+          backAccessibilityLabel: topBack?.label ?? "返回列表",
+          title: `#${r.priority} · ${r.name}`,
+          onBack: popNavBack,
+        };
+      }
+    }
+    if (topBack) {
+      const navItem = NAV_ITEMS.find((n) => n.id === tab);
+      return {
+        backLabel: topBack.label,
+        backAccessibilityLabel: topBack.label,
+        title: navItem ? t(navItem.labelKey) : "MioPipe",
+        onBack: popNavBack,
+      };
+    }
+    return null;
+  };
+
+  const pageTitle = () => {
+    const sec = secondaryContext();
+    if (sec) return sec.title;
+    const navItem = NAV_ITEMS.find((n) => n.id === activeTab());
+    return navItem ? t(navItem.labelKey) : "MioPipe";
+  };
+
+  const transitionKey = () => {
+    const tab = activeTab();
+    if (tab === "pipes") return `pipes:${selectedPipeId() ?? "list"}`;
+    if (tab === "apps") return `apps:${selectedAppId() ?? "list"}`;
+    if (tab === "rules") return `rules:${selectedRuleId() ?? "list"}`;
+    return tab;
+  };
+
+  const renderPage = () => {
+    switch (activeTab()) {
+      case "pipes":
+        return <PipesPage />;
+      case "apps":
+        return <AppsPage />;
+      case "rules":
+        return <RulesPage />;
+      case "connections":
+        return <ConnectionsPage />;
+      case "settings":
+        return <SettingsPage />;
+      default:
+        return <OverviewPage />;
+    }
+  };
+
+  const pillSurfaceCls = () =>
+    isWinAcrylic()
+      ? "bg-white/48 hover:bg-white/68 border border-white/40 dark:bg-white/[0.08] dark:hover:bg-white/[0.14] dark:border-white/[0.12]"
+      : "bg-white/75 hover:bg-white/95 border border-black/[0.08] dark:bg-white/[0.09] dark:hover:bg-white/[0.14] dark:border-white/[0.10]";
+
+  return (
+    <View
+      class={`flex-1 flex-row min-h-0 min-w-0 ${
+        !hasNativeBackdrop()
+          ? "bg-[#F3F3F7] dark:bg-[#1C1C1E]"
+          : isWinAcrylic()
+            ? "bg-[#F4F5F7]/[0.48] dark:bg-[#1A1A1E]/[0.48]"
+            : "bg-transparent"
+      }`}
+    >
+      {/* Left Borderless Apple Sidebar tailored for MioPipe (Network Shaper & Firewall) */}
+      <View class="w-[210px] shrink-0 flex-col bg-transparent">
+        <View
+          desktop={{ windowDrag: true }}
+          style={{
+            height: desktopAvailable ? Math.max(titleBar().height || 0, 26) : 14,
+            paddingLeft: desktopAvailable ? titleBar().left : 0,
+          }}
+        />
+
+        <View class="flex-1 flex-col px-3 pb-3.5 min-h-0">
+          {/* Compact Brand Lockup */}
+          <View desktop={{ windowDrag: true }} class="flex-row items-center gap-2.5 px-2 pb-3 shrink-0">
+            <View class="w-[30px] h-[30px] rounded-[9px] overflow-hidden shadow-[0_2px_6px_rgba(0,0,0,0.16)] shrink-0">
+              <MioPipeEmblem size={30} />
+            </View>
+            <View class="flex-col min-w-0">
+              <Text class="text-[14.5px] font-bold tracking-[-0.02em] text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                MioPipe
+              </Text>
+              <Text class="text-[10.5px] text-[#5C5C62] dark:text-[#8E8E93] truncate">
+                {t("brandSubtitle")}
+              </Text>
+            </View>
+          </View>
+
+          <View class="mb-2.5 mx-1 h-[1px] bg-black/[0.06] dark:bg-white/[0.08]" />
+
+          {/* 6 Primary Navigation Items with Single Spring Indicator Pill */}
+          <View class="relative flex-1 flex-col gap-1 min-h-0">
+            <View
+              class="pointer-events-none absolute left-0 right-0 h-[35px] rounded-[9px] flex-row items-center bg-black/[0.08] dark:bg-white/[0.13] border border-black/[0.03] dark:border-white/[0.05]"
+              style={{ transform: [{ translateY: pillY }] }}
+            >
+              <View
+                class="w-[3px] h-[16px] rounded-full ml-1"
+                style={{ backgroundColor: accent().solid }}
+              />
+            </View>
+
+            {NAV_ITEMS.map((item) => {
+              const selected = () => activeTab() === item.id;
+              const badge = () => navBadgeCount(item.id);
+              const iconColor = () =>
+                selected() ? accent().icon : dark() ? "#AEAEB2" : "#515156";
+
+              return (
+                <View
+                  role="tab"
+                  accessible
+                  accessibilityLabel={item.ariaZh}
+                  onPress={() => navigateTab(item.id)}
+                  class={`relative h-[35px] px-3 rounded-[9px] flex-row items-center justify-between transition-all duration-150 active:scale-[0.985] motion-reduce:active:scale-100 motion-reduce:transition-none ${
+                    selected() ? "" : "hover:bg-black/[0.045] dark:hover:bg-white/[0.065]"
+                  }`}
+                >
+                  <View class="flex-row items-center gap-2.5 min-w-0">
+                    <Icon name={item.icon} size={16} color={iconColor()} />
+                    <Text
+                      class={`text-[13px] truncate ${
+                        selected()
+                          ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                          : "font-medium text-[#3A3A3C] dark:text-[#E5E5EA]"
+                      }`}
+                    >
+                      {t(item.labelKey)}
+                    </Text>
+                  </View>
+
+                  {badge() !== null && (
+                    <View class="px-1.5 py-0.5 rounded-full bg-black/[0.07] dark:bg-white/[0.13]">
+                      <Text
+                        class="text-[10.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                        style={TABULAR_NUMS_STYLE}
+                      >
+                        {badge()}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+              );
+            })}
+          </View>
+
+          {/* Bottom Pinned Live Throughput + Unified Bypass Control Card */}
+          <View class={`mt-2 rounded-[12px] p-2.5 ${cardSurfaceClass()} flex-col gap-2 shrink-0`}>
+            <View class="flex-row items-center justify-between gap-1.5">
+              <Text
+                class="text-[11px] font-semibold text-[#248A3D] dark:text-[#30D158] truncate"
+                style={TABULAR_NUMS_STYLE}
+              >
+                ↓ {formatSpeed(totalDownBps())}
+              </Text>
+              <Text
+                class="text-[11px] font-semibold text-[#D97706] dark:text-[#FF9F0A] truncate"
+                style={TABULAR_NUMS_STYLE}
+              >
+                ↑ {formatSpeed(totalUpBps())}
+              </Text>
+            </View>
+
+            <View class="h-[1px] bg-black/[0.05] dark:bg-white/[0.06]" />
+
+            <View class="flex-row items-center justify-between gap-1.5">
+              <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+                <UiStatusDot tone={statusTone()} />
+                <Text class="text-[11.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                  {statusLabel()}
+                </Text>
+              </View>
+              {countdownLabel() && (
+                <Text
+                  class="text-[10.5px] font-semibold text-[#C96400] dark:text-[#FF9F0A] shrink-0"
+                  style={TABULAR_NUMS_STYLE}
+                >
+                  {countdownLabel()}
+                </Text>
+              )}
+            </View>
+
+            <View style={togglePillMotion.style} class="flex-row items-center gap-1.5">
+              <View
+                role="button"
+                accessible
+                accessibilityLabel={
+                  !engineRunning() ? "启动驱动" : globalBypass() ? "恢复控流" : "全部直通"
+                }
+                onPress={() => {
+                  if (!engineRunning()) toggleEngine();
+                  else toggleGlobalBypass();
+                }}
+                class={`flex-1 min-w-0 h-[28px] px-2.5 rounded-[8px] flex-row items-center justify-center gap-1.5 transition-all duration-150 active:scale-[0.97] ${
+                  !engineRunning()
+                    ? "bg-[#34C759]/15 hover:bg-[#34C759]/22 border border-[#34C759]/35"
+                    : globalBypass()
+                      ? "bg-[#FF9500]/16 hover:bg-[#FF9500]/24 border border-[#FF9500]/35"
+                      : isWinAcrylic()
+                        ? "bg-white/60 hover:bg-white/80 border border-black/[0.08] dark:bg-white/[0.10] dark:hover:bg-white/[0.16] dark:border-white/[0.13]"
+                        : "bg-black/[0.04] hover:bg-black/[0.08] border border-black/[0.06] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] dark:border-white/[0.10]"
+                }`}
+              >
+                <View style={toggleGlyphMotion.style}>
+                  <Icon
+                    name={!engineRunning() ? "play" : "zap"}
+                    size={11.5}
+                    color={
+                      !engineRunning()
+                        ? dark()
+                          ? "#30D158"
+                          : "#248A3D"
+                        : globalBypass()
+                          ? dark()
+                            ? "#FF9F0A"
+                            : "#C96400"
+                          : accent().icon
+                    }
+                  />
+                </View>
+                <Text
+                  class={`text-[11.5px] font-semibold truncate ${
+                    !engineRunning()
+                      ? "text-[#248A3D] dark:text-[#30D158]"
+                      : globalBypass()
+                        ? "text-[#C96400] dark:text-[#FF9F0A]"
+                        : "text-[#1D1D1F] dark:text-[#F5F5F7]"
+                  }`}
+                >
+                  {!engineRunning()
+                    ? t("btnStartDriver")
+                    : globalBypass()
+                      ? t("btnResumeShaping")
+                      : t("btnBypassAll")}
+                </Text>
+              </View>
+
+              <UiMenu
+                align="start"
+                trigger={
+                  <View
+                    role="button"
+                    accessible
+                    accessibilityLabel="设置临时定时控流"
+                    class={`w-[28px] h-[28px] rounded-[8px] items-center justify-center transition-colors duration-150 ${pillSurfaceCls()}`}
+                  >
+                    <Icon name="clock" size={12.5} color={dark() ? "#AEAEB2" : "#515156"} />
+                  </View>
+                }
+              >
+                <UiMenuItem label={t("menuCountdown5m")} icon="clock" onSelect={() => setGlobalCountdown(5)} />
+                <UiMenuItem label={t("menuCountdown15m")} icon="clock" onSelect={() => setGlobalCountdown(15)} />
+                <UiMenuItem label={t("menuCountdown60m")} icon="clock" onSelect={() => setGlobalCountdown(60)} />
+                <UiMenuSeparator />
+                <UiMenuItem
+                  label={t("menuCountdownCancel")}
+                  icon="x"
+                  disabled={!globalExpiresAt()}
+                  onSelect={() => setGlobalCountdown(null)}
+                />
+              </UiMenu>
+            </View>
+          </View>
+        </View>
+      </View>
+
+      {/* Main Content Area with Borderless Drag Bar & Secondary Breadcrumb Back Button */}
+      <View class="flex-1 flex-col min-w-0 min-h-0 bg-transparent">
+        <View
+          desktop={{ windowDrag: true }}
+          class="shrink-0 flex-row items-center bg-transparent"
+          style={{
+            height: desktopAvailable ? Math.max(titleBar().height || 0, 44) : 44,
+            paddingLeft: 16,
+            paddingRight: desktopAvailable ? Math.max((titleBar().right || 0) + 14, 152) : 16,
+          }}
+        >
+          {/* Left Slot: Secondary Page Back Breadcrumb (when drilled in) */}
+          <View class="flex-1 min-w-0 flex-row items-center">
+            {hasSecondary() && (
+              <View desktop={{ windowDrag: false }}>
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel={secondaryContext()?.backAccessibilityLabel ?? "返回列表"}
+                  onPress={() => secondaryContext()?.onBack()}
+                  class={`flex-row items-center gap-1 pl-2 pr-2.5 py-1 rounded-full transition-colors duration-150 ${pillSurfaceCls()}`}
+                >
+                  <Icon name="chevronLeft" size={13} color={accent().icon} />
+                  <Text class="text-[12px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                    {secondaryContext()?.backLabel ?? "返回"}
+                  </Text>
+                </View>
+              </View>
+            )}
+          </View>
+
+          {/* Center Slot: Page or Detail Item Title */}
+          <View class="shrink-0 px-3 items-center justify-center max-w-[360px]">
+            <Text class="text-[14px] font-semibold tracking-[-0.015em] text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+              {pageTitle()}
+            </Text>
+          </View>
+
+          {/* Right Slot: WinDivert Driver Pill (Safely Left of Window Caption Controls) */}
+          <View class="flex-1 min-w-0 flex-row items-center justify-end">
+            <View desktop={{ windowDrag: false }}>
+              <View
+                role="button"
+                accessible
+                accessibilityLabel="驱动与特权状态"
+                onPress={() => navigateTab("settings")}
+                class={`flex-row items-center gap-1.5 px-2.5 py-1 rounded-full transition-colors duration-150 ${
+                  helperInstalled()
+                    ? pillSurfaceCls()
+                    : "bg-[#FF9500]/14 hover:bg-[#FF9500]/22 border border-[#FF9500]/30"
+                }`}
+              >
+                <View
+                  class={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    !engineRunning()
+                      ? "bg-[#AEAEB2]"
+                      : helperInstalled()
+                        ? "bg-[#34C759] dark:bg-[#30D158]"
+                        : "bg-[#FF9500]"
+                  }`}
+                />
+                <Text
+                  class={`text-[11.5px] font-medium truncate ${
+                    helperInstalled()
+                      ? "text-[#515156] dark:text-[#98989D]"
+                      : "text-[#C96400] dark:text-[#FF9F0A]"
+                  }`}
+                  style={TABULAR_NUMS_STYLE}
+                >
+                  {helperInstalled() ? t("driverHelperReady") : t("driverMonitorOnly")}
+                </Text>
+              </View>
+            </View>
+          </View>
+        </View>
+
+        <View class="relative flex-1 min-w-0 min-h-0">
+          <ErrorBoundary
+            fallback={(err, reset) => (
+              <View class="flex-1 items-center justify-center p-8 gap-3">
+                <Text class="text-[14px] font-semibold text-[#C92A22] dark:text-[#FF6961]">
+                  {t("errorBoundaryTitle")}
+                </Text>
+                <Text class="text-[12px] text-[#5C5C62] dark:text-[#98989D]">{String(err)}</Text>
+                <UiButton label={t("retry")} variant="primary" onPress={reset} />
+              </View>
+            )}
+          >
+            <UiPageTransition keyId={transitionKey}>{renderPage()}</UiPageTransition>
+          </ErrorBoundary>
+
+          <UiToastStack items={toasts()} onDismiss={dismissToast} />
+        </View>
+      </View>
+    </View>
+  );
+}

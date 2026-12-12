@@ -1,0 +1,24 @@
+{
+  "name": "MioPipe",
+  "id": "com.miopipe.app",
+  "version": "1.0.0",
+  "build": 1,
+  "theme": "theme.json",
+  "appearance": "system",
+  "singleInstance": true,
+  "dependencies": {
+    "miopipe-native": {
+      "path": "ext/miopipe-native"
+    }
+  },
+  "capabilities": {
+    "windows": true,
+    "application": true,
+    "clipboard": true,
+    "picker": true,
+    "fs": {
+      "read": ["${dataDir}", "${homeDir}"],
+      "write": ["${dataDir}"]
+    }
+  }
+}

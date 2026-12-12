@@ -1,0 +1,373 @@
+import { expect, open, test } from "nsh/test";
+import { AgentApi } from "miopipe-native";
+
+test("MioPipe preserves scroll position on edits and supports bandwidth toggle + numeric presets", async () => {
+  const app = await open("./App.tsx", {
+    width: 1080,
+    height: 730,
+    clock: {},
+  });
+
+  // 1. Overview & unified sidebar bypass toggle
+  await app.waitFor("下载速率 (↓)");
+  await app.waitFor("上传速率 (↑)");
+  expect(app.texts()).toContain("控流生效中");
+
+  await app.press("label:全部直通");
+  await app.waitFor("全局直通中");
+  await app.press("label:恢复控流");
+  await app.waitFor("控流生效中");
+
+  // 2. Pipes: Create Pipe Modal -> Secondary Detail Page -> Scroll & Bandwidth Toggle Preservation -> Back
+  await app.press("label:管道");
+  await app.waitFor("下载限速");
+  await app.press("text:3G 移动弱网");
+  await app.waitFor("上下行带宽限速");
+
+  // Scroll down inside PipeDetailView, then toggle Download & Upload limits and ensure scroll does NOT jump to top
+  await app.scroll("id:pipe-detail-scroll", 120);
+  const beforeScroll = app.layout("text:上下行带宽限速");
+  expect(beforeScroll).not.toBeNull();
+
+  await app.press("label:开关下载限速 (Inbound)");
+  await app.waitFor("不限速");
+  const afterToggleOff = app.layout("text:上下行带宽限速");
+  expect(afterToggleOff).not.toBeNull();
+  expect(Math.abs(afterToggleOff!.y - beforeScroll!.y)).toBeLessThan(4);
+
+  // Toggle Download back ON, apply preset "5 MB/s", and type a custom cap cleanly
+  await app.press("label:开关下载限速 (Inbound)");
+  await app.waitFor("5 MB/s >> nth=0");
+  await app.press("5 MB/s >> nth=0");
+  expect(app.value("label:下载限速 (Inbound)数值")).toBe("5");
+
+  await app.clear("label:下载限速 (Inbound)数值");
+  await app.type("label:下载限速 (Inbound)数值", "12");
+  await app.submit("label:下载限速 (Inbound)数值");
+  expect(app.value("label:下载限速 (Inbound)数值")).toBe("12");
+
+  // Fixed latency uses compact input + presets (no slider); loss rate keeps smooth slider drag
+  await app.press("150ms");
+  expect(app.value("label:固定延迟数值")).toBe("150");
+  await app.drag("label:均匀丢包率", { x: 40 });
+  const afterPreset = app.layout("text:上下行带宽限速");
+  expect(afterPreset).not.toBeNull();
+  expect(Math.abs(afterPreset!.y - beforeScroll!.y)).toBeLessThan(4);
+
+  await app.press("label:返回列表");
+  await app.waitFor("下载限速");
+
+  // 3. Apps: Spacious Add App Modal (Process Search + Local File/Dir Browse) -> Detail Scroll Preservation -> Back
+  await app.press("label:应用");
+  await app.waitFor("添加应用 >> nth=0");
+  await app.press("添加应用 >> nth=0");
+  await app.waitFor("添加应用控流目标");
+  expect(app.texts()).toContain("从运行中进程选择");
+  await app.waitFor("label:刷新进程列表");
+
+  await app.press("浏览本地文件 / 目录");
+  await app.waitFor("选择程序文件 (.exe)");
+  await app.waitFor("选择本地目录");
+  await app.type("label:程序路径或通配符", "C:\\Tools\\demo.exe");
+  await app.press("添加并配置");
+
+  await app.waitFor("包含子进程（进程树继承）");
+  await app.scroll("id:app-detail-scroll", 260);
+  const appBefore = app.layout("text:下载限速 (Inbound)");
+  expect(appBefore).not.toBeNull();
+  await app.press("label:开关上传限速 (Outbound)");
+  await app.waitFor("不限速");
+  const appAfter = app.layout("text:下载限速 (Inbound)");
+  expect(appAfter).not.toBeNull();
+  expect(Math.abs(appAfter!.y - appBefore!.y)).toBeLessThan(4);
+
+  await app.press("label:返回列表");
+  await app.waitFor("demo.exe");
+
+  // 4. Rules: Create Rule -> Assigned Pipe (no inline params, jump & back) -> Dynamic Visual & Rust AST Expression -> Back
+  await app.press("label:规则");
+  await app.waitFor("新建规则 >> nth=0");
+  await app.press("新建规则 >> nth=0");
+  await app.waitFor("新建匹配规则");
+  await app.press("创建并编辑");
+  await app.waitFor("规则 #1 属性");
+  await app.waitFor("前往编辑管道");
+  expect(app.texts()).not.toContain("上下行带宽限速");
+  await app.press("label:前往编辑管道");
+  await app.waitFor("上下行带宽限速");
+  await app.waitFor("返回规则 #1");
+  await app.press("label:返回规则 #1");
+  await app.waitFor("规则 #1 属性");
+
+  // Dynamic Visual Multi-Condition Builder: apply scene template + edit row + duplicate row + live preview + add condition/subgroup
+  await app.press("label:进程 + 端口");
+  await app.waitFor("子条件组 #1");
+  await app.waitFor("Wirefilter AST 校验通过 · 3 个匹配条件");
+  await app.clear("label:进程名称 (app) 匹配值");
+  await app.type("label:进程名称 (app) 匹配值", "msedge.exe");
+  await app.waitFor('app == "msedge.exe" and (dst.port == 80 or dst.port == 443)');
+  await app.press("label:复制条件 >> nth=0");
+  await app.waitFor("Wirefilter AST 校验通过 · 4 个匹配条件");
+  await app.press("label:添加条件");
+  await app.press("label:添加条件组");
+  await app.waitFor("子条件组 #2");
+
+  // Switch to official Cloudflare Wirefilter Code mode -> validate AST, reject out-of-range port, bidirectional sync back
+  await app.press("表达式代码 (Wirefilter)");
+  await app.waitFor("label:过滤表达式代码");
+  await app.clear("label:过滤表达式代码");
+  await app.paste("label:过滤表达式代码", {
+    text: "src.port > 1024 and (dst.port in {80 443 8000..9000} or not dst.ip in $lan)",
+  });
+  await app.waitFor("label:格式化");
+  expect(app.texts().some((t) => t.includes("Wirefilter AST 校验通过 · 3 个匹配条件"))).toBe(true);
+
+  await app.clear("label:过滤表达式代码");
+  await app.type("label:过滤表达式代码", "dst.port == 99999");
+  expect(app.texts().some((t) => t.includes("超出有效范围"))).toBe(true);
+
+  await app.clear("label:过滤表达式代码");
+  await app.paste("label:过滤表达式代码", {
+    text: 'app == "chrome.exe" && (dst.port == 80 || dst.port == 443)',
+  });
+  await app.waitFor("label:转回可视化");
+  await app.press("label:转回可视化");
+  await app.waitFor("子条件组 #1");
+
+  await app.press("label:返回列表");
+  await app.waitFor("新建规则 #1");
+
+  // 5. Connections: Real sockets list + Pause/Resume
+  await app.press("label:连接");
+  await app.waitFor("暂停列表");
+  await app.press("暂停列表");
+  await app.waitFor("恢复刷新");
+  await app.press("恢复刷新");
+  await app.waitFor("暂停列表");
+
+  // 6. Settings: Driver Stop/Start + Accent / Dark Theme
+  await app.press("label:设置");
+  await app.waitFor("外观与桌面材质");
+  await app.press("停止驱动引擎");
+  await app.waitFor("驱动已停止");
+  await app.press("启动驱动引擎");
+  await app.waitFor("控流生效中");
+  await app.press("label:紫色");
+  await app.press("深色");
+  await app.waitFor("AI 代理访问 (Local API + Skill)");
+  await app.waitFor("启用本地 AI HTTP API 服务");
+  await app.waitFor("查看请求历史");
+  await app.waitFor("复制地址");
+  await app.waitFor("MioPipe AI Skill（薄 Skill · 动态发现）");
+  await app.waitFor("复制 MD");
+  await app.waitFor("重新检测");
+  await app.press("浅色");
+  await app.press("label:蓝色");
+
+  // Language switcher + API Call History modal (works on both headless and --target windows)
+  await app.press("English");
+  await app.waitFor("Appearance & Material");
+  await app.waitFor("Overview");
+  await app.waitFor("AI Agent Access (Local API + Skill)");
+  await app.press("label:查看 API 请求历史");
+  await app.waitFor("No API requests yet");
+  await app.press("label:关闭对话框");
+
+  await app.press("简体中文");
+  await app.waitFor("外观与桌面材质");
+  await app.press("label:查看 API 请求历史");
+  await app.waitFor("暂无 API 请求记录");
+  await app.press("label:关闭对话框");
+
+  // Verify local Storage persistence snapshot (headless or supported hosts)
+  try {
+    await app.waitUntil(() => Boolean(app.storage()["miopipe.state.v1"]), { timeout: 2500 });
+    const persisted = JSON.parse(app.storage()["miopipe.state.v1"]!) as {
+      version: number;
+      preferences: { language: string };
+      pipes: Array<{ name: string }>;
+      apps: Array<{ name: string }>;
+      rules: Array<{ name: string }>;
+    };
+    expect(persisted.version).toBe(1);
+    expect(persisted.preferences.language).toBe("zh-CN");
+    expect(persisted.pipes.length).toBeGreaterThanOrEqual(5);
+    expect(persisted.apps.some((a) => a.name === "demo.exe")).toBe(true);
+    expect(persisted.rules.some((r) => r.name === "新建规则 #1")).toBe(true);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.includes("UNSUPPORTED") && !msg.includes("not supported")) {
+      throw err;
+    }
+  }
+
+  // 7. AI Agent Local HTTP API (discovery + dryRun + live UI sync + call history, ephemeral no persist)
+  let apiCfg: ReturnType<typeof AgentApi.startEphemeral> | null = null;
+  try {
+    apiCfg = AgentApi.startEphemeral();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.includes("not available in the test file under --target")) {
+      throw err;
+    }
+  }
+
+  if (apiCfg) {
+    expect(apiCfg.ok).toBe(true);
+    expect(apiCfg.status.running).toBe(true);
+    const apiPort = apiCfg.status.boundPort;
+    const instanceId = apiCfg.status.instanceId;
+    expect(apiPort).toBeGreaterThan(0);
+    expect(instanceId.length).toBe(16);
+
+    const apiCall = async (method: string, path: string, body?: Record<string, unknown>) => {
+      const raw = await AgentApi.localHttpCall(
+        apiPort,
+        method,
+        path,
+        body ? JSON.stringify(body) : "",
+      );
+      return JSON.parse(raw) as {
+        status: number;
+        request_id: string;
+        body: { ok: boolean; data: Record<string, unknown>; error: Record<string, unknown> | null };
+      };
+    };
+
+    try {
+      // Service discovery & live scope
+      const health = await apiCall("GET", "/api/ai/health");
+      expect(health.status).toBe(200);
+      expect(health.body.ok).toBe(true);
+      expect(health.body.data.service).toBe("miopipe");
+      expect(health.body.data.instance_id).toBe(instanceId);
+
+      const scope = await apiCall("GET", "/api/ai/scope");
+      expect(scope.status).toBe(200);
+      expect((scope.body.data.counts as { pipes: number }).pipes).toBeGreaterThanOrEqual(1);
+
+      // Capability recommendation (Chinese intent) + detail + Wirefilter DSL ref
+      const rec = await apiCall("GET", "/api/ai/capabilities/recommend?intent=%E9%99%90%E9%80%9F");
+      expect(rec.status).toBe(200);
+      const recCaps = rec.body.data.capabilities as Array<{ name: string }>;
+      expect(recCaps.some((c) => c.name === "create_pipe")).toBe(true);
+
+      const ruleCap = await apiCall("GET", "/api/ai/capabilities/create_rule");
+      expect(ruleCap.status).toBe(200);
+      expect(ruleCap.body.data.dsl_reference).toBeTruthy();
+
+      // Dry-run validates without mutating live Pipe list
+      await app.press("label:管道");
+      await app.waitFor("新建管道");
+      const dryRunRes = await apiCall("POST", "/api/ai/invoke?mode=dryRun", {
+        instance_id: instanceId,
+        capability: "create_pipe",
+        arguments: { name: "AI 弱网测试", down_mbps: 2, latency_ms: 120 },
+      });
+      expect(dryRunRes.status).toBe(200);
+      expect(dryRunRes.body.data.valid).toBe(true);
+      expect(app.texts().some((t) => t.includes("AI 弱网测试"))).toBe(false);
+
+      // Real-time Pipe list + Pipe detail refresh
+      const createdPipeRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "create_pipe",
+        arguments: {
+          name: "AI 弱网测试",
+          down_mbps: 2,
+          up_mbps: 1,
+          latency_ms: 120,
+          jitter_ms: 10,
+          loss_pct: 1,
+        },
+      });
+      expect(createdPipeRes.status).toBe(200);
+      await app.waitFor("AI 弱网测试");
+
+      await app.press("AI 弱网测试");
+      await app.waitFor("管道基本属性");
+      const updatedPipeRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "update_pipe",
+        arguments: { pipe_name: "AI 弱网测试", latency_ms: 250 },
+      });
+      expect(updatedPipeRes.status).toBe(200);
+      for (let i = 0; i < 40; i++) {
+        if (app.value("label:固定延迟数值") === "250") break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(app.value("label:固定延迟数值")).toBe("250");
+
+      // Real-time App list refresh
+      await app.press("label:应用");
+      await app.waitFor("添加应用 >> nth=0");
+      const addedAppRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "add_app",
+        arguments: { name: "aria2c.exe", pipe_name: "AI 弱网测试" },
+      });
+      expect(addedAppRes.status).toBe(200);
+      await app.waitFor("aria2c.exe");
+
+      // Real-time Rule list refresh
+      await app.press("label:规则");
+      await app.waitFor("新建规则 >> nth=0");
+      const createdRuleRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "create_rule",
+        arguments: {
+          name: "AI 限速规则",
+          expression: 'app == "aria2c.exe" and dst.port == 443',
+          pipe_name: "AI 弱网测试",
+        },
+      });
+      expect(createdRuleRes.status).toBe(200);
+      await app.waitFor("AI 限速规则");
+
+      // Clean up AI-created items via API
+      expect(
+        (
+          await apiCall("POST", "/api/ai/invoke", {
+            instance_id: instanceId,
+            capability: "delete_rule",
+            arguments: { name: "AI 限速规则" },
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await apiCall("POST", "/api/ai/invoke", {
+            instance_id: instanceId,
+            capability: "delete_app",
+            arguments: { name: "aria2c.exe" },
+          })
+        ).status,
+      ).toBe(200);
+      await app.press("label:管道");
+      expect(
+        (
+          await apiCall("POST", "/api/ai/invoke", {
+            instance_id: instanceId,
+            capability: "delete_pipe",
+            arguments: { pipe_name: "AI 弱网测试" },
+          })
+        ).status,
+      ).toBe(200);
+
+      // Verify recorded API requests live in ApiHistoryDialog
+      await app.press("label:设置");
+      await app.waitFor("label:查看 API 请求历史");
+      await app.press("label:查看 API 请求历史");
+      await app.waitFor("记录最近 100 条本机 AI HTTP 请求与耗时；敏感凭据字段已自动脱敏");
+      await app.waitFor("create_pipe");
+      await app.waitFor("update_pipe");
+      await app.waitFor("HTTP 200");
+      await app.waitFor("响应详情");
+      await app.waitFor("请求详情");
+      await app.press("label:关闭对话框");
+    } finally {
+      AgentApi.stopEphemeral();
+      AgentApi.clearHistory();
+    }
+  }
+}, 90_000);

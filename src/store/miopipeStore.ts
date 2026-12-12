@@ -1,0 +1,1099 @@
+import { Storage, effect, setColorScheme, signal } from "nsh";
+import { SystemProbe, type RawProcessNode } from "miopipe-native";
+import type {
+  AppPreferences,
+  AppRule,
+  ChildProcessNode,
+  DirectionalPipe,
+  FilterRule,
+  GroupBandwidthMode,
+  LanguageCode,
+  LiveConnection,
+  NavTab,
+  PipeBinding,
+  PipeColorRole,
+  PipeGroup,
+  RunningProcessOption,
+  ToastNotice,
+  TrafficSample,
+  VisualFilterDraft,
+} from "../types/miopipe";
+import {
+  buildExpressionFromVisual,
+  cloneDirectionalPipe,
+  defaultDirectionalPipe,
+  defaultVisualDraft,
+} from "./ruleEngine";
+import { applyAccentTheme } from "../ui/theme";
+import { pollAgentApiHistoryIfChanged, startAgentApiBridge } from "./agentApiBridge";
+
+function makePipe(opts: {
+  downKbps?: number | null;
+  upKbps?: number | null;
+  latencyMs?: number;
+  jitterMs?: number;
+  lossPct?: number;
+  action?: "allow" | "block";
+  burst?: boolean;
+}): DirectionalPipe {
+  const pipe = defaultDirectionalPipe();
+  pipe.action = opts.action ?? "allow";
+  pipe.inbound.bandwidthBps = opts.downKbps !== undefined && opts.downKbps !== null ? opts.downKbps * 1024 : null;
+  pipe.outbound.bandwidthBps = opts.upKbps !== undefined && opts.upKbps !== null ? opts.upKbps * 1024 : null;
+  pipe.inbound.latencyMs = opts.latencyMs ?? 0;
+  pipe.outbound.latencyMs = opts.latencyMs ?? 0;
+  pipe.inbound.jitterMs = opts.jitterMs ?? 0;
+  pipe.outbound.jitterMs = opts.jitterMs ?? 0;
+  pipe.inbound.lossPct = opts.lossPct ?? 0;
+  pipe.outbound.lossPct = opts.lossPct ?? 0;
+  if (opts.burst) {
+    pipe.inbound.burstLoss.enabled = true;
+    pipe.outbound.burstLoss.enabled = true;
+  }
+  return pipe;
+}
+
+const INITIAL_PIPES: PipeGroup[] = [
+  {
+    id: "pipe-download-cap",
+    name: "下载限速",
+    description: "全管道共享 ↓5 MB/s · ↑1 MB/s，避免下载软件抢占日常网页和会议带宽",
+    colorRole: "primary",
+    builtin: true,
+    enabled: true,
+    bandwidthMode: "shared",
+    pipe: makePipe({ downKbps: 5120, upKbps: 1024 }),
+    expiresAt: null,
+    liveDownBps: 0,
+    liveUpBps: 0,
+    droppedCount: 0,
+    delayedCount: 0,
+  },
+  {
+    id: "pipe-3g",
+    name: "3G 移动弱网",
+    description: "模拟典型移动弱网（↓350 KB/s · ↑120 KB/s · 180±35ms · 丢包 2.5%）",
+    colorRole: "warning",
+    builtin: true,
+    enabled: true,
+    bandwidthMode: "perMember",
+    pipe: makePipe({ downKbps: 350, upKbps: 120, latencyMs: 180, jitterMs: 35, lossPct: 2.5 }),
+    expiresAt: null,
+    liveDownBps: 0,
+    liveUpBps: 0,
+    droppedCount: 0,
+    delayedCount: 0,
+  },
+  {
+    id: "pipe-congested-wifi",
+    name: "拥堵 Wi-Fi（含突发丢包）",
+    description: "模拟高抖动与突发连续丢包场景，适合客户端重连与视频卡顿测试",
+    colorRole: "chart-5",
+    builtin: true,
+    enabled: true,
+    bandwidthMode: "perMember",
+    pipe: makePipe({ latencyMs: 90, jitterMs: 45, lossPct: 4, burst: true }),
+    expiresAt: null,
+    liveDownBps: 0,
+    liveUpBps: 0,
+    droppedCount: 0,
+    delayedCount: 0,
+  },
+  {
+    id: "pipe-jp-relay",
+    name: "跨区高延迟 160ms",
+    description: "仅增加固定跨区 RTT 延迟，不限制上下行带宽",
+    colorRole: "success",
+    builtin: true,
+    enabled: true,
+    bandwidthMode: "perMember",
+    pipe: makePipe({ latencyMs: 160, jitterMs: 12 }),
+    expiresAt: null,
+    liveDownBps: 0,
+    liveUpBps: 0,
+    droppedCount: 0,
+    delayedCount: 0,
+  },
+  {
+    id: "pipe-block-all",
+    name: "完全断网隔离",
+    description: "双向拦截全部出站与入站连接，用于阻止静默升级或遥测联网",
+    colorRole: "destructive",
+    builtin: true,
+    enabled: true,
+    bandwidthMode: "perMember",
+    pipe: makePipe({ action: "block" }),
+    expiresAt: null,
+    liveDownBps: 0,
+    liveUpBps: 0,
+    droppedCount: 0,
+    delayedCount: 0,
+  },
+];
+
+function buildInitialHistory(): TrafficSample[] {
+  const out: TrafficSample[] = [];
+  for (let i = 0; i < 40; i += 1) {
+    out.push({
+      idx: i,
+      label: `-${40 - i}s`,
+      downMbps: 0,
+      upMbps: 0,
+    });
+  }
+  return out;
+}
+
+export const activeTab = signal<NavTab>("overview");
+export const engineRunning = signal<boolean>(true);
+export const globalBypass = signal<boolean>(false);
+export const globalExpiresAt = signal<number | null>(null);
+export const uptimeSeconds = signal<number>(0);
+export const nowTickMs = signal<number>(Date.now());
+export const searchQuery = signal<string>("");
+export const connectionsPaused = signal<boolean>(false);
+export const helperInstalled = signal<boolean>(false);
+
+export const pipes = signal<PipeGroup[]>(INITIAL_PIPES);
+export const apps = signal<AppRule[]>([]);
+export const rules = signal<FilterRule[]>([]);
+export const connections = signal<LiveConnection[]>([]);
+export const runningProcesses = signal<RunningProcessOption[]>([]);
+export const processesLoading = signal<boolean>(false);
+export const systemLiveDownBps = signal<number>(0);
+export const systemLiveUpBps = signal<number>(0);
+export const trafficHistory = signal<TrafficSample[]>(buildInitialHistory());
+export const toasts = signal<ToastNotice[]>([]);
+
+export const selectedPipeId = signal<string | null>(null);
+export const selectedAppId = signal<string | null>(null);
+export const selectedRuleId = signal<string | null>(null);
+export const inspectedConnectionId = signal<string | null>(null);
+
+export interface NavBackEntry {
+  tab: NavTab;
+  pipeId: string | null;
+  appId: string | null;
+  ruleId: string | null;
+  label: string;
+}
+
+export const navBackStack = signal<NavBackEntry[]>([]);
+
+export const pipeLiveStats = signal<Record<string, { down: number; up: number }>>({});
+
+export function getPipeLiveSpeed(pipe: PipeGroup): { down: number; up: number } {
+  return pipeLiveStats()[pipe.id] ?? { down: pipe.liveDownBps, up: pipe.liveUpBps };
+}
+
+/** Download speed history in bytes/sec for MioBox-style TrafficChart. */
+export function downloadHistory(): number[] {
+  return trafficHistory().map((s) => Math.round((s.downMbps * 1_000_000) / 8));
+}
+
+/** Upload speed history in bytes/sec for MioBox-style TrafficChart. */
+export function uploadHistory(): number[] {
+  return trafficHistory().map((s) => Math.round((s.upMbps * 1_000_000) / 8));
+}
+
+export const STORAGE_KEY = "miopipe.state.v1";
+
+export const DEFAULT_PREFERENCES: AppPreferences = {
+  language: "zh-CN",
+  appearance: "system",
+  accentColor: "blue",
+  windowBackdrop: "mica",
+  minimizeToTray: true,
+  bypassLan: true,
+  bypassDns: true,
+  maxQueueMb: 64,
+  confirmDangerousRules: true,
+  defaultConflictMode: "override",
+};
+
+export const preferences = signal<AppPreferences>({ ...DEFAULT_PREFERENCES });
+
+interface PersistedStateSnapshot {
+  version: 1;
+  savedAt: number;
+  preferences: AppPreferences;
+  engineRunning: boolean;
+  globalBypass: boolean;
+  pipes: PipeGroup[];
+  apps: AppRule[];
+  rules: FilterRule[];
+}
+
+function sanitizePipeForStorage(p: PipeGroup): PipeGroup {
+  return {
+    ...p,
+    pipe: cloneDirectionalPipe(p.pipe),
+    liveDownBps: 0,
+    liveUpBps: 0,
+    droppedCount: 0,
+    delayedCount: 0,
+  };
+}
+
+function sanitizeAppForStorage(a: AppRule): AppRule {
+  return {
+    ...a,
+    binding:
+      a.binding.kind === "custom"
+        ? { kind: "custom", pipe: cloneDirectionalPipe(a.binding.pipe) }
+        : { ...a.binding },
+    running: false,
+    mainPid: null,
+    childTree: [],
+    liveDownBps: 0,
+    liveUpBps: 0,
+  };
+}
+
+function sanitizeRuleForStorage(r: FilterRule): FilterRule {
+  return {
+    ...r,
+    binding:
+      r.binding.kind === "custom"
+        ? { kind: "custom", pipe: cloneDirectionalPipe(r.binding.pipe) }
+        : { ...r.binding },
+    hitCount: 0,
+    liveDownBps: 0,
+    liveUpBps: 0,
+  };
+}
+
+function buildPersistedSnapshot(): PersistedStateSnapshot {
+  return {
+    version: 1,
+    savedAt: Date.now(),
+    preferences: { ...preferences() },
+    engineRunning: engineRunning(),
+    globalBypass: globalBypass(),
+    pipes: pipes().map(sanitizePipeForStorage),
+    apps: apps().map(sanitizeAppForStorage),
+    rules: rules().map(sanitizeRuleForStorage),
+  };
+}
+
+let persistenceHydrated = false;
+let mutatedBeforeHydration = false;
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function persistStateNow(): void {
+  if (!persistenceHydrated && !mutatedBeforeHydration) return;
+  try {
+    const payload = JSON.stringify(buildPersistedSnapshot());
+    void Storage.setItem(STORAGE_KEY, payload).catch(() => undefined);
+  } catch {
+    // Ignore storage serialization errors in restricted test sandboxes
+  }
+}
+
+function schedulePersistState(): void {
+  if (!persistenceHydrated) {
+    mutatedBeforeHydration = true;
+  }
+  if (persistTimer !== null) clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    persistStateNow();
+  }, 150);
+}
+
+function applyImportedSnapshot(rawObj: unknown): { ok: boolean; message: string } {
+  if (!rawObj || typeof rawObj !== "object" || Array.isArray(rawObj)) {
+    return { ok: false, message: "配置 JSON 必须是对象" };
+  }
+  const obj = rawObj as Record<string, unknown>;
+
+  if (obj.preferences && typeof obj.preferences === "object" && !Array.isArray(obj.preferences)) {
+    const rawPrefs = obj.preferences as Partial<AppPreferences>;
+    const lang: LanguageCode =
+      rawPrefs.language === "en-US" || rawPrefs.language === "zh-CN"
+        ? rawPrefs.language
+        : DEFAULT_PREFERENCES.language;
+    const nextPrefs: AppPreferences = {
+      ...DEFAULT_PREFERENCES,
+      ...rawPrefs,
+      language: lang,
+      maxQueueMb:
+        typeof rawPrefs.maxQueueMb === "number" && Number.isFinite(rawPrefs.maxQueueMb)
+          ? Math.max(16, Math.min(512, Math.round(rawPrefs.maxQueueMb)))
+          : DEFAULT_PREFERENCES.maxQueueMb,
+    };
+    preferences.set(nextPrefs);
+    setColorScheme(nextPrefs.appearance);
+    applyAccentTheme(nextPrefs.accentColor);
+  }
+
+  if (typeof obj.engineRunning === "boolean") {
+    engineRunning.set(obj.engineRunning);
+  }
+  if (typeof obj.globalBypass === "boolean") {
+    globalBypass.set(obj.globalBypass);
+  }
+  if (Array.isArray(obj.pipes) && obj.pipes.length > 0) {
+    pipes.set((obj.pipes as PipeGroup[]).map(sanitizePipeForStorage));
+  }
+  if (Array.isArray(obj.apps)) {
+    apps.set((obj.apps as AppRule[]).map(sanitizeAppForStorage));
+  }
+  if (Array.isArray(obj.rules)) {
+    rules.set(
+      (obj.rules as FilterRule[])
+        .map(sanitizeRuleForStorage)
+        .map((r, i) => ({ ...r, priority: typeof r.priority === "number" ? r.priority : i + 1 })),
+    );
+  }
+
+  return {
+    ok: true,
+    message: `已加载 ${pipes().length} 个管道 · ${apps().length} 个应用 · ${rules().length} 条规则`,
+  };
+}
+
+async function hydratePersistedState(): Promise<void> {
+  try {
+    const raw = await Storage.getItem(STORAGE_KEY);
+    if (raw && !mutatedBeforeHydration) {
+      const parsed = JSON.parse(raw) as unknown;
+      applyImportedSnapshot(parsed);
+    }
+  } catch {
+    // Fall back to default built-in state on corrupt or unavailable Storage
+  } finally {
+    persistenceHydrated = true;
+    if (mutatedBeforeHydration) {
+      persistStateNow();
+    }
+  }
+}
+
+export function exportConfigSnapshotJson(): string {
+  return JSON.stringify(buildPersistedSnapshot(), null, 2);
+}
+
+export function importConfigSnapshotJson(raw: string): { ok: boolean; message: string } {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    const res = applyImportedSnapshot(parsed);
+    if (res.ok) {
+      mutatedBeforeHydration = true;
+      persistenceHydrated = true;
+      persistStateNow();
+      pushToast({
+        title: "已导入配置快照",
+        description: res.message,
+        tone: "success",
+      });
+    }
+    return res;
+  } catch (err) {
+    return {
+      ok: false,
+      message: `JSON 解析失败: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export function resetAllPreferences(): void {
+  updatePreferences({ ...DEFAULT_PREFERENCES });
+  pushToast({
+    title: DEFAULT_PREFERENCES.language === "zh-CN" ? "已恢复默认偏好设置" : "Preferences reset to defaults",
+    tone: "success",
+  });
+}
+
+export function pushToast(notice: Omit<ToastNotice, "id">): void {
+  const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  toasts.update((prev) => [...prev.slice(-3), { ...notice, id }]);
+  setTimeout(() => {
+    dismissToast(id);
+  }, 3600);
+}
+
+export function dismissToast(id: string): void {
+  toasts.update((prev) => prev.filter((t) => t.id !== id));
+}
+
+export function toggleEngine(): void {
+  if (!engineRunning()) {
+    engineRunning.set(true);
+    globalBypass.set(false);
+    pushToast({ title: "流量引擎已启动", description: "当前处于 M1 模拟模式（待接入 WinDivert 驱动）", tone: "success" });
+  } else {
+    engineRunning.set(false);
+    globalExpiresAt.set(null);
+    pushToast({ title: "流量引擎已暂停", description: "所有连接已恢复系统直连", tone: "info" });
+  }
+}
+
+export function toggleGlobalBypass(): void {
+  if (!engineRunning()) {
+    engineRunning.set(true);
+    globalBypass.set(false);
+    pushToast({ title: "已恢复引擎管道控流", tone: "success" });
+    return;
+  }
+  const next = !globalBypass();
+  globalBypass.set(next);
+  if (next) {
+    globalExpiresAt.set(null);
+    pushToast({ title: "已一键直通全部管道 (Ctrl+Shift+P)", description: "仅保持实时监测，不施加任何限速或弱网", tone: "warning" });
+  } else {
+    pushToast({ title: "已恢复管道控流", tone: "success" });
+  }
+}
+
+export function setGlobalCountdown(minutes: number | null): void {
+  if (minutes === null) {
+    globalExpiresAt.set(null);
+    pushToast({ title: "已清除全局定时恢复", tone: "info" });
+    return;
+  }
+  engineRunning.set(true);
+  globalBypass.set(false);
+  globalExpiresAt.set(Date.now() + minutes * 60_000);
+  pushToast({
+    title: `已开启 ${minutes} 分钟临时控流`,
+    description: "倒计时结束后将自动暂停全部管道并恢复直连",
+    tone: "info",
+  });
+}
+
+export function setItemCountdown(
+  kind: "pipe" | "app" | "rule",
+  id: string,
+  minutes: number | null,
+): void {
+  const expiresAt = minutes === null ? null : Date.now() + minutes * 60_000;
+  if (kind === "pipe") {
+    pipes.update((list) => list.map((p) => (p.id === id ? { ...p, enabled: true, expiresAt } : p)));
+  } else if (kind === "app") {
+    apps.update((list) => list.map((a) => (a.id === id ? { ...a, enabled: true, expiresAt } : a)));
+  } else {
+    rules.update((list) => list.map((r) => (r.id === id ? { ...r, enabled: true, expiresAt } : r)));
+  }
+  pushToast({
+    title: minutes === null ? "已取消规则定时" : `规则将在 ${minutes} 分钟后自动关闭`,
+    tone: "info",
+  });
+}
+
+export function updatePreferences(patch: Partial<AppPreferences>): void {
+  preferences.update((prev) => ({ ...prev, ...patch }));
+  if (patch.appearance) {
+    setColorScheme(patch.appearance);
+  }
+  if (patch.accentColor) {
+    applyAccentTheme(patch.accentColor);
+  }
+  mutatedBeforeHydration = true;
+  persistStateNow();
+}
+
+function currentNavReturnEntry(): NavBackEntry {
+  const tab = activeTab();
+  const pipeId = selectedPipeId();
+  const appId = selectedAppId();
+  const ruleId = selectedRuleId();
+  let label = "返回";
+  if (tab === "pipes" && pipeId) {
+    const p = pipes().find((x) => x.id === pipeId);
+    label = p ? `返回 ${p.name}` : "返回管道";
+  } else if (tab === "pipes") {
+    label = "返回管道";
+  } else if (tab === "apps" && appId) {
+    const a = apps().find((x) => x.id === appId);
+    label = a ? `返回 ${a.name}` : "返回应用";
+  } else if (tab === "apps") {
+    label = "返回应用";
+  } else if (tab === "rules" && ruleId) {
+    const r = rules().find((x) => x.id === ruleId);
+    label = r ? `返回规则 #${r.priority}` : "返回规则";
+  } else if (tab === "rules") {
+    label = "返回规则";
+  } else if (tab === "connections") {
+    label = "返回连接";
+  } else if (tab === "settings") {
+    label = "返回设置";
+  } else {
+    label = "返回概览";
+  }
+  return { tab, pipeId, appId, ruleId, label };
+}
+
+export function navigateTab(tab: NavTab): void {
+  navBackStack.set([]);
+  activeTab.set(tab);
+  selectedPipeId.set(null);
+  selectedAppId.set(null);
+  selectedRuleId.set(null);
+  inspectedConnectionId.set(null);
+}
+
+export function openPipeDetail(id: string, opts?: { pushBack?: boolean }): void {
+  if (opts?.pushBack) {
+    const entry = currentNavReturnEntry();
+    navBackStack.update((list) => [...list.slice(-11), entry]);
+  }
+  inspectedConnectionId.set(null);
+  activeTab.set("pipes");
+  selectedPipeId.set(id);
+}
+
+export function openAppDetail(id: string, opts?: { pushBack?: boolean }): void {
+  if (opts?.pushBack) {
+    const entry = currentNavReturnEntry();
+    navBackStack.update((list) => [...list.slice(-11), entry]);
+  }
+  inspectedConnectionId.set(null);
+  activeTab.set("apps");
+  selectedAppId.set(id);
+}
+
+export function openRuleDetail(id: string, opts?: { pushBack?: boolean }): void {
+  if (opts?.pushBack) {
+    const entry = currentNavReturnEntry();
+    navBackStack.update((list) => [...list.slice(-11), entry]);
+  }
+  inspectedConnectionId.set(null);
+  activeTab.set("rules");
+  selectedRuleId.set(id);
+}
+
+export function popNavBack(): void {
+  const stack = navBackStack();
+  if (stack.length > 0) {
+    const prev = stack[stack.length - 1];
+    navBackStack.set(stack.slice(0, -1));
+    inspectedConnectionId.set(null);
+    activeTab.set(prev.tab);
+    selectedPipeId.set(prev.pipeId);
+    selectedAppId.set(prev.appId);
+    selectedRuleId.set(prev.ruleId);
+    return;
+  }
+  const tab = activeTab();
+  if (tab === "pipes") selectedPipeId.set(null);
+  else if (tab === "apps") selectedAppId.set(null);
+  else if (tab === "rules") selectedRuleId.set(null);
+}
+
+export function updatePipeGroup(id: string, updater: (prev: PipeGroup) => PipeGroup): void {
+  pipes.update((list) => list.map((item) => (item.id === id ? updater(item) : item)));
+}
+
+export type PipeTemplateKind = "blank" | "cap5m" | "weak3g" | "block";
+
+export function createPipeGroupFromModal(opts: {
+  name?: string;
+  description?: string;
+  colorRole?: PipeColorRole;
+  bandwidthMode?: GroupBandwidthMode;
+  template?: PipeTemplateKind;
+}): PipeGroup {
+  const idx = pipes().length + 1;
+  let initial: DirectionalPipe;
+  let defaultDesc = "新建可复用限速与弱网管道";
+  switch (opts.template) {
+    case "cap5m":
+      initial = makePipe({ downKbps: 5120, upKbps: 1024 });
+      defaultDesc = "↓5 MB/s · ↑1 MB/s 限速预设";
+      break;
+    case "weak3g":
+      initial = makePipe({ downKbps: 350, upKbps: 120, latencyMs: 180, jitterMs: 35, lossPct: 2.5 });
+      defaultDesc = "典型 3G 移动弱网与丢包模拟";
+      break;
+    case "block":
+      initial = makePipe({ action: "block" });
+      defaultDesc = "双向阻断匹配进程或流量的联网权限";
+      break;
+    default:
+      initial = defaultDirectionalPipe();
+      break;
+  }
+
+  const created: PipeGroup = {
+    id: `pipe-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    name: opts.name?.trim() || `自定义管道 ${idx}`,
+    description: opts.description?.trim() || defaultDesc,
+    colorRole: opts.colorRole ?? "primary",
+    builtin: false,
+    enabled: true,
+    bandwidthMode: opts.bandwidthMode ?? "perMember",
+    pipe: initial,
+    expiresAt: null,
+    liveDownBps: 0,
+    liveUpBps: 0,
+    droppedCount: 0,
+    delayedCount: 0,
+  };
+  pipes.update((list) => [...list, created]);
+  if (activeTab() === "pipes") {
+    selectedPipeId.set(created.id);
+  }
+  pushToast({ title: `已创建管道「${created.name}」`, tone: "success" });
+  return created;
+}
+
+export function createPipeGroup(initialPipe?: DirectionalPipe, customName?: string): PipeGroup {
+  const idx = pipes().length + 1;
+  const created: PipeGroup = {
+    id: `pipe-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    name: customName?.trim() || `自定义管道 ${idx}`,
+    description: "新建可复用限速与弱网管道",
+    colorRole: "primary",
+    builtin: false,
+    enabled: true,
+    bandwidthMode: "perMember",
+    pipe: initialPipe ? cloneDirectionalPipe(initialPipe) : defaultDirectionalPipe(),
+    expiresAt: null,
+    liveDownBps: 0,
+    liveUpBps: 0,
+    droppedCount: 0,
+    delayedCount: 0,
+  };
+  pipes.update((list) => [...list, created]);
+  if (activeTab() === "pipes") {
+    selectedPipeId.set(created.id);
+  }
+  pushToast({ title: `已创建管道「${created.name}」`, tone: "success" });
+  return created;
+}
+
+export function deletePipeGroup(id: string): void {
+  const target = pipes().find((p) => p.id === id);
+  if (!target) return;
+  pipes.update((list) => list.filter((p) => p.id !== id));
+  // Detach apps or rules referencing this pipe cleanly
+  apps.update((list) =>
+    list.map((a) => {
+      const nextGroupId = a.pipeGroupId === id ? null : a.pipeGroupId;
+      let nextBinding: PipeBinding = a.binding;
+      if (a.binding.kind === "pipeRef" && a.binding.pipeId === id) {
+        nextBinding = { kind: "custom", pipe: cloneDirectionalPipe(target.pipe) };
+      } else if (a.pipeGroupId === id && a.binding.kind === "followPipeGroup") {
+        nextBinding = { kind: "custom", pipe: cloneDirectionalPipe(target.pipe) };
+      }
+      return { ...a, pipeGroupId: nextGroupId, binding: nextBinding };
+    }),
+  );
+  rules.update((list) =>
+    list.map((r) =>
+      r.binding.kind === "pipeRef" && r.binding.pipeId === id
+        ? { ...r, binding: { kind: "custom", pipe: cloneDirectionalPipe(target.pipe) } }
+        : r,
+    ),
+  );
+  if (selectedPipeId() === id) {
+    selectedPipeId.set(null);
+  }
+  pushToast({ title: `已删除管道「${target.name}」`, description: "原成员已保留等价自定义参数", tone: "info" });
+}
+
+export function updateAppRule(id: string, updater: (prev: AppRule) => AppRule): void {
+  apps.update((list) => list.map((item) => (item.id === id ? updater(item) : item)));
+}
+
+export async function refreshRunningProcesses(): Promise<void> {
+  processesLoading.set(true);
+  try {
+    const list = await SystemProbe.listProcesses();
+    runningProcesses.set(
+      list.map((p) => ({
+        name: p.name,
+        exePath: p.exePath,
+        pid: p.pid,
+        parentPid: p.parentPid,
+        childCount: p.childCount,
+        hasFullPath: p.hasFullPath,
+      })),
+    );
+  } catch {
+    // Keep previous process list if query fails on restricted environment
+  } finally {
+    processesLoading.set(false);
+  }
+}
+
+export async function pickExecutablePath(): Promise<string | null> {
+  try {
+    return await SystemProbe.pickExecutable();
+  } catch {
+    return null;
+  }
+}
+
+export async function pickDirectoryPath(): Promise<string | null> {
+  try {
+    return await SystemProbe.pickDirectory();
+  } catch {
+    return null;
+  }
+}
+
+export function addAppFromProcess(
+  proc: RunningProcessOption,
+  pipeGroupId?: string | null,
+  options?: { openDetail?: boolean },
+): AppRule {
+  const existing = apps().find(
+    (a) =>
+      a.name.toLowerCase() === proc.name.toLowerCase() &&
+      a.exePath.toLowerCase() === proc.exePath.toLowerCase(),
+  ) ?? apps().find((a) => a.name.toLowerCase() === proc.name.toLowerCase());
+  if (existing) {
+    if (pipeGroupId !== undefined) {
+      updateAppRule(existing.id, (prev) => ({
+        ...prev,
+        enabled: true,
+        pipeGroupId,
+        binding: pipeGroupId ? { kind: "followPipeGroup" } : prev.binding,
+      }));
+    }
+    if (options?.openDetail !== false) {
+      selectedAppId.set(existing.id);
+    }
+    return existing;
+  }
+  const resolvedPipeId = pipeGroupId === undefined ? null : pipeGroupId;
+  const created: AppRule = {
+    id: `app-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    name: proc.name,
+    exePath: proc.exePath,
+    isWildcard: false,
+    enabled: true,
+    expiresAt: null,
+    includeChildren: true,
+    childBucketMode: "sharedWithParent",
+    pipeGroupId: resolvedPipeId,
+    binding: resolvedPipeId ? { kind: "followPipeGroup" } : { kind: "custom", pipe: defaultDirectionalPipe() },
+    running: true,
+    mainPid: proc.pid,
+    childTree: [],
+    liveDownBps: 0,
+    liveUpBps: 0,
+  };
+  apps.update((list) => [created, ...list]);
+  if (options?.openDetail !== false) {
+    selectedAppId.set(created.id);
+  }
+  pushToast({ title: `已添加应用 ${proc.name}`, tone: "success" });
+  return created;
+}
+
+export function addCustomAppPath(
+  pathOrPattern: string,
+  isWildcard: boolean,
+  pipeGroupId?: string | null,
+  options?: { openDetail?: boolean },
+): AppRule {
+  const clean = pathOrPattern.trim();
+  const segments = clean.split(/[/\\]/).filter(Boolean);
+  const lastSeg = segments[segments.length - 1] || clean;
+  const baseName =
+    lastSeg === "*.exe" && segments.length >= 2
+      ? `${segments[segments.length - 2]}\\*.exe`
+      : lastSeg;
+  const resolvedPipeId = pipeGroupId ?? null;
+  const created: AppRule = {
+    id: `app-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    name: baseName,
+    exePath: clean,
+    isWildcard,
+    enabled: true,
+    expiresAt: null,
+    includeChildren: true,
+    childBucketMode: "sharedWithParent",
+    pipeGroupId: resolvedPipeId,
+    binding: resolvedPipeId ? { kind: "followPipeGroup" } : { kind: "custom", pipe: defaultDirectionalPipe() },
+    running: false,
+    mainPid: null,
+    childTree: [],
+    liveDownBps: 0,
+    liveUpBps: 0,
+  };
+  apps.update((list) => [created, ...list]);
+  if (options?.openDetail !== false) {
+    selectedAppId.set(created.id);
+  }
+  pushToast({ title: `已添加应用 ${baseName}`, tone: "success" });
+  return created;
+}
+
+export function deleteAppRule(id: string): void {
+  const target = apps().find((a) => a.id === id);
+  apps.update((list) => list.filter((a) => a.id !== id));
+  if (selectedAppId() === id) {
+    selectedAppId.set(null);
+  }
+  if (target) pushToast({ title: `已移除应用 ${target.name}`, tone: "info" });
+}
+
+export function updateFilterRule(id: string, updater: (prev: FilterRule) => FilterRule): void {
+  rules.update((list) => list.map((item) => (item.id === id ? updater(item) : item)));
+}
+
+export function createFilterRule(partial?: {
+  name?: string;
+  mode?: "visual" | "expression";
+  conflictMode?: "override" | "stack";
+  draft?: VisualFilterDraft;
+  expression?: string;
+  pipeId?: string;
+}): FilterRule {
+  const nextPriority = rules().reduce((m, r) => Math.max(m, r.priority), 0) + 1;
+  const visualDraft: VisualFilterDraft = partial?.draft ?? defaultVisualDraft();
+  const expr = partial?.expression?.trim() || buildExpressionFromVisual(visualDraft);
+  const defaultPipeId = partial?.pipeId ?? pipes()[0]?.id;
+  const created: FilterRule = {
+    id: `rule-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    name: partial?.name?.trim() || `新建规则 #${nextPriority}`,
+    enabled: true,
+    priority: nextPriority,
+    expiresAt: null,
+    mode: partial?.mode ?? "visual",
+    visualDraft,
+    expression: expr,
+    conflictMode: partial?.conflictMode ?? preferences().defaultConflictMode,
+    binding: defaultPipeId
+      ? { kind: "pipeRef", pipeId: defaultPipeId }
+      : { kind: "custom", pipe: defaultDirectionalPipe() },
+    hitCount: 0,
+    liveDownBps: 0,
+    liveUpBps: 0,
+  };
+  rules.update((list) => [...list, created]);
+  selectedRuleId.set(created.id);
+  return created;
+}
+
+export function moveRulePriority(id: string, delta: -1 | 1): void {
+  rules.update((list) => {
+    const sorted = [...list].sort((a, b) => a.priority - b.priority);
+    const idx = sorted.findIndex((r) => r.id === id);
+    const swapIdx = idx + delta;
+    if (idx < 0 || swapIdx < 0 || swapIdx >= sorted.length) return list;
+    const temp = sorted[idx]!;
+    sorted[idx] = sorted[swapIdx]!;
+    sorted[swapIdx] = temp;
+    return sorted.map((item, i) => ({ ...item, priority: i + 1 }));
+  });
+}
+
+export function deleteFilterRule(id: string): void {
+  const target = rules().find((r) => r.id === id);
+  rules.update((list) =>
+    list
+      .filter((r) => r.id !== id)
+      .sort((a, b) => a.priority - b.priority)
+      .map((item, i) => ({ ...item, priority: i + 1 })),
+  );
+  if (selectedRuleId() === id) {
+    selectedRuleId.set(null);
+  }
+  if (target) pushToast({ title: `已删除规则「${target.name}」`, tone: "info" });
+}
+
+function matchWildcardPath(pattern: string, target: string): boolean {
+  const escaped = pattern
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*\*/g, ".*")
+    .replace(/\*/g, "[^/\\\\]*");
+  return new RegExp(`^${escaped}$`, "i").test(target);
+}
+
+function syncAppProcesses(currentApps: AppRule[], rawNodes: RawProcessNode[]): AppRule[] | null {
+  if (currentApps.length === 0) return null;
+  let changed = false;
+
+  const updated = currentApps.map((app) => {
+    const matched = rawNodes.filter((n) => {
+      if (app.isWildcard) {
+        return matchWildcardPath(app.exePath, n.exePath) || matchWildcardPath(app.exePath, n.name);
+      }
+      const hasSlash = app.exePath.includes("\\") || app.exePath.includes("/");
+      if (hasSlash && (n.exePath.includes("\\") || n.exePath.includes("/"))) {
+        return n.exePath.toLowerCase() === app.exePath.toLowerCase();
+      }
+      return n.name.toLowerCase() === app.name.toLowerCase();
+    });
+
+    const isRunning = matched.length > 0;
+    const primary = matched[0] ?? null;
+    const nextMainPid = primary ? primary.pid : null;
+    const matchedPids = new Set(matched.map((m) => m.pid));
+
+    const children: ChildProcessNode[] = rawNodes
+      .filter((n) => !matchedPids.has(n.pid) && matchedPids.has(n.parentPid))
+      .slice(0, 24)
+      .map((n) => ({
+        pid: n.pid,
+        name: n.name,
+        exePath: n.exePath,
+        liveDownBps: 0,
+        liveUpBps: 0,
+      }));
+
+    const prevChildKey = app.childTree.map((c) => c.pid).join(",");
+    const nextChildKey = children.map((c) => c.pid).join(",");
+    if (app.running !== isRunning || app.mainPid !== nextMainPid || prevChildKey !== nextChildKey) {
+      changed = true;
+      return {
+        ...app,
+        running: isRunning,
+        mainPid: nextMainPid,
+        childTree: children,
+      };
+    }
+    return app;
+  });
+
+  return changed ? updated : null;
+}
+
+let simStarted = false;
+
+export function startSimulationLoop(): () => void {
+  if (simStarted) return () => {};
+  simStarted = true;
+  void hydratePersistedState();
+  effect(() => {
+    void preferences();
+    void pipes();
+    void apps();
+    void rules();
+    void engineRunning();
+    void globalBypass();
+    if (persistenceHydrated) {
+      schedulePersistState();
+    }
+  });
+  startAgentApiBridge();
+  let seq = 40;
+  let inFlight = false;
+
+  const pollRealTelemetry = async () => {
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      const sample = await SystemProbe.sampleNetwork();
+      const downBps = Math.max(0, Math.round(sample.totalDownBps));
+      const upBps = Math.max(0, Math.round(sample.totalUpBps));
+
+      systemLiveDownBps.set(downBps);
+      systemLiveUpBps.set(upBps);
+
+      runningProcesses.set(
+        sample.processes.map((p) => ({
+          name: p.name,
+          exePath: p.exePath,
+          pid: p.pid,
+          parentPid: p.parentPid,
+          childCount: p.childCount,
+          hasFullPath: p.hasFullPath,
+        })),
+      );
+
+      if (!connectionsPaused()) {
+        connections.set(
+          sample.connections.map((c) => ({
+            id: c.id,
+            appName: c.appName,
+            exePath: c.exePath,
+            pid: c.pid,
+            parentAppName: c.parentAppName ?? null,
+            protocol: "TCP",
+            localAddr: c.localAddr,
+            localPort: c.localPort,
+            remoteAddr: c.remoteAddr,
+            remotePort: c.remotePort,
+            remoteDomain: null,
+            isLan: c.isLan,
+            isDns: false,
+            direction: "outbound",
+            demandDownBps: 0,
+            demandUpBps: 0,
+            liveDownBps: 0,
+            liveUpBps: 0,
+            injectedDelayedPkts: 0,
+            injectedLostPkts: 0,
+          })),
+        );
+      }
+
+      const syncedApps = syncAppProcesses(apps(), sample.rawProcesses);
+      if (syncedApps) {
+        apps.set(syncedApps);
+      }
+
+      seq += 1;
+      trafficHistory.update((hist) => [
+        ...hist.slice(-39),
+        {
+          idx: seq,
+          label: "实时",
+          downMbps: Number(((downBps * 8) / 1_000_000).toFixed(2)),
+          upMbps: Number(((upBps * 8) / 1_000_000).toFixed(2)),
+        },
+      ]);
+    } catch {
+      // Ignore transient telemetry errors
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  void pollRealTelemetry();
+
+  const timer = setInterval(() => {
+    pollAgentApiHistoryIfChanged();
+    const now = Date.now();
+    const hasAnyExpiry =
+      globalExpiresAt() !== null ||
+      pipes().some((p) => p.expiresAt !== null) ||
+      apps().some((a) => a.expiresAt !== null) ||
+      rules().some((r) => r.expiresAt !== null);
+    if (hasAnyExpiry) {
+      nowTickMs.set(now);
+    }
+
+    if (engineRunning()) {
+      uptimeSeconds.update((s) => s + 1);
+    }
+
+    // Expire global countdown
+    const gExp = globalExpiresAt();
+    if (gExp && now >= gExp) {
+      globalExpiresAt.set(null);
+      globalBypass.set(true);
+      pushToast({ title: "全局临时控流倒计时已结束", description: "已自动切回直通模式", tone: "info" });
+    }
+
+    // Expire per-item countdowns (only mutate arrays when an expiry actually triggers)
+    if (pipes().some((p) => p.expiresAt !== null && now >= p.expiresAt)) {
+      pipes.update((list) =>
+        list.map((p) => (p.expiresAt && now >= p.expiresAt ? { ...p, enabled: false, expiresAt: null } : p)),
+      );
+    }
+    if (apps().some((a) => a.expiresAt !== null && now >= a.expiresAt)) {
+      apps.update((list) =>
+        list.map((a) => (a.expiresAt && now >= a.expiresAt ? { ...a, enabled: false, expiresAt: null } : a)),
+      );
+    }
+    if (rules().some((r) => r.expiresAt !== null && now >= r.expiresAt)) {
+      rules.update((list) =>
+        list.map((r) => (r.expiresAt && now >= r.expiresAt ? { ...r, enabled: false, expiresAt: null } : r)),
+      );
+    }
+
+    void pollRealTelemetry();
+  }, 1000);
+
+  return () => {
+    clearInterval(timer);
+    simStarted = false;
+  };
+}
