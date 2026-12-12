@@ -11,6 +11,9 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
   // 1. Overview & unified sidebar bypass toggle
   await app.waitFor("下载速率 (↓)");
   await app.waitFor("上传速率 (↑)");
+  await app.waitFor("豁免本机回环 (127.0.0.1)");
+  await app.press("label:豁免本机回环");
+  await app.press("label:豁免本机回环");
   expect(app.texts()).toContain("控流生效中");
 
   await app.press("label:全部直通");
@@ -173,6 +176,9 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
 
   await app.press("引擎与安全阀");
   await app.waitFor("特权分离与 WinDivert 2.2 驱动");
+  await app.waitFor("豁免本机回环 (127.0.0.1)");
+  await app.press("label:设置豁免本机回环");
+  await app.press("label:设置豁免本机回环");
   await app.waitFor("WinDivert 2.2 官方 EV 签名驱动校验");
   await app.waitFor("EV 签名已验证 (2.2.2)");
   await app.press("停止驱动引擎");

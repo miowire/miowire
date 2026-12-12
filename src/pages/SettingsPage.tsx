@@ -583,6 +583,49 @@ export function SettingsPage() {
               }
             />
           </View>
+
+          <View class="flex-row items-center justify-between gap-4 pt-2.5 border-t border-black/[0.05] dark:border-white/[0.06]">
+            <View class="min-w-0 flex-1">
+              <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                {t("overviewBypassLanTitle")}
+              </Text>
+            </View>
+            <UiSwitch
+              checked={prefs().bypassLan}
+              accessibilityLabel="设置豁免局域网"
+              onChange={(bypassLan) => updatePreferences({ bypassLan })}
+            />
+          </View>
+
+          <View class="flex-row items-center justify-between gap-4 pt-2.5 border-t border-black/[0.05] dark:border-white/[0.06]">
+            <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+              <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                {t("overviewBypassLoopbackTitle")}
+              </Text>
+              <UiHelpPopover
+                content={t("overviewBypassLoopbackDesc")}
+                title={t("overviewBypassLoopbackTitle")}
+              />
+            </View>
+            <UiSwitch
+              checked={prefs().bypassLoopback}
+              accessibilityLabel="设置豁免本机回环"
+              onChange={(bypassLoopback) => updatePreferences({ bypassLoopback })}
+            />
+          </View>
+
+          <View class="flex-row items-center justify-between gap-4 pt-2.5 border-t border-black/[0.05] dark:border-white/[0.06]">
+            <View class="min-w-0 flex-1">
+              <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                {t("overviewBypassDnsTitle")}
+              </Text>
+            </View>
+            <UiSwitch
+              checked={prefs().bypassDns}
+              accessibilityLabel="设置豁免 DNS"
+              onChange={(bypassDns) => updatePreferences({ bypassDns })}
+            />
+          </View>
         </View>
       </AppleCard>
       </View>

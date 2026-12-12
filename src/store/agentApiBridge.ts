@@ -525,6 +525,8 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
       if (minTray !== undefined) patch.minimizeToTray = minTray;
       const bLan = asOptBool(args, "bypassLan", "bypass_lan");
       if (bLan !== undefined) patch.bypassLan = bLan;
+      const bLoopback = asOptBool(args, "bypassLoopback", "bypass_loopback");
+      if (bLoopback !== undefined) patch.bypassLoopback = bLoopback;
       const bDns = asOptBool(args, "bypassDns", "bypass_dns");
       if (bDns !== undefined) patch.bypassDns = bDns;
       const queueMb = asOptNum(args, "maxQueueMb", "max_queue_mb");
@@ -1213,6 +1215,7 @@ function buildScopeSnapshot() {
       language: prefs.language,
       appearance: prefs.appearance,
       bypassLan: prefs.bypassLan,
+      bypassLoopback: prefs.bypassLoopback,
       bypassDns: prefs.bypassDns,
       maxQueueMb: prefs.maxQueueMb,
       confirmDangerousRules: prefs.confirmDangerousRules,
@@ -1268,9 +1271,8 @@ function preflightCapability(tool: string, args: JsonObj) {
       if (queueMb !== undefined && (queueMb < 16 || queueMb > 512)) {
         warnings.push(`maxQueueMb=${queueMb} 超出推荐范围 16..512，执行时将被钳制`);
       }
-      if (args.bypassLan === false || args.bypass_lan === false) {
-        dangerous = true;
-        warnings.push("关闭局域网旁路可能影响本机局域网通信");
+      if (args.bypassLoopback === false || args.bypass_loopback === false) {
+        warnings.push("关闭本机回环豁免后，127.0.0.1 / ::1 流量将受规则管控（MioPipe 自身通信始终受保护）");
       }
       wouldChange.push("更新 MioPipe 全局偏好设置");
       break;

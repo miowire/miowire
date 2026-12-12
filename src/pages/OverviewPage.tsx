@@ -7,6 +7,7 @@ import {
   UiBadge,
   UiButton,
   UiEmpty,
+  UiHelpPopover,
   UiMenu,
   UiMenuItem,
   UiSwitch,
@@ -205,6 +206,23 @@ export function OverviewPage() {
                 checked={preferences().bypassLan}
                 accessibilityLabel="豁免局域网"
                 onChange={(checked) => updatePreferences({ bypassLan: checked })}
+              />
+            </View>
+
+            <View class="flex-row items-center justify-between gap-2 pt-2.5 pb-0.5 border-t border-black/[0.05] dark:border-white/[0.06]">
+              <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+                <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                  {t("overviewBypassLoopbackTitle")}
+                </Text>
+                <UiHelpPopover
+                  content={t("overviewBypassLoopbackDesc")}
+                  title={t("overviewBypassLoopbackTitle")}
+                />
+              </View>
+              <UiSwitch
+                checked={preferences().bypassLoopback}
+                accessibilityLabel="豁免本机回环"
+                onChange={(checked) => updatePreferences({ bypassLoopback: checked })}
               />
             </View>
 

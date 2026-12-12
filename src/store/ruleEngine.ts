@@ -19,6 +19,11 @@ import type {
   VisualOperator,
 } from "../types/miopipe";
 
+export function isLoopbackAddr(addr: string): boolean {
+  const low = addr.trim().toLowerCase();
+  return low.startsWith("127.") || low === "::1" || low.startsWith("::ffff:127.");
+}
+
 export function defaultBurstLoss(): BurstLossSpec {
   return {
     enabled: false,
@@ -1034,7 +1039,18 @@ export function evaluateConnectionsTraceBatch(
 
   const nonExempt: LiveConnection[] = [];
   for (const conn of conns) {
-    if (prefs.bypassLan && conn.isLan) {
+    const loopback = isLoopbackAddr(conn.remoteAddr);
+    if (prefs.bypassLoopback && loopback) {
+      resultMap.set(
+        conn.id,
+        makeExemptResult(
+          "failsafe",
+          "全局安全豁免: 本机回环 (127.0.0.1)",
+          `${conn.remoteAddr} 属于本机回环地址，已自动豁免直通。`,
+          "豁免 · 回环",
+        ),
+      );
+    } else if (prefs.bypassLan && conn.isLan && !loopback) {
       resultMap.set(
         conn.id,
         makeExemptResult(
@@ -1181,7 +1197,17 @@ export function evaluateConnectionTrace(
     );
   }
 
-  if (prefs.bypassLan && conn.isLan) {
+  const loopback = isLoopbackAddr(conn.remoteAddr);
+  if (prefs.bypassLoopback && loopback) {
+    return makeExemptResult(
+      "failsafe",
+      "全局安全豁免: 本机回环 (127.0.0.1)",
+      `${conn.remoteAddr} 属于本机回环地址，已自动豁免直通。`,
+      "豁免 · 回环",
+    );
+  }
+
+  if (prefs.bypassLan && conn.isLan && !loopback) {
     return makeExemptResult(
       "failsafe",
       "全局安全豁免: 局域网 (LAN)",

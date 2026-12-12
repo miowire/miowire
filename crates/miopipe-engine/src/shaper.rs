@@ -272,6 +272,7 @@ pub struct CompiledPolicy {
     pub global_bypass: bool,
     pub global_expires_at: Option<u64>,
     pub bypass_lan: bool,
+    pub bypass_loopback: bool,
     pub bypass_dns: bool,
     pub max_queue_bytes: u64,
     pub pipes: HashMap<String, PipeGroupSnapshot>,
@@ -361,6 +362,7 @@ impl CompiledPolicy {
             global_bypass: snapshot.global_bypass,
             global_expires_at: snapshot.global_expires_at,
             bypass_lan: snapshot.preferences.bypass_lan,
+            bypass_loopback: snapshot.preferences.bypass_loopback,
             bypass_dns: snapshot.preferences.bypass_dns,
             max_queue_bytes: (snapshot.preferences.max_queue_mb.clamp(16, 512) as u64) * 1024 * 1024,
             pipes,
@@ -612,7 +614,10 @@ pub fn evaluate_packet(
             return PacketVerdict::Bypass;
         }
     }
-    if policy.bypass_lan && pkt.is_remote_lan {
+    if policy.bypass_loopback && pkt.is_loopback {
+        return PacketVerdict::Bypass;
+    }
+    if policy.bypass_lan && pkt.is_remote_lan && !pkt.is_loopback {
         return PacketVerdict::Bypass;
     }
     if policy.bypass_dns && pkt.is_dns {
@@ -882,6 +887,7 @@ mod tests {
             is_dns: port == 53,
             is_remote_lan: is_lan,
             is_src_lan: true,
+            is_loopback: crate::packet::is_loopback_ip(remote_ip),
             payload_offset: 40,
         }
     }
@@ -947,6 +953,7 @@ mod tests {
             global_expires_at: None,
             preferences: EnginePrefsSnapshot {
                 bypass_lan: true,
+                bypass_loopback: true,
                 bypass_dns: true,
                 max_queue_mb: 64,
             },
@@ -1020,5 +1027,79 @@ mod tests {
             }
             other => panic!("expected Deliver, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn lan_and_loopback_exemption_controls_work_independently() {
+        let now = Instant::now();
+        let make_snapshot = |bypass_lan: bool, bypass_loopback: bool| EnginePolicySnapshot {
+            engine_running: true,
+            global_bypass: false,
+            global_expires_at: None,
+            preferences: EnginePrefsSnapshot {
+                bypass_lan,
+                bypass_loopback,
+                bypass_dns: true,
+                max_queue_mb: 64,
+            },
+            pipes: vec![make_pipe_snapshot("g1", None, 40, PipeAction::Allow)],
+            apps: Vec::new(),
+            rules: vec![FilterRuleSnapshot {
+                id: "r1".to_owned(),
+                name: "Delay 7777".to_owned(),
+                enabled: true,
+                priority: 1,
+                expires_at: None,
+                expression: "dst.port == 7777".to_owned(),
+                conflict_mode: RuleConflictMode::Override,
+                binding: PipeBindingSnapshot::PipeRef {
+                    pipe_id: "g1".to_owned(),
+                },
+            }],
+        };
+
+        let mut lan_pkt = make_test_pkt(7777, true, 500);
+        lan_pkt.remote_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+        lan_pkt.is_remote_lan = true;
+        lan_pkt.is_loopback = false;
+
+        let mut lo_pkt = make_test_pkt(7777, true, 500);
+        lo_pkt.remote_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+        lo_pkt.is_remote_lan = true;
+        lo_pkt.is_loopback = true;
+
+        // Default: bypass_lan = false, bypass_loopback = true
+        let p_default = CompiledPolicy::compile(&make_snapshot(false, true));
+        let mut st = ShaperMutableState::default();
+        assert!(matches!(
+            evaluate_packet(&p_default, &mut st, &lan_pkt, None, None, now, 1000),
+            PacketVerdict::Deliver { delayed: true, .. }
+        ));
+        assert_eq!(
+            evaluate_packet(&p_default, &mut st, &lo_pkt, None, None, now, 1000),
+            PacketVerdict::Bypass
+        );
+
+        // Both disabled: LAN and localhost are both shaped
+        let p_both = CompiledPolicy::compile(&make_snapshot(false, false));
+        assert!(matches!(
+            evaluate_packet(&p_both, &mut st, &lan_pkt, None, None, now, 1000),
+            PacketVerdict::Deliver { delayed: true, .. }
+        ));
+        assert!(matches!(
+            evaluate_packet(&p_both, &mut st, &lo_pkt, None, None, now, 1000),
+            PacketVerdict::Deliver { delayed: true, .. }
+        ));
+
+        // LAN bypassed, localhost enabled
+        let p_lo_only = CompiledPolicy::compile(&make_snapshot(true, false));
+        assert_eq!(
+            evaluate_packet(&p_lo_only, &mut st, &lan_pkt, None, None, now, 1000),
+            PacketVerdict::Bypass
+        );
+        assert!(matches!(
+            evaluate_packet(&p_lo_only, &mut st, &lo_pkt, None, None, now, 1000),
+            PacketVerdict::Deliver { delayed: true, .. }
+        ));
     }
 }

@@ -392,6 +392,7 @@ pub struct ShaperRuntime {
     flow_table: Arc<RwLock<FlowTable>>,
     dns_cache: Arc<RwLock<DomainIpCache>>,
     traffic_ledger: Arc<Mutex<TrafficLedger>>,
+    exempt_loopback_ports: Arc<RwLock<Vec<u16>>>,
     counters: Arc<RuntimeCounters>,
     last_error: Arc<Mutex<Option<String>>>,
     #[cfg(windows)]
@@ -423,6 +424,7 @@ impl ShaperRuntime {
             flow_table: Arc::new(RwLock::new(FlowTable::default())),
             dns_cache: Arc::new(RwLock::new(DomainIpCache::default())),
             traffic_ledger: Arc::new(Mutex::new(TrafficLedger::default())),
+            exempt_loopback_ports: Arc::new(RwLock::new(Vec::new())),
             counters: Arc::new(RuntimeCounters::default()),
             last_error: Arc::new(Mutex::new(None)),
             #[cfg(windows)]
@@ -434,6 +436,19 @@ impl ShaperRuntime {
             threads: Mutex::new(Vec::new()),
             rule_count: AtomicU32::new(0),
             app_count: AtomicU32::new(0),
+        }
+    }
+
+    /// Registers a loopback TCP port (such as the elevated Daemon control port)
+    /// that must never be shaped or delayed even when localhost shaping is active.
+    pub fn add_exempt_loopback_port(&self, port: u16) {
+        if port == 0 {
+            return;
+        }
+        if let Ok(mut ports) = self.exempt_loopback_ports.write() {
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
         }
     }
 
@@ -526,7 +541,7 @@ impl ShaperRuntime {
             }
         };
 
-        let net_h = match lib.open("!loopback and (ip or ipv6)", WINDIVERT_LAYER_NETWORK, 100, 0) {
+        let net_h = match lib.open("ip or ipv6", WINDIVERT_LAYER_NETWORK, 100, 0) {
             Ok(h) => Arc::new(h),
             Err(err) => {
                 if let Ok(mut e) = self.last_error.lock() {
@@ -662,6 +677,7 @@ impl ShaperRuntime {
             let flows = self.flow_table.clone();
             let dns_cache = self.dns_cache.clone();
             let ledger = self.traffic_ledger.clone();
+            let exempt_ports = self.exempt_loopback_ports.clone();
             let counters = self.counters.clone();
             if let Ok(jh) = std::thread::Builder::new()
                 .name("miopipe-packet-rx".to_owned())
@@ -677,6 +693,7 @@ impl ShaperRuntime {
                         flows,
                         dns_cache,
                         ledger,
+                        exempt_ports,
                         counters,
                     );
                 })
@@ -827,6 +844,23 @@ fn run_tx_scheduler(
     }
 }
 
+fn is_miopipe_process(meta: Option<&ProcessMeta>) -> bool {
+    matches!(
+        meta.map(|m| m.name_lower.as_str()),
+        Some("miopipe.exe" | "miopipe-daemon.exe")
+    )
+}
+
+fn is_exempt_loopback_port(ports: &RwLock<Vec<u16>>, src_port: u16, dst_port: u16) -> bool {
+    if (47320..=47329).contains(&src_port) || (47320..=47329).contains(&dst_port) {
+        return true;
+    }
+    ports
+        .read()
+        .map(|list| list.contains(&src_port) || list.contains(&dst_port))
+        .unwrap_or(false)
+}
+
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn run_packet_rx_loop(
@@ -840,6 +874,7 @@ fn run_packet_rx_loop(
     flows: Arc<RwLock<FlowTable>>,
     dns_cache: Arc<RwLock<DomainIpCache>>,
     traffic_ledger: Arc<Mutex<TrafficLedger>>,
+    exempt_ports: Arc<RwLock<Vec<u16>>>,
     counters: Arc<RuntimeCounters>,
 ) {
     let mut buf = vec![0u8; WINDIVERT_MTU_MAX];
@@ -867,12 +902,29 @@ fn run_packet_rx_loop(
             Err(p) => p.into_inner().clone(),
         };
 
+        let is_loopback = addr.loopback();
+        if is_loopback && pol.bypass_loopback {
+            counters.packets_passed.fetch_add(1, AtomicOrd::Relaxed);
+            let _ = net_rx.send(raw, &addr);
+            continue;
+        }
+
         let outbound = addr.outbound();
-        let Some(parsed) = parse_ip_packet(raw, outbound) else {
+        let Some(mut parsed) = parse_ip_packet(raw, outbound) else {
             counters.packets_passed.fetch_add(1, AtomicOrd::Relaxed);
             let _ = net_rx.send(raw, &addr);
             continue;
         };
+        if is_loopback {
+            parsed.is_loopback = true;
+        }
+
+        // Unconditional protection for MioPipe Daemon IPC and Local AI API ports
+        if parsed.is_loopback && is_exempt_loopback_port(&exempt_ports, parsed.src_port, parsed.dst_port) {
+            counters.packets_passed.fetch_add(1, AtomicOrd::Relaxed);
+            let _ = net_rx.send(raw, &addr);
+            continue;
+        }
 
         // Passively snoop inbound DNS responses without hijacking or delaying DNS
         if !outbound && parsed.src_port == 53 && parsed.payload_offset < raw.len() {
@@ -883,23 +935,57 @@ fn run_packet_rx_loop(
 
         let fk = parsed.flow_key();
         let mut pid_opt = flows.read().ok().and_then(|f| f.lookup(&fk));
-        if pid_opt.is_none() && now.duration_since(last_reseed) >= Duration::from_millis(250) {
+        let rev_fk = FlowKey {
+            proto: fk.proto,
+            local_ip: fk.remote_ip,
+            local_port: fk.remote_port,
+            remote_ip: fk.local_ip,
+            remote_port: fk.local_port,
+        };
+        let mut peer_pid_opt = if parsed.is_loopback {
+            flows.read().ok().and_then(|f| f.lookup(&rev_fk))
+        } else {
+            None
+        };
+        if (pid_opt.is_none() || (parsed.is_loopback && peer_pid_opt.is_none()))
+            && now.duration_since(last_reseed) >= Duration::from_millis(250)
+        {
             last_reseed = now;
             seed_iphelper_flows(&flows);
-            pid_opt = flows.read().ok().and_then(|f| f.lookup(&fk));
+            if pid_opt.is_none() {
+                pid_opt = flows.read().ok().and_then(|f| f.lookup(&fk));
+            }
+            if parsed.is_loopback && peer_pid_opt.is_none() {
+                peer_pid_opt = flows.read().ok().and_then(|f| f.lookup(&rev_fk));
+            }
         }
 
-        // Mandatory self-PID exemption so GUI <-> Daemon loopback or probes are never touched
-        if pid_opt == Some(self_pid) {
+        let proc_meta = pid_opt.and_then(|pid| procs.read().ok().and_then(|t| t.get(pid)));
+        let peer_proc_meta =
+            peer_pid_opt.and_then(|pid| procs.read().ok().and_then(|t| t.get(pid)));
+
+        // Mandatory self/MioPipe exemption so GUI <-> Daemon or AI API loopback is never touched
+        if pid_opt == Some(self_pid)
+            || peer_pid_opt == Some(self_pid)
+            || is_miopipe_process(proc_meta.as_ref())
+            || is_miopipe_process(peer_proc_meta.as_ref())
+        {
             counters.packets_passed.fetch_add(1, AtomicOrd::Relaxed);
             let _ = net_rx.send(raw, &addr);
             continue;
         }
 
         // Accumulate live per-PID & per-5-tuple telemetry regardless of whether shaping rules apply
-        if let Some(pid) = pid_opt {
+        if pid_opt.is_some() || peer_pid_opt.is_some() {
             if let Ok(mut ledger) = traffic_ledger.lock() {
-                ledger.record(pid, fk, raw.len() as u64, outbound, now);
+                if let Some(pid) = pid_opt {
+                    ledger.record(pid, fk, raw.len() as u64, outbound, now);
+                }
+                if let Some(peer_pid) = peer_pid_opt {
+                    if Some(peer_pid) != pid_opt {
+                        ledger.record(peer_pid, rev_fk, raw.len() as u64, !outbound, now);
+                    }
+                }
             }
         }
 
@@ -910,7 +996,6 @@ fn run_packet_rx_loop(
             continue;
         }
 
-        let proc_meta = pid_opt.and_then(|pid| procs.read().ok().and_then(|t| t.get(pid)));
         let domain_opt = dns_cache
             .read()
             .ok()
@@ -921,7 +1006,7 @@ fn run_packet_rx_loop(
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            evaluate_packet(
+            let primary = evaluate_packet(
                 &pol,
                 &mut st,
                 &parsed,
@@ -929,7 +1014,24 @@ fn run_packet_rx_loop(
                 domain_opt.as_deref(),
                 now,
                 now_ms,
-            )
+            );
+            if parsed.is_loopback
+                && matches!(primary, PacketVerdict::Bypass)
+                && peer_proc_meta.is_some()
+            {
+                let peer_pkt = parsed.reversed_for_peer();
+                evaluate_packet(
+                    &pol,
+                    &mut st,
+                    &peer_pkt,
+                    peer_proc_meta.as_ref(),
+                    domain_opt.as_deref(),
+                    now,
+                    now_ms,
+                )
+            } else {
+                primary
+            }
         };
 
         match verdict {

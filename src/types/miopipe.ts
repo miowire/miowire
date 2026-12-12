@@ -266,6 +266,7 @@ export interface AppPreferences {
   windowBackdrop: WindowBackdrop;
   minimizeToTray: boolean;
   bypassLan: boolean;
+  bypassLoopback: boolean;
   bypassDns: boolean;
   maxQueueMb: number;
   confirmDangerousRules: boolean;

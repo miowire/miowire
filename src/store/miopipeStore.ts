@@ -197,6 +197,7 @@ export function buildEnginePolicyJson(): string {
     globalExpiresAt: globalExpiresAt(),
     preferences: {
       bypassLan: prefs.bypassLan,
+      bypassLoopback: prefs.bypassLoopback,
       bypassDns: prefs.bypassDns,
       maxQueueMb: prefs.maxQueueMb,
     },
@@ -394,7 +395,8 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   accentColor: "blue",
   windowBackdrop: "mica",
   minimizeToTray: true,
-  bypassLan: true,
+  bypassLan: false,
+  bypassLoopback: true,
   bypassDns: true,
   maxQueueMb: 64,
   confirmDangerousRules: true,
@@ -503,9 +505,13 @@ function applyImportedSnapshot(rawObj: unknown): { ok: boolean; message: string 
       rawPrefs.language === "en-US" || rawPrefs.language === "zh-CN"
         ? rawPrefs.language
         : DEFAULT_PREFERENCES.language;
+    const hasLoopbackPref = typeof rawPrefs.bypassLoopback === "boolean";
     const nextPrefs: AppPreferences = {
       ...DEFAULT_PREFERENCES,
       ...rawPrefs,
+      // Migrate legacy snapshots created before bypassLoopback existed so LAN shaping works out of the box
+      bypassLan: hasLoopbackPref ? Boolean(rawPrefs.bypassLan ?? false) : false,
+      bypassLoopback: hasLoopbackPref ? Boolean(rawPrefs.bypassLoopback) : true,
       language: lang,
       maxQueueMb:
         typeof rawPrefs.maxQueueMb === "number" && Number.isFinite(rawPrefs.maxQueueMb)

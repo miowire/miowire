@@ -24,6 +24,7 @@ import {
   evaluateConnectionsTraceBatch,
   formatPipeSummary,
   formatSpeed,
+  isLoopbackAddr,
   resolveBindingPipe,
 } from "../store/ruleEngine";
 import {
@@ -617,7 +618,11 @@ export function ConnectionsPage() {
             >
               {socketHostText(conn)}
             </Text>
-            {conn.isLan && <UiBadge label="LAN" tone="neutral" />}
+            {isLoopbackAddr(conn.remoteAddr) ? (
+              <UiBadge label="LOCAL" tone="neutral" />
+            ) : (
+              conn.isLan && <UiBadge label="LAN" tone="neutral" />
+            )}
           </View>
         );
       case "rule":

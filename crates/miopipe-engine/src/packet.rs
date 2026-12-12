@@ -85,7 +85,18 @@ pub struct ParsedPacket {
     pub is_dns: bool,
     pub is_remote_lan: bool,
     pub is_src_lan: bool,
+    pub is_loopback: bool,
     pub payload_offset: usize,
+}
+
+/// Returns true for IPv4 `127.0.0.0/8`, IPv6 `::1`, or IPv4-mapped IPv6 loopback addresses.
+pub fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().map(|v4| v4.is_loopback()).unwrap_or(false)
+        }
+    }
 }
 
 impl ParsedPacket {
@@ -97,6 +108,19 @@ impl ParsedPacket {
             remote_ip: self.remote_ip,
             remote_port: self.remote_port,
         }
+    }
+
+    /// Clones packet metadata from the receiving peer's perspective for loopback rules.
+    pub fn reversed_for_peer(&self) -> Self {
+        let mut flipped = self.clone();
+        flipped.outbound = !self.outbound;
+        flipped.local_ip = self.remote_ip;
+        flipped.remote_ip = self.local_ip;
+        flipped.local_port = self.remote_port;
+        flipped.remote_port = self.local_port;
+        flipped.is_remote_lan = is_lan_ip(flipped.remote_ip);
+        flipped.is_src_lan = is_lan_ip(flipped.local_ip);
+        flipped
     }
 }
 
@@ -203,6 +227,7 @@ pub fn parse_ip_packet(raw: &[u8], outbound: bool) -> Option<ParsedPacket> {
     let is_dns = src_port == 53 || dst_port == 53;
     let is_remote_lan = is_lan_ip(remote_ip);
     let is_src_lan = is_lan_ip(src_ip);
+    let is_loopback = is_loopback_ip(remote_ip) || is_loopback_ip(src_ip);
 
     Some(ParsedPacket {
         ip_version,
@@ -221,6 +246,7 @@ pub fn parse_ip_packet(raw: &[u8], outbound: bool) -> Option<ParsedPacket> {
         is_dns,
         is_remote_lan,
         is_src_lan,
+        is_loopback,
         payload_offset,
     })
 }

@@ -306,6 +306,7 @@ fn main() {
             std::process::exit(3);
         }
     };
+    runtime.add_exempt_loopback_port(cfg.port);
 
     if let Some(ppid) = cfg.parent_pid {
         let stop = shutdown_flag.clone();

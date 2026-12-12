@@ -224,8 +224,10 @@ pub struct FilterRuleSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnginePrefsSnapshot {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub bypass_lan: bool,
+    #[serde(default = "default_true")]
+    pub bypass_loopback: bool,
     #[serde(default = "default_true")]
     pub bypass_dns: bool,
     #[serde(default = "default_max_queue_mb")]
@@ -243,7 +245,8 @@ fn default_max_queue_mb() -> u32 {
 impl Default for EnginePrefsSnapshot {
     fn default() -> Self {
         Self {
-            bypass_lan: true,
+            bypass_lan: false,
+            bypass_loopback: true,
             bypass_dns: true,
             max_queue_mb: 64,
         }
