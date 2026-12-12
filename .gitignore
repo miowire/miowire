@@ -1,4 +1,5 @@
 .nsh/
 target/
 dist/
+release/
 bin/miopipe-daemon.exe
