@@ -73,7 +73,6 @@ interface AppTableRowData {
   down: string;
   up: string;
   conns: string;
-  action: string;
 }
 
 interface SocketTableRowData {
@@ -252,7 +251,6 @@ export function ConnectionsPage() {
       down: formatSpeed(entry.liveDownBps),
       up: formatSpeed(entry.liveUpBps),
       conns: String(entry.connectionCount),
-      action: findConfiguredApp(entry) ? t("connConfigureBtn") : t("connQuickAddBtn"),
     })),
   );
 
@@ -399,15 +397,6 @@ export function ConnectionsPage() {
       sortable: true,
       align: "end",
     },
-    {
-      key: "action",
-      title: t("connColAction"),
-      width: 86,
-      minWidth: 78,
-      sortable: false,
-      selectable: false,
-      align: "center",
-    },
   ]);
 
   const socketColumns = computed<DataTableColumn[]>(() => [
@@ -538,26 +527,6 @@ export function ConnectionsPage() {
             {entry.connectionCount}
           </Text>
         );
-      case "action": {
-        const cfg = findConfiguredApp(entry);
-        return cfg ? (
-          <UiButton
-            size="xs"
-            variant="secondary"
-            label={t("connConfigureBtn")}
-            accessibilityLabel={`配置应用 ${entry.name}`}
-            onPress={() => openAppDetail(cfg.id, { pushBack: true })}
-          />
-        ) : (
-          <UiButton
-            size="xs"
-            variant="tinted"
-            label={t("connQuickAddBtn")}
-            accessibilityLabel={`加入应用规则 ${entry.name}`}
-            onPress={() => quickAddAppRule(entry, null, false)}
-          />
-        );
-      }
       default:
         return (
           <Text class="text-[12.5px] text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
