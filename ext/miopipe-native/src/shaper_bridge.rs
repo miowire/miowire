@@ -5,10 +5,11 @@ use std::sync::{Mutex, OnceLock};
 use miopipe_engine::ShaperRuntime;
 use miopipe_engine::helper::{
     active_daemon_session, cached_helper_registered, install_helper_task, is_daemon_available,
-    is_elevated, is_helper_task_registered, launch_daemon, query_daemon_status, set_daemon_session,
-    stop_daemon, sync_daemon_policy, uninstall_helper_task,
+    is_elevated, is_helper_task_registered, launch_daemon, query_daemon_status,
+    query_daemon_telemetry, set_daemon_session, stop_daemon, sync_daemon_policy,
+    uninstall_helper_task,
 };
-use miopipe_engine::policy::{EnginePolicySnapshot, EngineRuntimeStatus};
+use miopipe_engine::policy::{EnginePolicySnapshot, EngineRuntimeStatus, EngineTrafficSnapshot};
 use nsh_core::prelude::*;
 
 /// Live WinDivert 2.2 driver, privilege helper, and packet shaping counters exposed to TSX.
@@ -214,6 +215,19 @@ fn apply_policy_sync(policy_json: &str, allow_auto_start: bool, allow_uac: bool)
 
     rt.update_policy(&snap);
     Ok(collect_status(false))
+}
+
+pub(crate) fn snapshot_engine_telemetry() -> Option<EngineTrafficSnapshot> {
+    let rt = in_process_runtime();
+    if rt.is_active() {
+        return Some(rt.snapshot_traffic_rates());
+    }
+    if let Some(session) = active_daemon_session() {
+        if let Ok(snap) = query_daemon_telemetry(&session) {
+            return Some(snap);
+        }
+    }
+    None
 }
 
 /// Real WinDivert 2.2 packet shaping & privilege separation controller.

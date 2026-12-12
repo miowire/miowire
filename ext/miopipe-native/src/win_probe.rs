@@ -34,7 +34,7 @@ pub struct RawProcessNode {
     pub exe_path: String,
 }
 
-/// Real active TCP connection mapped to an owning OS process.
+/// Active TCP or active UDP/QUIC network flow mapped to an owning OS process.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct LiveConnEntry {
     /// Stable socket identity key (`proto-pid-localPort-remoteAddr-remotePort`).
@@ -47,18 +47,24 @@ pub struct LiveConnEntry {
     pub exe_path: String,
     /// Parent process name when resolved and distinct.
     pub parent_app_name: Option<String>,
-    /// Transport protocol ("TCP").
+    /// Transport protocol ("TCP" | "UDP" | "ICMP").
     pub protocol: String,
-    /// Local IPv4 address string.
+    /// Local IPv4/IPv6 address string.
     pub local_addr: String,
-    /// Local TCP port.
+    /// Local port.
     pub local_port: u32,
-    /// Remote IPv4 address string.
+    /// Remote IPv4/IPv6 address string.
     pub remote_addr: String,
-    /// Remote TCP port.
+    /// Remote port.
     pub remote_port: u32,
     /// Whether remote IP belongs to RFC1918/loopback/link-local LAN range.
     pub is_lan: bool,
+    /// Measured live download rate on this socket/flow (bytes/sec).
+    pub live_down_bps: f64,
+    /// Measured live upload rate on this socket/flow (bytes/sec).
+    pub live_up_bps: f64,
+    /// Passively snooped remote domain name if resolved.
+    pub remote_domain: Option<String>,
 }
 
 /// Per-application aggregated network telemetry and live speed snapshot.
@@ -214,12 +220,36 @@ pub(crate) fn prune_totals_to_live_pids(
     totals.retain(|pid, _| live_pids.contains(pid));
 }
 
-/// Parses `Microsoft-Windows-Kernel-Network` ETW Send/Recv events into `(pid, down_bytes, up_bytes)`.
-pub(crate) fn parse_kernel_network_event(
+/// 5-tuple flow identity parsed from ETW or engine telemetry snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct EtwFlowKey {
+    pub pid: u32,
+    pub proto: &'static str,
+    pub local_addr: String,
+    pub local_port: u16,
+    pub remote_addr: String,
+    pub remote_port: u16,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FlowMetricEntry {
+    pub pid: u32,
+    pub proto: String,
+    pub local_addr: String,
+    pub local_port: u16,
+    pub remote_addr: String,
+    pub remote_port: u16,
+    pub remote_domain: Option<String>,
+    pub down_bps: f64,
+    pub up_bps: f64,
+}
+
+/// Parses `Microsoft-Windows-Kernel-Network` ETW Send/Recv events into `(pid, down_bytes, up_bytes, optional_5tuple)`.
+pub(crate) fn parse_kernel_network_flow_event(
     event_id: u16,
     header_pid: u32,
     user_data: &[u8],
-) -> Option<(u32, u64, u64)> {
+) -> Option<(u32, u64, u64, Option<EtwFlowKey>)> {
     // 10/11: TCPv4 Send/Recv, 26/27: TCPv6 Send/Recv, 42/43: UDPv4 Send/Recv, 58/59: UDPv6 Send/Recv
     let is_up = matches!(event_id, 10 | 26 | 42 | 58);
     let is_down = matches!(event_id, 11 | 27 | 43 | 59);
@@ -241,11 +271,83 @@ pub(crate) fn parse_kernel_network_event(
     } else {
         return None;
     };
-    if is_down {
-        Some((pid, size, 0))
+
+    let proto = match event_id {
+        10 | 11 | 26 | 27 => "TCP",
+        _ => "UDP",
+    };
+    let is_v4 = matches!(event_id, 10 | 11 | 42 | 43);
+    let is_v6 = matches!(event_id, 26 | 27 | 58 | 59);
+
+    let flow = if is_v4 && user_data.len() >= 20 {
+        let daddr = std::net::Ipv4Addr::new(user_data[8], user_data[9], user_data[10], user_data[11]);
+        let saddr =
+            std::net::Ipv4Addr::new(user_data[12], user_data[13], user_data[14], user_data[15]);
+        let dport = u16::from_be_bytes([user_data[16], user_data[17]]);
+        let sport = u16::from_be_bytes([user_data[18], user_data[19]]);
+        let (local_addr, local_port, remote_addr, remote_port) = if is_up {
+            (saddr.to_string(), sport, daddr.to_string(), dport)
+        } else {
+            (daddr.to_string(), dport, saddr.to_string(), sport)
+        };
+        if remote_port > 0 && !remote_addr.is_empty() {
+            Some(EtwFlowKey {
+                pid,
+                proto,
+                local_addr,
+                local_port,
+                remote_addr,
+                remote_port,
+            })
+        } else {
+            None
+        }
+    } else if is_v6 && user_data.len() >= 44 {
+        let mut da = [0u8; 16];
+        let mut sa = [0u8; 16];
+        da.copy_from_slice(&user_data[8..24]);
+        sa.copy_from_slice(&user_data[24..40]);
+        let daddr = std::net::Ipv6Addr::from(da);
+        let saddr = std::net::Ipv6Addr::from(sa);
+        let dport = u16::from_be_bytes([user_data[40], user_data[41]]);
+        let sport = u16::from_be_bytes([user_data[42], user_data[43]]);
+        let (local_addr, local_port, remote_addr, remote_port) = if is_up {
+            (saddr.to_string(), sport, daddr.to_string(), dport)
+        } else {
+            (daddr.to_string(), dport, saddr.to_string(), sport)
+        };
+        if remote_port > 0 {
+            Some(EtwFlowKey {
+                pid,
+                proto,
+                local_addr,
+                local_port,
+                remote_addr,
+                remote_port,
+            })
+        } else {
+            None
+        }
     } else {
-        Some((pid, 0, size))
+        None
+    };
+
+    if is_down {
+        Some((pid, size, 0, flow))
+    } else {
+        Some((pid, 0, size, flow))
     }
+}
+
+/// Parses `Microsoft-Windows-Kernel-Network` ETW Send/Recv events into `(pid, down_bytes, up_bytes)`.
+#[cfg(test)]
+pub(crate) fn parse_kernel_network_event(
+    event_id: u16,
+    header_pid: u32,
+    user_data: &[u8],
+) -> Option<(u32, u64, u64)> {
+    parse_kernel_network_flow_event(event_id, header_pid, user_data)
+        .map(|(pid, down, up, _)| (pid, down, up))
 }
 
 /// Merges per-PID ETW rates and active TCP sockets into per-application summaries sorted by activity.
@@ -432,25 +534,26 @@ pub(crate) fn aggregate_app_traffic(
 #[cfg(windows)]
 mod platform {
     use super::{
-        LiveConnEntry, NetworkSample, PidPathCache, ProcessEntry, RawProcessNode,
-        TELEMETRY_ACTIVE, aggregate_app_traffic, parse_kernel_network_event,
+        EtwFlowKey, FlowMetricEntry, LiveConnEntry, NetworkSample, PidPathCache, ProcessEntry,
+        RawProcessNode, TELEMETRY_ACTIVE, aggregate_app_traffic, parse_kernel_network_flow_event,
         prune_totals_to_live_pids,
     };
     use std::collections::{HashMap, HashSet};
     use std::mem::{size_of, zeroed};
+    use std::net::{IpAddr, Ipv6Addr};
     use std::ptr::{null, null_mut};
     use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, NO_ERROR,
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        FreeMibTable, GetExtendedTcpTable, GetIfTable2, MIB_IF_TABLE2, MIB_TCPTABLE_OWNER_PID,
-        TCP_TABLE_OWNER_PID_ALL,
+        FreeMibTable, GetExtendedTcpTable, GetIfTable2, MIB_IF_TABLE2, MIB_TCP6TABLE_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
@@ -486,9 +589,14 @@ mod platform {
         data4: [0x8d, 0xfd, 0x43, 0xd9, 0x79, 0x15, 0x3a, 0x88],
     };
 
+    const ETW_FLOW_IDLE_TTL: Duration = Duration::from_secs(15);
+    const MAX_ETW_FLOWS: usize = 2048;
+
     struct EtwCollectorState {
         totals: HashMap<u32, (u64, u64)>,
+        flow_totals: HashMap<EtwFlowKey, (u64, u64, Instant)>,
         prev_sample: Option<(Instant, HashMap<u32, (u64, u64)>)>,
+        prev_flow_sample: Option<(Instant, HashMap<EtwFlowKey, (u64, u64)>)>,
         source_mode: &'static str,
     }
 
@@ -513,6 +621,7 @@ mod platform {
         if let Some(etw_mutex) = ETW_STATE.get() {
             if let Ok(mut guard) = etw_mutex.lock() {
                 guard.prev_sample = None;
+                guard.prev_flow_sample = None;
             }
         }
     }
@@ -521,7 +630,9 @@ mod platform {
         ETW_STATE.get_or_init(|| {
             Mutex::new(EtwCollectorState {
                 totals: HashMap::new(),
+                flow_totals: HashMap::new(),
                 prev_sample: None,
+                prev_flow_sample: None,
                 source_mode: "needs_elevation",
             })
         })
@@ -547,7 +658,7 @@ mod platform {
         } else {
             &[]
         };
-        if let Some((pid, down, up)) = parse_kernel_network_event(
+        if let Some((pid, down, up, flow_opt)) = parse_kernel_network_flow_event(
             rec.EventHeader.EventDescriptor.Id,
             rec.EventHeader.ProcessId,
             user_data,
@@ -556,6 +667,24 @@ mod platform {
                 let entry = guard.totals.entry(pid).or_insert((0, 0));
                 entry.0 = entry.0.saturating_add(down);
                 entry.1 = entry.1.saturating_add(up);
+                if let Some(fk) = flow_opt {
+                    let now = Instant::now();
+                    if !guard.flow_totals.contains_key(&fk)
+                        && guard.flow_totals.len() >= MAX_ETW_FLOWS
+                    {
+                        guard.flow_totals.retain(|_, (_, _, seen)| {
+                            now.saturating_duration_since(*seen) <= ETW_FLOW_IDLE_TTL
+                        });
+                    }
+                    if guard.flow_totals.contains_key(&fk)
+                        || guard.flow_totals.len() < MAX_ETW_FLOWS
+                    {
+                        let fe = guard.flow_totals.entry(fk).or_insert((0, 0, now));
+                        fe.0 = fe.0.saturating_add(down);
+                        fe.1 = fe.1.saturating_add(up);
+                        fe.2 = now;
+                    }
+                }
             }
         }
     }
@@ -710,7 +839,11 @@ mod platform {
 
     fn snapshot_pid_metrics(
         live_pids: Option<&HashSet<u32>>,
-    ) -> (&'static str, HashMap<u32, (f64, f64, u64, u64)>) {
+    ) -> (
+        &'static str,
+        HashMap<u32, (f64, f64, u64, u64)>,
+        Vec<FlowMetricEntry>,
+    ) {
         ensure_etw_collector_started();
         let now = Instant::now();
         let mut guard = match etw_state().lock() {
@@ -720,6 +853,10 @@ mod platform {
         if let Some(live) = live_pids {
             prune_totals_to_live_pids(&mut guard.totals, live);
         }
+        guard
+            .flow_totals
+            .retain(|_, (_, _, seen)| now.saturating_duration_since(*seen) <= ETW_FLOW_IDLE_TTL);
+
         let source = guard.source_mode;
         let current = guard.totals.clone();
         let mut metrics = HashMap::with_capacity(current.len());
@@ -744,7 +881,40 @@ mod platform {
             }
         }
         guard.prev_sample = Some((now, current));
-        (source, metrics)
+
+        let cur_flows: HashMap<EtwFlowKey, (u64, u64)> = guard
+            .flow_totals
+            .iter()
+            .map(|(k, (d, u, _))| (k.clone(), (*d, *u)))
+            .collect();
+        let mut flow_metrics = Vec::with_capacity(cur_flows.len());
+        if let Some((prev_time, ref prev_flow_map)) = guard.prev_flow_sample {
+            let dt = now.duration_since(prev_time).as_secs_f64();
+            for (fk, &(down_tot, up_tot)) in &cur_flows {
+                let (prev_d, prev_u) = prev_flow_map.get(fk).copied().unwrap_or((down_tot, up_tot));
+                let (down_bps, up_bps) = if dt >= 0.05 {
+                    (
+                        down_tot.saturating_sub(prev_d) as f64 / dt,
+                        up_tot.saturating_sub(prev_u) as f64 / dt,
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                flow_metrics.push(FlowMetricEntry {
+                    pid: fk.pid,
+                    proto: fk.proto.to_owned(),
+                    local_addr: fk.local_addr.clone(),
+                    local_port: fk.local_port,
+                    remote_addr: fk.remote_addr.clone(),
+                    remote_port: fk.remote_port,
+                    remote_domain: None,
+                    down_bps,
+                    up_bps,
+                });
+            }
+        }
+        guard.prev_flow_sample = Some((now, cur_flows));
+        (source, metrics, flow_metrics)
     }
 
     fn utf16_z_to_string(buf: &[u16]) -> String {
@@ -936,12 +1106,55 @@ mod platform {
         format!("{a}.{b}.{c}.{d}")
     }
 
+    fn is_lan_ip_str(ip_str: &str) -> bool {
+        let Ok(ip) = ip_str.parse::<IpAddr>() else {
+            return false;
+        };
+        match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    return mapped.is_loopback()
+                        || mapped.is_private()
+                        || mapped.is_link_local()
+                        || mapped.is_unspecified();
+                }
+                v6.is_loopback()
+                    || v6.is_unique_local()
+                    || v6.is_unicast_link_local()
+                    || v6.is_unspecified()
+            }
+        }
+    }
+
+    fn resolve_proc_meta<'a>(
+        proc_map: &HashMap<u32, &'a RawProcessNode>,
+        pid: u32,
+    ) -> (String, String, Option<String>) {
+        match proc_map.get(&pid) {
+            Some(node) => {
+                let parent = proc_map.get(&node.parent_pid).and_then(|p| {
+                    if !p.name.eq_ignore_ascii_case(&node.name) {
+                        Some(p.name.clone())
+                    } else {
+                        None
+                    }
+                });
+                (node.name.clone(), node.exe_path.clone(), parent)
+            }
+            None => (format!("PID {pid}"), format!("PID {pid}"), None),
+        }
+    }
+
     fn sample_tcp_connections(raw: &[RawProcessNode]) -> Vec<LiveConnEntry> {
         let proc_map: HashMap<u32, &RawProcessNode> =
             raw.iter().map(|n| (n.pid, n)).collect();
         let mut conns = Vec::new();
 
         unsafe {
+            // 1. IPv4 TCP sockets
             let mut size: u32 = 0;
             let res = GetExtendedTcpTable(
                 null_mut(),
@@ -951,98 +1164,219 @@ mod platform {
                 TCP_TABLE_OWNER_PID_ALL,
                 0,
             );
-            if res != ERROR_INSUFFICIENT_BUFFER && res != NO_ERROR {
-                return conns;
+            if (res == ERROR_INSUFFICIENT_BUFFER || res == NO_ERROR) && size > 0 {
+                let mut buf = vec![0u8; size as usize];
+                if GetExtendedTcpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut size,
+                    0,
+                    AF_INET as u32,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                ) == NO_ERROR
+                {
+                    let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+                    let rows =
+                        std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+
+                    for row in rows {
+                        if row.dwRemoteAddr == 0 || !(3..=8).contains(&row.dwState) {
+                            continue;
+                        }
+                        let remote_port = u16::from_be(row.dwRemotePort as u16) as u32;
+                        let local_port = u16::from_be(row.dwLocalPort as u16) as u32;
+                        let local_addr = format_ipv4_le(row.dwLocalAddr);
+                        let remote_addr = format_ipv4_le(row.dwRemoteAddr);
+                        let is_lan = is_lan_ipv4(row.dwRemoteAddr);
+                        let (app_name, exe_path, parent_app_name) =
+                            resolve_proc_meta(&proc_map, row.dwOwningPid);
+
+                        conns.push(LiveConnEntry {
+                            id: format!(
+                                "tcp-{}-{}-{}-{}",
+                                row.dwOwningPid, local_port, remote_addr, remote_port
+                            ),
+                            pid: row.dwOwningPid,
+                            app_name,
+                            exe_path,
+                            parent_app_name,
+                            protocol: "TCP".to_owned(),
+                            local_addr,
+                            local_port,
+                            remote_addr,
+                            remote_port,
+                            is_lan,
+                            live_down_bps: 0.0,
+                            live_up_bps: 0.0,
+                            remote_domain: None,
+                        });
+                    }
+                }
             }
-            if size == 0 {
-                return conns;
-            }
-            let mut buf = vec![0u8; size as usize];
-            let res2 = GetExtendedTcpTable(
-                buf.as_mut_ptr() as *mut core::ffi::c_void,
-                &mut size,
+
+            // 2. IPv6 TCP sockets
+            let mut size6: u32 = 0;
+            let res6 = GetExtendedTcpTable(
+                null_mut(),
+                &mut size6,
                 0,
-                AF_INET as u32,
+                AF_INET6 as u32,
                 TCP_TABLE_OWNER_PID_ALL,
                 0,
             );
-            if res2 != NO_ERROR {
-                return conns;
-            }
-            let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+            if (res6 == ERROR_INSUFFICIENT_BUFFER || res6 == NO_ERROR) && size6 > 0 {
+                let mut buf = vec![0u8; size6 as usize];
+                if GetExtendedTcpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut size6,
+                    0,
+                    AF_INET6 as u32,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                ) == NO_ERROR
+                {
+                    let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+                    let rows =
+                        std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                    for row in rows {
+                        if row.ucRemoteAddr == [0u8; 16] || !(3..=8).contains(&row.dwState) {
+                            continue;
+                        }
+                        let remote_port = u16::from_be(row.dwRemotePort as u16) as u32;
+                        let local_port = u16::from_be(row.dwLocalPort as u16) as u32;
+                        let local_addr = Ipv6Addr::from(row.ucLocalAddr).to_string();
+                        let remote_addr = Ipv6Addr::from(row.ucRemoteAddr).to_string();
+                        let is_lan = is_lan_ip_str(&remote_addr);
+                        let (app_name, exe_path, parent_app_name) =
+                            resolve_proc_meta(&proc_map, row.dwOwningPid);
 
-            for row in rows {
-                if row.dwRemoteAddr == 0 {
-                    continue;
-                }
-                // Keep active connected/connecting states (SYN_SENT=3 .. CLOSE_WAIT=8)
-                if !(3..=8).contains(&row.dwState) {
-                    continue;
-                }
-                let remote_port = u16::from_be(row.dwRemotePort as u16) as u32;
-                let local_port = u16::from_be(row.dwLocalPort as u16) as u32;
-                let local_addr = format_ipv4_le(row.dwLocalAddr);
-                let remote_addr = format_ipv4_le(row.dwRemoteAddr);
-                let is_lan = is_lan_ipv4(row.dwRemoteAddr);
-
-                let (app_name, exe_path, parent_app_name) = match proc_map.get(&row.dwOwningPid) {
-                    Some(node) => {
-                        let parent = proc_map.get(&node.parent_pid).and_then(|p| {
-                            if !p.name.eq_ignore_ascii_case(&node.name) {
-                                Some(p.name.clone())
-                            } else {
-                                None
-                            }
+                        conns.push(LiveConnEntry {
+                            id: format!(
+                                "tcp6-{}-{}-{}-{}",
+                                row.dwOwningPid, local_port, remote_addr, remote_port
+                            ),
+                            pid: row.dwOwningPid,
+                            app_name,
+                            exe_path,
+                            parent_app_name,
+                            protocol: "TCP".to_owned(),
+                            local_addr,
+                            local_port,
+                            remote_addr,
+                            remote_port,
+                            is_lan,
+                            live_down_bps: 0.0,
+                            live_up_bps: 0.0,
+                            remote_domain: None,
                         });
-                        (node.name.clone(), node.exe_path.clone(), parent)
                     }
-                    None => (
-                        format!("PID {}", row.dwOwningPid),
-                        format!("PID {}", row.dwOwningPid),
-                        None,
-                    ),
-                };
+                }
+            }
+        }
 
+        conns
+    }
+
+    fn merge_flow_metrics_into_connections(
+        conns: &mut Vec<LiveConnEntry>,
+        raw: &[RawProcessNode],
+        flow_metrics: &[FlowMetricEntry],
+    ) {
+        let proc_map: HashMap<u32, &RawProcessNode> =
+            raw.iter().map(|n| (n.pid, n)).collect();
+        let mut idx_by_tuple: HashMap<(u32, String, u16, String, u16), usize> =
+            HashMap::with_capacity(conns.len());
+        for (i, c) in conns.iter().enumerate() {
+            idx_by_tuple.insert(
+                (
+                    c.pid,
+                    c.protocol.to_ascii_uppercase(),
+                    c.local_port as u16,
+                    c.remote_addr.clone(),
+                    c.remote_port as u16,
+                ),
+                i,
+            );
+        }
+
+        for fm in flow_metrics {
+            let key = (
+                fm.pid,
+                fm.proto.to_ascii_uppercase(),
+                fm.local_port,
+                fm.remote_addr.clone(),
+                fm.remote_port,
+            );
+            if let Some(&idx) = idx_by_tuple.get(&key) {
+                let c = &mut conns[idx];
+                c.live_down_bps += fm.down_bps;
+                c.live_up_bps += fm.up_bps;
+                if c.remote_domain.is_none() {
+                    c.remote_domain = fm.remote_domain.clone();
+                }
+            } else if fm.down_bps > 0.0
+                || fm.up_bps > 0.0
+                || fm.proto.eq_ignore_ascii_case("UDP")
+            {
+                // Include active UDP/QUIC or recently active flows not in the TCP table
+                let (app_name, exe_path, parent_app_name) = resolve_proc_meta(&proc_map, fm.pid);
+                let proto_up = fm.proto.to_ascii_uppercase();
+                let new_idx = conns.len();
                 conns.push(LiveConnEntry {
                     id: format!(
-                        "tcp-{}-{}-{}-{}",
-                        row.dwOwningPid, local_port, remote_addr, remote_port
+                        "{}-{}-{}-{}-{}",
+                        proto_up.to_ascii_lowercase(),
+                        fm.pid,
+                        fm.local_port,
+                        fm.remote_addr,
+                        fm.remote_port
                     ),
-                    pid: row.dwOwningPid,
+                    pid: fm.pid,
                     app_name,
                     exe_path,
                     parent_app_name,
-                    protocol: "TCP".to_owned(),
-                    local_addr,
-                    local_port,
-                    remote_addr,
-                    remote_port,
-                    is_lan,
+                    protocol: proto_up.clone(),
+                    local_addr: fm.local_addr.clone(),
+                    local_port: fm.local_port as u32,
+                    remote_addr: fm.remote_addr.clone(),
+                    remote_port: fm.remote_port as u32,
+                    is_lan: is_lan_ip_str(&fm.remote_addr),
+                    live_down_bps: fm.down_bps,
+                    live_up_bps: fm.up_bps,
+                    remote_domain: fm.remote_domain.clone(),
                 });
+                idx_by_tuple.insert(key, new_idx);
             }
         }
 
         conns.sort_by(|a, b| {
-            a.app_name
-                .to_lowercase()
-                .cmp(&b.app_name.to_lowercase())
+            let ta = a.live_down_bps + a.live_up_bps;
+            let tb = b.live_down_bps + b.live_up_bps;
+            tb.partial_cmp(&ta)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.app_name.to_lowercase().cmp(&b.app_name.to_lowercase()))
                 .then_with(|| a.remote_addr.cmp(&b.remote_addr))
                 .then_with(|| a.remote_port.cmp(&b.remote_port))
         });
         conns.truncate(200);
-        conns
     }
 
     pub fn sample_network_tiered_sync(mode: &str) -> NetworkSample {
         let (total_down_bps, total_up_bps) = sample_throughput_bps();
+        let engine_snap = crate::shaper_bridge::snapshot_engine_telemetry();
+
         if mode == "minimal" {
+            let src = if engine_snap.is_some() {
+                "windivert"
+            } else {
+                current_etw_source_mode()
+            };
             return NetworkSample {
                 total_down_bps,
                 total_up_bps,
                 connections: Vec::new(),
                 app_traffic: Vec::new(),
-                per_app_speed_source: current_etw_source_mode().to_owned(),
+                per_app_speed_source: src.to_owned(),
                 processes: Vec::new(),
                 raw_processes: Vec::new(),
             };
@@ -1052,12 +1386,48 @@ mod platform {
         let include_connections = mode == "full" || mode == "full_picker";
         let (raw_processes, processes) = snapshot_processes(include_picker_processes);
         let live_pids: HashSet<u32> = raw_processes.iter().map(|n| n.pid).collect();
-        let connections = if include_connections {
+        let mut connections = if include_connections {
             sample_tcp_connections(&raw_processes)
         } else {
             Vec::new()
         };
-        let (per_app_speed_source, pid_metrics) = snapshot_pid_metrics(Some(&live_pids));
+
+        let (per_app_speed_source, pid_metrics, flow_metrics) = if let Some(snap) = engine_snap {
+            let mut pm = HashMap::with_capacity(snap.pids.len());
+            for p in snap.pids {
+                pm.insert(
+                    p.pid,
+                    (
+                        p.down_bps,
+                        p.up_bps,
+                        p.total_down_bytes,
+                        p.total_up_bytes,
+                    ),
+                );
+            }
+            let fms: Vec<FlowMetricEntry> = snap
+                .flows
+                .into_iter()
+                .map(|f| FlowMetricEntry {
+                    pid: f.pid,
+                    proto: f.proto,
+                    local_addr: f.local_addr,
+                    local_port: f.local_port,
+                    remote_addr: f.remote_addr,
+                    remote_port: f.remote_port,
+                    remote_domain: f.remote_domain,
+                    down_bps: f.down_bps,
+                    up_bps: f.up_bps,
+                })
+                .collect();
+            ("windivert", pm, fms)
+        } else {
+            snapshot_pid_metrics(Some(&live_pids))
+        };
+
+        if include_connections {
+            merge_flow_metrics_into_connections(&mut connections, &raw_processes, &flow_metrics);
+        }
         let app_traffic = aggregate_app_traffic(&raw_processes, &connections, &pid_metrics);
         NetworkSample {
             total_down_bps,
@@ -1189,6 +1559,44 @@ mod tests {
     }
 
     #[test]
+    fn parse_kernel_network_flow_event_extracts_ipv4_and_ipv6_5tuples() {
+        // TCPv4 Send (event 10): saddr 192.168.1.50:54321 -> daddr 104.16.10.1:443
+        let mut v4 = [0u8; 20];
+        v4[0..4].copy_from_slice(&1234u32.to_le_bytes());
+        v4[4..8].copy_from_slice(&512u32.to_le_bytes());
+        v4[8..12].copy_from_slice(&[104, 16, 10, 1]);
+        v4[12..16].copy_from_slice(&[192, 168, 1, 50]);
+        v4[16..18].copy_from_slice(&443u16.to_be_bytes());
+        v4[18..20].copy_from_slice(&54321u16.to_be_bytes());
+        let (pid, down, up, fk) = parse_kernel_network_flow_event(10, 0, &v4).unwrap();
+        assert_eq!((pid, down, up), (1234, 0, 512));
+        let fk = fk.unwrap();
+        assert_eq!(fk.proto, "TCP");
+        assert_eq!(fk.local_addr, "192.168.1.50");
+        assert_eq!(fk.local_port, 54321);
+        assert_eq!(fk.remote_addr, "104.16.10.1");
+        assert_eq!(fk.remote_port, 443);
+
+        // UDPv6 Recv (event 59, QUIC/HTTP3 video download): remote saddr -> local daddr
+        let mut v6 = [0u8; 44];
+        v6[0..4].copy_from_slice(&5678u32.to_le_bytes());
+        v6[4..8].copy_from_slice(&1200u32.to_le_bytes());
+        let local_v6 = std::net::Ipv6Addr::new(0x2408, 0, 0, 0, 0, 0, 0, 1);
+        let remote_v6 = std::net::Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1);
+        v6[8..24].copy_from_slice(&local_v6.octets());
+        v6[24..40].copy_from_slice(&remote_v6.octets());
+        v6[40..42].copy_from_slice(&55123u16.to_be_bytes());
+        v6[42..44].copy_from_slice(&443u16.to_be_bytes());
+        let (pid6, down6, up6, fk6) = parse_kernel_network_flow_event(59, 0, &v6).unwrap();
+        assert_eq!((pid6, down6, up6), (5678, 1200, 0));
+        let fk6 = fk6.unwrap();
+        assert_eq!(fk6.proto, "UDP");
+        assert_eq!(fk6.local_port, 55123);
+        assert_eq!(fk6.remote_port, 443);
+        assert_eq!(fk6.remote_addr, "2606:4700::1");
+    }
+
+    #[test]
     fn aggregate_app_traffic_merges_multi_process_apps_and_sorts() {
         let raw = vec![
             RawProcessNode {
@@ -1230,6 +1638,9 @@ mod tests {
                 remote_addr: "1.1.1.1".into(),
                 remote_port: 443,
                 is_lan: false,
+                live_down_bps: 0.0,
+                live_up_bps: 0.0,
+                remote_domain: None,
             },
             LiveConnEntry {
                 id: "c2".into(),
@@ -1243,6 +1654,9 @@ mod tests {
                 remote_addr: "192.168.1.1".into(),
                 remote_port: 80,
                 is_lan: true,
+                live_down_bps: 0.0,
+                live_up_bps: 0.0,
+                remote_domain: None,
             },
             LiveConnEntry {
                 id: "c3".into(),
@@ -1256,6 +1670,9 @@ mod tests {
                 remote_addr: "8.8.8.8".into(),
                 remote_port: 443,
                 is_lan: false,
+                live_down_bps: 0.0,
+                live_up_bps: 0.0,
+                remote_domain: None,
             },
         ];
 

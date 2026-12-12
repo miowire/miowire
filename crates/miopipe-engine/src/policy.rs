@@ -296,3 +296,39 @@ pub struct EngineRuntimeStatus {
     pub active_apps: u32,
     pub last_error: Option<String>,
 }
+
+/// Real-time per-PID throughput & cumulative byte totals measured by WinDivert data plane.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PidTrafficRate {
+    pub pid: u32,
+    pub down_bps: f64,
+    pub up_bps: f64,
+    pub total_down_bytes: u64,
+    pub total_up_bytes: u64,
+}
+
+/// Real-time per-5-tuple socket/flow throughput & optional passively-snooped domain.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowTrafficRate {
+    pub pid: u32,
+    pub proto: String,
+    pub local_addr: String,
+    pub local_port: u16,
+    pub remote_addr: String,
+    pub remote_port: u16,
+    pub remote_domain: Option<String>,
+    pub down_bps: f64,
+    pub up_bps: f64,
+    pub total_down_bytes: u64,
+    pub total_up_bytes: u64,
+}
+
+/// Combined live per-PID & per-flow traffic snapshot returned by WinDivert runtime / daemon.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineTrafficSnapshot {
+    pub pids: Vec<PidTrafficRate>,
+    pub flows: Vec<FlowTrafficRate>,
+}

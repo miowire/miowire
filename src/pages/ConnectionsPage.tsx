@@ -36,6 +36,7 @@ import {
   globalBypass,
   inspectedConnectionId,
   openAppDetail,
+  openEngineSettings,
   openRuleDetail,
   perAppSpeedSource,
   pipes,
@@ -66,6 +67,21 @@ const FALLBACK_TRACE_RESULT: RuleEvaluationResult = {
 type MonitorView = "apps" | "sockets";
 type AppFilterMode = "all" | "active" | "managed" | "unmanaged";
 type ConnFilter = "all" | "shaped" | "blocked" | "impaired";
+
+const NUMERIC_SORT_KEYS = new Set(["down", "up", "conns"]);
+
+function toggleColumnSort(cur: DataTableSort, col: DataTableColumn): DataTableSort {
+  if (cur.key === col.key) {
+    return {
+      key: col.key,
+      direction: cur.direction === "descending" ? "ascending" : "descending",
+    };
+  }
+  return {
+    key: col.key,
+    direction: NUMERIC_SORT_KEYS.has(col.key) ? "descending" : "ascending",
+  };
+}
 
 interface AppTableRowData {
   name: string;
@@ -831,15 +847,24 @@ export function ConnectionsPage() {
         />
 
         <View class="flex-row items-center gap-2 shrink-0">
-          {monitorView() === "apps" && perAppSpeedSource() === "needs_elevation" && (
-            <View class="flex-row items-center gap-1 px-2 h-[28px] rounded-full bg-black/[0.04] dark:bg-white/[0.06]">
-              <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D]">
-                {t("connEtwShortLabel")}
-              </Text>
+          {perAppSpeedSource() === "needs_elevation" && (
+            <View class="flex-row items-center gap-1 px-2.5 h-[28px] rounded-full bg-[#FF9500]/12 hover:bg-[#FF9500]/20 border border-[#FF9500]/25 transition-colors">
+              <View
+                role="button"
+                accessible
+                accessibilityLabel={t("connEtwShortLabel")}
+                onPress={openEngineSettings}
+                class="flex-row items-center gap-1"
+              >
+                <Icon name="zap" size={11.5} color="#C96400" />
+                <Text class="text-[11px] font-medium text-[#C96400] dark:text-[#FF9F0A]">
+                  {t("connEtwShortLabel")}
+                </Text>
+              </View>
               <UiHelpPopover
                 content={t("connEtwHint")}
                 align="end"
-                accessibilityLabel={t("connEtwShortLabel")}
+                accessibilityLabel="实时测速说明"
               />
             </View>
           )}
@@ -903,6 +928,10 @@ export function ConnectionsPage() {
             onSortChange={({ sort }) => {
               appSort.set(sort ?? { key: "down", direction: "descending" });
             }}
+            onColumnPress={({ column }) => {
+              const col = appColumns()[column];
+              if (col?.sortable) appSort.set(toggleColumnSort(appSort(), col));
+            }}
             onDoublePress={({ target }) => {
               if (target.row !== null && target.row !== undefined) {
                 const entry = filteredSortedApps()[target.row];
@@ -962,6 +991,10 @@ export function ConnectionsPage() {
             selection={inspectedRow() !== null ? { row: inspectedRow() } : null}
             onSortChange={({ sort }) => {
               socketSort.set(sort ?? { key: "down", direction: "descending" });
+            }}
+            onColumnPress={({ column }) => {
+              const col = socketColumns()[column];
+              if (col?.sortable) socketSort.set(toggleColumnSort(socketSort(), col));
             }}
             onRowPress={({ row }) => {
               const conn = filteredSortedConnections()[row];

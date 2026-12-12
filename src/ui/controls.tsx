@@ -1422,7 +1422,7 @@ export function AppleDataTable<T = Record<string, unknown>>(props: DataTableProp
     root: `flex-1 min-h-0 rounded-[12px] overflow-hidden ${cardSurfaceClass()}`,
     header: "bg-black/[0.025] dark:bg-white/[0.04] border-b border-black/[0.07] dark:border-white/[0.09]",
     headerCell:
-      "px-2.5 text-[11.5px] font-semibold text-[#515156] dark:text-[#98989D] hover:text-[#1D1D1F] dark:hover:text-[#F5F5F7] transition-colors",
+      "px-2.5 text-[11.5px] font-semibold text-[#515156] dark:text-[#98989D] hover:text-[#1D1D1F] dark:hover:text-[#F5F5F7] hover:bg-black/[0.045] dark:hover:bg-white/[0.065] transition-colors",
     headerCellSorted: "text-[#1D1D1F] dark:text-[#F5F5F7] bg-black/[0.03] dark:bg-white/[0.05]",
     sortIndicator: "ml-0.5 opacity-80",
     sortAscending: "text-[#8E8E93] selected:text-[#007AFF] dark:selected:text-[#0A84FF]",

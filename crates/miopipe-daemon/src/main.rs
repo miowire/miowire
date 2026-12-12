@@ -206,6 +206,11 @@ fn handle_client(
             let json = serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_owned());
             write_http_json(&mut stream, 200, "OK", &json);
         }
+        ("GET", "/telemetry") => {
+            let snap = runtime.snapshot_traffic_rates();
+            let json = serde_json::to_string(&snap).unwrap_or_else(|_| r#"{"pids":[],"flows":[]}"#.to_owned());
+            write_http_json(&mut stream, 200, "OK", &json);
+        }
         ("PUT", "/policy") => {
             let snap: EnginePolicySnapshot = match serde_json::from_str(&body) {
                 Ok(s) => s,

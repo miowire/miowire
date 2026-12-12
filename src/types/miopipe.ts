@@ -279,7 +279,7 @@ export interface ToastNotice {
   tone: "info" | "success" | "warning" | "destructive";
 }
 
-export type PerAppSpeedSource = "etw" | "needs_elevation" | "unsupported";
+export type PerAppSpeedSource = "windivert" | "etw" | "needs_elevation" | "unsupported";
 
 export interface AppTrafficSnapshot {
   appKey: string;

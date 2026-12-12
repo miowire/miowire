@@ -708,6 +708,14 @@ pub fn query_daemon_status(session: &DaemonSession) -> Result<EngineRuntimeStatu
         .map_err(|e| format!("Invalid daemon /stats JSON: {e}"))
 }
 
+pub fn query_daemon_telemetry(
+    session: &DaemonSession,
+) -> Result<crate::policy::EngineTrafficSnapshot, String> {
+    let resp = http_daemon_request(session, "GET", "/telemetry", None)?;
+    serde_json::from_str::<crate::policy::EngineTrafficSnapshot>(&resp)
+        .map_err(|e| format!("Invalid daemon /telemetry JSON: {e}"))
+}
+
 pub fn stop_daemon() -> bool {
     let Some(session) = active_daemon_session() else {
         return false;

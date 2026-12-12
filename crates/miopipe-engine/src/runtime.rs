@@ -9,7 +9,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::packet::{DomainIpCache, FlowKey, parse_ip_packet};
-use crate::policy::{EnginePolicySnapshot, EngineRuntimeStatus};
+use crate::policy::{
+    EnginePolicySnapshot, EngineRuntimeStatus, EngineTrafficSnapshot, FlowTrafficRate,
+    PidTrafficRate,
+};
 use crate::shaper::{
     CompiledPolicy, PacketVerdict, ProcessMeta, ShaperMutableState, current_unix_ms,
     evaluate_packet,
@@ -22,6 +25,151 @@ use crate::windivert_ffi::{
 };
 
 const PROC_EXIT_TTL: Duration = Duration::from_secs(10);
+const FLOW_IDLE_TTL: Duration = Duration::from_secs(15);
+const MAX_LEDGER_FLOWS: usize = 4096;
+
+#[derive(Default)]
+pub struct TrafficLedger {
+    pid_totals: HashMap<u32, (u64, u64)>,
+    flow_totals: HashMap<FlowKey, (u32, u64, u64, Instant)>,
+    prev_sample: Option<(Instant, HashMap<u32, (u64, u64)>, HashMap<FlowKey, (u64, u64)>)>,
+}
+
+impl TrafficLedger {
+    pub fn clear(&mut self) {
+        self.pid_totals.clear();
+        self.flow_totals.clear();
+        self.prev_sample = None;
+    }
+
+    pub fn record(&mut self, pid: u32, fk: FlowKey, bytes: u64, outbound: bool, now: Instant) {
+        if bytes == 0 {
+            return;
+        }
+        let pe = self.pid_totals.entry(pid).or_insert((0, 0));
+        if outbound {
+            pe.1 = pe.1.saturating_add(bytes);
+        } else {
+            pe.0 = pe.0.saturating_add(bytes);
+        }
+
+        if !self.flow_totals.contains_key(&fk) && self.flow_totals.len() >= MAX_LEDGER_FLOWS {
+            self.flow_totals
+                .retain(|_, (_, _, _, seen)| now.saturating_duration_since(*seen) <= FLOW_IDLE_TTL);
+            if self.flow_totals.len() >= MAX_LEDGER_FLOWS {
+                if let Some(oldest_k) = self
+                    .flow_totals
+                    .iter()
+                    .min_by_key(|(_, (_, _, _, seen))| *seen)
+                    .map(|(k, _)| *k)
+                {
+                    self.flow_totals.remove(&oldest_k);
+                }
+            }
+        }
+
+        let fe = self.flow_totals.entry(fk).or_insert((pid, 0, 0, now));
+        fe.0 = pid;
+        if outbound {
+            fe.2 = fe.2.saturating_add(bytes);
+        } else {
+            fe.1 = fe.1.saturating_add(bytes);
+        }
+        fe.3 = now;
+    }
+
+    pub fn snapshot_rates(
+        &mut self,
+        dns_cache: &RwLock<DomainIpCache>,
+        now: Instant,
+    ) -> EngineTrafficSnapshot {
+        self.flow_totals
+            .retain(|_, (_, _, _, seen)| now.saturating_duration_since(*seen) <= FLOW_IDLE_TTL);
+
+        let dt = self
+            .prev_sample
+            .as_ref()
+            .map(|(prev_t, _, _)| now.saturating_duration_since(*prev_t).as_secs_f64())
+            .unwrap_or(0.0);
+
+        let mut pids = Vec::with_capacity(self.pid_totals.len());
+        let mut next_pid_prev = HashMap::with_capacity(self.pid_totals.len());
+
+        for (&pid, &(down_tot, up_tot)) in &self.pid_totals {
+            next_pid_prev.insert(pid, (down_tot, up_tot));
+            let (down_bps, up_bps) = if dt >= 0.05 {
+                let (pd, pu) = self
+                    .prev_sample
+                    .as_ref()
+                    .and_then(|(_, pm, _)| pm.get(&pid).copied())
+                    .unwrap_or((down_tot, up_tot));
+                (
+                    down_tot.saturating_sub(pd) as f64 / dt,
+                    up_tot.saturating_sub(pu) as f64 / dt,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            if down_bps > 0.0 || up_bps > 0.0 || down_tot > 0 || up_tot > 0 {
+                pids.push(PidTrafficRate {
+                    pid,
+                    down_bps,
+                    up_bps,
+                    total_down_bytes: down_tot,
+                    total_up_bytes: up_tot,
+                });
+            }
+        }
+
+        let mut flows = Vec::with_capacity(self.flow_totals.len());
+        let mut next_flow_prev = HashMap::with_capacity(self.flow_totals.len());
+        let dns_guard = dns_cache.read().ok();
+
+        for (fk, &(pid, down_tot, up_tot, _)) in &self.flow_totals {
+            next_flow_prev.insert(*fk, (down_tot, up_tot));
+            let (down_bps, up_bps) = if dt >= 0.05 {
+                let (pd, pu) = self
+                    .prev_sample
+                    .as_ref()
+                    .and_then(|(_, _, fm)| fm.get(fk).copied())
+                    .unwrap_or((down_tot, up_tot));
+                (
+                    down_tot.saturating_sub(pd) as f64 / dt,
+                    up_tot.saturating_sub(pu) as f64 / dt,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let proto = match fk.proto {
+                6 => "TCP",
+                17 => "UDP",
+                1 | 58 => "ICMP",
+                _ => "OTHER",
+            }
+            .to_owned();
+            let remote_domain = dns_guard
+                .as_ref()
+                .and_then(|d| d.lookup(fk.remote_ip, now).map(ToOwned::to_owned));
+            flows.push(FlowTrafficRate {
+                pid,
+                proto,
+                local_addr: fk.local_ip.to_string(),
+                local_port: fk.local_port,
+                remote_addr: fk.remote_ip.to_string(),
+                remote_port: fk.remote_port,
+                remote_domain,
+                down_bps,
+                up_bps,
+                total_down_bytes: down_tot,
+                total_up_bytes: up_tot,
+            });
+        }
+        drop(dns_guard);
+
+        self.prev_sample = Some((now, next_pid_prev, next_flow_prev));
+        EngineTrafficSnapshot { pids, flows }
+    }
+}
 
 #[derive(Default)]
 pub struct RuntimeCounters {
@@ -243,6 +391,7 @@ pub struct ShaperRuntime {
     proc_table: Arc<RwLock<ProcessTable>>,
     flow_table: Arc<RwLock<FlowTable>>,
     dns_cache: Arc<RwLock<DomainIpCache>>,
+    traffic_ledger: Arc<Mutex<TrafficLedger>>,
     counters: Arc<RuntimeCounters>,
     last_error: Arc<Mutex<Option<String>>>,
     #[cfg(windows)]
@@ -273,6 +422,7 @@ impl ShaperRuntime {
             proc_table: Arc::new(RwLock::new(ProcessTable::default())),
             flow_table: Arc::new(RwLock::new(FlowTable::default())),
             dns_cache: Arc::new(RwLock::new(DomainIpCache::default())),
+            traffic_ledger: Arc::new(Mutex::new(TrafficLedger::default())),
             counters: Arc::new(RuntimeCounters::default()),
             last_error: Arc::new(Mutex::new(None)),
             #[cfg(windows)]
@@ -300,6 +450,14 @@ impl ShaperRuntime {
 
     pub fn is_active(&self) -> bool {
         self.active_flag.load(AtomicOrd::Relaxed)
+    }
+
+    pub fn snapshot_traffic_rates(&self) -> EngineTrafficSnapshot {
+        let mut g = match self.traffic_ledger.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.snapshot_rates(&self.dns_cache, Instant::now())
     }
 
     pub fn status(&self, mode: &str, is_elevated: bool, helper_registered: bool, daemon_available: bool, daemon_pid: Option<u32>) -> EngineRuntimeStatus {
@@ -503,6 +661,7 @@ impl ShaperRuntime {
             let procs = self.proc_table.clone();
             let flows = self.flow_table.clone();
             let dns_cache = self.dns_cache.clone();
+            let ledger = self.traffic_ledger.clone();
             let counters = self.counters.clone();
             if let Ok(jh) = std::thread::Builder::new()
                 .name("miopipe-packet-rx".to_owned())
@@ -517,6 +676,7 @@ impl ShaperRuntime {
                         procs,
                         flows,
                         dns_cache,
+                        ledger,
                         counters,
                     );
                 })
@@ -570,6 +730,9 @@ impl ShaperRuntime {
                 *self.net_handle.lock().unwrap() = None;
             }
             *self.flow_handle.lock().unwrap() = None;
+        }
+        if let Ok(mut g) = self.traffic_ledger.lock() {
+            g.clear();
         }
     }
 }
@@ -676,6 +839,7 @@ fn run_packet_rx_loop(
     procs: Arc<RwLock<ProcessTable>>,
     flows: Arc<RwLock<FlowTable>>,
     dns_cache: Arc<RwLock<DomainIpCache>>,
+    traffic_ledger: Arc<Mutex<TrafficLedger>>,
     counters: Arc<RuntimeCounters>,
 ) {
     let mut buf = vec![0u8; WINDIVERT_MTU_MAX];
@@ -717,13 +881,6 @@ fn run_packet_rx_loop(
             }
         }
 
-        // Fast zero-overhead bypass if engine stopped / global bypass / no active rules
-        if !pol.has_shaping_rules(now_ms) {
-            counters.packets_passed.fetch_add(1, AtomicOrd::Relaxed);
-            let _ = net_rx.send(raw, &addr);
-            continue;
-        }
-
         let fk = parsed.flow_key();
         let mut pid_opt = flows.read().ok().and_then(|f| f.lookup(&fk));
         if pid_opt.is_none() && now.duration_since(last_reseed) >= Duration::from_millis(250) {
@@ -734,6 +891,20 @@ fn run_packet_rx_loop(
 
         // Mandatory self-PID exemption so GUI <-> Daemon loopback or probes are never touched
         if pid_opt == Some(self_pid) {
+            counters.packets_passed.fetch_add(1, AtomicOrd::Relaxed);
+            let _ = net_rx.send(raw, &addr);
+            continue;
+        }
+
+        // Accumulate live per-PID & per-5-tuple telemetry regardless of whether shaping rules apply
+        if let Some(pid) = pid_opt {
+            if let Ok(mut ledger) = traffic_ledger.lock() {
+                ledger.record(pid, fk, raw.len() as u64, outbound, now);
+            }
+        }
+
+        // Fast bypass if engine stopped / global bypass / no active rules
+        if !pol.has_shaping_rules(now_ms) {
             counters.packets_passed.fetch_add(1, AtomicOrd::Relaxed);
             let _ = net_rx.send(raw, &addr);
             continue;
@@ -882,12 +1053,14 @@ fn seed_process_table(proc_table: &Arc<RwLock<ProcessTable>>) {
 
 #[cfg(windows)]
 fn seed_iphelper_flows(flow_table: &Arc<RwLock<FlowTable>>) {
+    use std::net::Ipv6Addr;
     use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCPTABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
-        TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        MIB_UDP6TABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+        UDP_TABLE_OWNER_PID,
     };
-    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
     let mut items: Vec<(FlowKey, u32)> = Vec::with_capacity(256);
 
@@ -935,6 +1108,47 @@ fn seed_iphelper_flows(flow_table: &Arc<RwLock<FlowTable>>) {
             }
         }
 
+        // TCPv6 active table
+        let mut sz6 = 0u32;
+        let r6 = GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut sz6,
+            0,
+            AF_INET6 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+        if (r6 == ERROR_INSUFFICIENT_BUFFER || r6 == NO_ERROR) && sz6 > 0 {
+            let mut buf = vec![0u8; sz6 as usize];
+            if GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut sz6,
+                0,
+                AF_INET6 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            ) == NO_ERROR
+            {
+                let tbl = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+                let rows = std::slice::from_raw_parts(tbl.table.as_ptr(), tbl.dwNumEntries as usize);
+                for row in rows {
+                    if row.ucRemoteAddr == [0u8; 16] {
+                        continue;
+                    }
+                    items.push((
+                        FlowKey {
+                            proto: 6,
+                            local_ip: IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr)),
+                            local_port: u16::from_be(row.dwLocalPort as u16),
+                            remote_ip: IpAddr::V6(Ipv6Addr::from(row.ucRemoteAddr)),
+                            remote_port: u16::from_be(row.dwRemotePort as u16),
+                        },
+                        row.dwOwningPid,
+                    ));
+                }
+            }
+        }
+
         // UDPv4 bound sockets (wildcard remote 0.0.0.0:0 -> stored in port_fallback!)
         let mut usz = 0u32;
         let u1 = GetExtendedUdpTable(
@@ -966,6 +1180,44 @@ fn seed_iphelper_flows(flow_table: &Arc<RwLock<FlowTable>>) {
                             local_ip: IpAddr::V4(Ipv4Addr::new(la, lb, lc, ld)),
                             local_port: u16::from_be(row.dwLocalPort as u16),
                             remote_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                            remote_port: 0,
+                        },
+                        row.dwOwningPid,
+                    ));
+                }
+            }
+        }
+
+        // UDPv6 bound sockets (QUIC/HTTP3 over IPv6 -> stored in port_fallback!)
+        let mut usz6 = 0u32;
+        let u6 = GetExtendedUdpTable(
+            std::ptr::null_mut(),
+            &mut usz6,
+            0,
+            AF_INET6 as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        );
+        if (u6 == ERROR_INSUFFICIENT_BUFFER || u6 == NO_ERROR) && usz6 > 0 {
+            let mut buf = vec![0u8; usz6 as usize];
+            if GetExtendedUdpTable(
+                buf.as_mut_ptr().cast(),
+                &mut usz6,
+                0,
+                AF_INET6 as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            ) == NO_ERROR
+            {
+                let tbl = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
+                let rows = std::slice::from_raw_parts(tbl.table.as_ptr(), tbl.dwNumEntries as usize);
+                for row in rows {
+                    items.push((
+                        FlowKey {
+                            proto: 17,
+                            local_ip: IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr)),
+                            local_port: u16::from_be(row.dwLocalPort as u16),
+                            remote_ip: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
                             remote_port: 0,
                         },
                         row.dwOwningPid,
@@ -1008,5 +1260,36 @@ mod tests {
         // Expired after 10s TTL
         tbl.update_snapshot(vec![(100, 1, "pwsh.exe".to_owned(), r"C:\pwsh.exe".to_owned())], t0 + Duration::from_secs(13));
         assert!(tbl.get(200).is_none());
+    }
+
+    #[test]
+    fn traffic_ledger_tracks_rates_domains_and_evicts_idle_flows() {
+        let mut ledger = TrafficLedger::default();
+        let dns = RwLock::new(DomainIpCache::default());
+        let t0 = Instant::now();
+        let fk = FlowKey {
+            proto: 17,
+            local_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            local_port: 55123,
+            remote_ip: IpAddr::V4(Ipv4Addr::new(104, 16, 10, 1)),
+            remote_port: 443,
+        };
+
+        ledger.record(4242, fk, 1_000_000, false, t0);
+        let s1 = ledger.snapshot_rates(&dns, t0);
+        assert_eq!(s1.pids.len(), 1);
+        assert_eq!(s1.pids[0].down_bps, 0.0); // First sample sets delta baseline
+
+        ledger.record(4242, fk, 2_000_000, false, t0 + Duration::from_secs(1));
+        ledger.record(4242, fk, 500_000, true, t0 + Duration::from_secs(1));
+        let s2 = ledger.snapshot_rates(&dns, t0 + Duration::from_secs(1));
+        assert!((s2.pids[0].down_bps - 2_000_000.0).abs() < 10_000.0);
+        assert!((s2.pids[0].up_bps - 500_000.0).abs() < 10_000.0);
+        assert_eq!(s2.flows.len(), 1);
+        assert_eq!(s2.flows[0].proto, "UDP");
+
+        // Stale flow (>15s idle) is evicted cleanly
+        let s3 = ledger.snapshot_rates(&dns, t0 + Duration::from_secs(20));
+        assert!(s3.flows.is_empty());
     }
 }

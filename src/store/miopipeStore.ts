@@ -1500,7 +1500,12 @@ export function startSimulationLoop(): () => void {
         systemLiveUpBps.set(upBps);
 
         const src = sample.perAppSpeedSource;
-        if (src === "etw" || src === "needs_elevation" || src === "unsupported") {
+        if (
+          src === "windivert" ||
+          src === "etw" ||
+          src === "needs_elevation" ||
+          src === "unsupported"
+        ) {
           perAppSpeedSource.set(src);
         }
 
@@ -1512,19 +1517,19 @@ export function startSimulationLoop(): () => void {
               exePath: c.exePath,
               pid: c.pid,
               parentAppName: c.parentAppName ?? null,
-              protocol: "TCP",
+              protocol: c.protocol === "UDP" ? "UDP" : c.protocol === "ICMP" ? "ICMP" : "TCP",
               localAddr: c.localAddr,
               localPort: c.localPort,
               remoteAddr: c.remoteAddr,
               remotePort: c.remotePort,
-              remoteDomain: null,
+              remoteDomain: c.remoteDomain ?? null,
               isLan: c.isLan,
               isDns: false,
               direction: "outbound",
               demandDownBps: 0,
               demandUpBps: 0,
-              liveDownBps: 0,
-              liveUpBps: 0,
+              liveDownBps: Math.max(0, Math.round(c.liveDownBps ?? 0)),
+              liveUpBps: Math.max(0, Math.round(c.liveUpBps ?? 0)),
               injectedDelayedPkts: 0,
               injectedLostPkts: 0,
             })),

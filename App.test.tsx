@@ -145,6 +145,9 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
   await app.waitFor("下载速率");
   await app.waitFor("上传速率");
   await app.waitFor("连接数");
+  // Clicking column header text itself sorts without needing the tiny chevron
+  await app.press("控流策略");
+  await app.press("下载速率");
   await app.waitFor("暂停列表");
   await app.press("暂停列表");
   await app.waitFor("恢复刷新");
