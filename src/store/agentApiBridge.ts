@@ -524,7 +524,7 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
       }
       pushToast({
         title: "AI 已更新全局引擎状态",
-        description: `${engineRunning() ? "运行中" : "已停止"} · ${globalBypass() ? "全局直通" : "控流生效"}`,
+        description: `${engineRunning() ? "运行中" : "已停止"} · ${globalBypass() ? "控流已暂停" : "控流生效"}`,
         tone: "info",
       });
       return {

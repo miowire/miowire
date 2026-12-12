@@ -1027,9 +1027,9 @@ export function evaluateConnectionsTraceBatch(
   if (!engineRunning || globalBypass) {
     const shared = makeExemptResult(
       "failsafe",
-      globalBypass ? "全局紧急直通已开启" : "引擎已暂停",
-      "当前全部流量直通放行，仅维持实时连接与速率观测。",
-      globalBypass ? "全局直通" : "未启动",
+      globalBypass ? "已暂停控流" : "引擎已暂停",
+      "当前全部控流与弱网已暂停，仅维持实时连接与速率观测。",
+      globalBypass ? "已暂停" : "未启动",
     );
     for (const conn of conns) {
       resultMap.set(conn.id, shared);
@@ -1191,9 +1191,9 @@ export function evaluateConnectionTrace(
   if (!engineRunning || globalBypass) {
     return makeExemptResult(
       "failsafe",
-      globalBypass ? "全局紧急直通已开启" : "引擎已暂停",
-      "当前全部流量直通放行，仅维持实时连接与速率观测。",
-      globalBypass ? "全局直通" : "未启动",
+      globalBypass ? "已暂停控流" : "引擎已暂停",
+      "当前全部控流与弱网已暂停，仅维持实时连接与速率观测。",
+      globalBypass ? "已暂停" : "未启动",
     );
   }
 

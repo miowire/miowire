@@ -44,7 +44,6 @@ import {
   setItemCountdown,
   systemLiveDownBps,
   systemLiveUpBps,
-  toggleGlobalBypass,
   updateAppRule,
   updateFilterRule,
   updatePipeGroup,
@@ -234,17 +233,6 @@ export function OverviewPage() {
                 checked={preferences().bypassDns}
                 accessibilityLabel="豁免 DNS"
                 onChange={(checked) => updatePreferences({ bypassDns: checked })}
-              />
-            </View>
-
-            <View class="flex-row items-center justify-between gap-2 pt-2.5 pb-0.5 border-t border-black/[0.05] dark:border-white/[0.06]">
-              <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
-                {t("overviewGlobalBypassTitle")}
-              </Text>
-              <UiSwitch
-                checked={globalBypass()}
-                accessibilityLabel="全局直通开关"
-                onChange={() => toggleGlobalBypass()}
               />
             </View>
           </View>

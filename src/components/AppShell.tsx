@@ -398,7 +398,7 @@ export function AppShell() {
                 role="button"
                 accessible
                 accessibilityLabel={
-                  !engineRunning() ? "启动驱动" : globalBypass() ? "恢复控流" : "全部直通"
+                  !engineRunning() ? "启动驱动" : globalBypass() ? "恢复控流" : "暂停控流"
                 }
                 onPress={() => {
                   if (!engineRunning()) toggleEngine();
@@ -416,7 +416,7 @@ export function AppShell() {
               >
                 <View style={toggleGlyphMotion.style}>
                   <Icon
-                    name={!engineRunning() ? "play" : "zap"}
+                    name={!engineRunning() || globalBypass() ? "play" : "pause"}
                     size={11.5}
                     color={
                       !engineRunning()

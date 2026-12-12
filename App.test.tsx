@@ -12,12 +12,13 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
   await app.waitFor("下载速率 (↓)");
   await app.waitFor("上传速率 (↑)");
   await app.waitFor("豁免本机回环 (127.0.0.1)");
+  expect(app.texts()).not.toContain("全局直通开关");
   await app.press("label:豁免本机回环");
   await app.press("label:豁免本机回环");
   expect(app.texts()).toContain("控流生效中");
 
-  await app.press("label:全部直通");
-  await app.waitFor("全局直通中");
+  await app.press("label:暂停控流");
+  await app.waitFor("控流已暂停");
   await app.press("label:恢复控流");
   await app.waitFor("控流生效中");
 

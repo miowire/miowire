@@ -577,6 +577,7 @@ export function ConnectionsPage() {
       if (
         evalRes.effectiveLabel !== "直通" &&
         evalRes.effectiveLabel !== "全局直通" &&
+        evalRes.effectiveLabel !== "已暂停" &&
         evalRes.effectiveLabel !== "未启动"
       ) {
         return "primary";

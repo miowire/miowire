@@ -654,7 +654,7 @@ export function toggleGlobalBypass(): void {
   globalBypass.set(next);
   if (next) {
     globalExpiresAt.set(null);
-    pushToast({ title: "已一键直通全部管道 (Ctrl+Shift+P)", description: "仅保持实时监测，不施加任何限速或弱网", tone: "warning" });
+    pushToast({ title: "已暂停全部控流 (Ctrl+Shift+P)", description: "仅保持实时监测，不施加任何限速或弱网", tone: "warning" });
   } else {
     pushToast({ title: "已恢复管道控流", tone: "success" });
   }
@@ -1314,7 +1314,7 @@ function processExpiriesAndUptime(tickUiClock: boolean): void {
     if (gExp && now >= gExp) {
       globalExpiresAt.set(null);
       globalBypass.set(true);
-      pushToast({ title: "全局临时控流倒计时已结束", description: "已自动切回直通模式", tone: "info" });
+      pushToast({ title: "定时控流已结束", description: "已自动暂停全部限速与弱网", tone: "info" });
     }
 
     if (pipes().some((p) => p.expiresAt !== null && now >= p.expiresAt)) {
