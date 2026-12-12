@@ -38,13 +38,16 @@ import {
   agentApiStatus,
   copyAgentBaseUrl,
   copyAgentSkillMarkdown,
-  installAgentSkill,
+  installAgentSkillTarget,
+  installAgentSkillToCustomDir,
+  openAgentSkillDir,
   refreshAgentApiStatus,
   setAgentApiEnabled,
-  uninstallAgentSkill,
+  uninstallAgentSkillTarget,
 } from "../store/agentApiBridge";
 import { ApiHistoryDialog } from "../components/ApiHistoryDialog";
 import { t } from "../i18n";
+import type { SkillTargetStatus } from "miopipe-native";
 import type { LanguageCode, RuleConflictMode, ThemeAppearance, WindowBackdrop } from "../types/miopipe";
 
 type SettingsCategory = "general" | "engine" | "ai" | "data";
@@ -56,8 +59,8 @@ export function SettingsPage() {
   const drv = () => driverStatus();
   const activeSection = settingsActiveSection;
   const historyOpen = signal(false);
-  const skillBadge = (): { label: string; tone: "success" | "warning" | "neutral" } => {
-    switch (apiStatus().skillState) {
+  const targetBadge = (target: SkillTargetStatus): { label: string; tone: "success" | "warning" | "neutral" } => {
+    switch (target.state) {
       case "current":
         return { label: t("settingsSkillCurrent"), tone: "success" };
       case "outdated":
@@ -68,18 +71,50 @@ export function SettingsPage() {
         return { label: t("settingsSkillNotInstalled"), tone: "neutral" };
     }
   };
-  const skillStatusMessage = (): string => {
-    switch (apiStatus().skillState) {
-      case "current":
-        return t("settingsSkillMsgCurrent");
-      case "outdated":
-        return t("settingsSkillMsgOutdated");
-      case "unmanaged":
-        return t("settingsSkillMsgUnmanaged");
+  const targetDisplayName = (target: SkillTargetStatus): string => {
+    switch (target.id) {
+      case "agents":
+        return t("settingsSkillTargetAgents");
+      case "claude":
+        return t("settingsSkillTargetClaude");
+      case "codex":
+        return t("settingsSkillTargetCodex");
+      case "cursor":
+        return t("settingsSkillTargetCursor");
+      case "windsurf":
+        return t("settingsSkillTargetWindsurf");
+      case "gemini":
+        return t("settingsSkillTargetGemini");
       default:
-        return t("settingsSkillMsgNotInstalled");
+        return target.label;
     }
   };
+  const targetInstallLabel = (target: SkillTargetStatus): string => {
+    if (target.current) return t("settingsSkillUpToDateAction");
+    if (target.state === "outdated") return t("settingsSkillUpdateAction");
+    return t("settingsSkillInstallAction");
+  };
+  const primarySkillTarget = (): SkillTargetStatus => {
+    const st = apiStatus();
+    return (
+      st.skillTargets.find((item) => item.recommended || item.id === "agents") ?? {
+        id: "agents",
+        label: "Universal Agents (~/.agents)",
+        recommended: true,
+        detected: st.skillInstalled,
+        installed: st.skillInstalled,
+        current: st.skillCurrent,
+        managed: st.skillManaged,
+        state: st.skillState,
+        message: st.skillMessage,
+        displayPath: "~/.agents/skills/miopipe",
+        dir: st.skillDir,
+        file: st.skillPath,
+      }
+    );
+  };
+  const otherSkillTargets = (): SkillTargetStatus[] =>
+    apiStatus().skillTargets.filter((item) => !item.recommended && item.id !== "agents");
 
   return (
     <View class="flex-1 min-h-0 flex-col">
@@ -211,155 +246,286 @@ export function SettingsPage() {
       </AppleCard>
       )}
 
-      {/* Section 2: AI Agent Local HTTP API + Dynamic Discovery + Thin Skill */}
-      {activeSection() === "ai" && (
-      <AppleCard
-        title={t("settingsAiTitle")}
-        icon="zap"
-        iconColor={dark() ? "#0A84FF" : "#007AFF"}
-        right={
-          <UiBadge
-            label={
-              apiStatus().running
-                ? t("settingsAiRunningBadge", { port: apiStatus().boundPort })
-                : t("settingsAiStoppedBadge")
-            }
-            tone={apiStatus().running ? "success" : "neutral"}
-          />
-        }
-      >
-        <View class="flex-col gap-3">
-          <View class="flex-row items-center justify-between gap-4">
-            <View class="min-w-0 flex-1 flex-col gap-0.5">
-              <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
-                {t("settingsAiEnableTitle")}
-              </Text>
-              <Text
-                style={TABULAR_NUMS_STYLE}
-                class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D] truncate"
-              >
-                {apiStatus().running
-                  ? t("settingsAiRunningAddr", {
-                      baseUrl: apiStatus().baseUrl,
-                      inst: apiStatus().instanceId.slice(0, 8),
-                    })
-                  : t("settingsAiPortRange", { range: apiStatus().portRange })}
-              </Text>
-            </View>
-            <UiSwitch
-              checked={apiStatus().enabled}
-              accessibilityLabel="启用本地 AI API"
-              onChange={(enabled) => {
-                setAgentApiEnabled(enabled);
-              }}
-            />
-          </View>
+      {/* Section 2: AI Agent Local HTTP API + Multi-Client Thin Skill Installer */}
+      {activeSection() === "ai" && (() => {
+        const primary = primarySkillTarget();
+        const primaryBadge = targetBadge(primary);
+        const primaryName = targetDisplayName(primary);
+        const secondaryTargets = otherSkillTargets();
 
-          {Boolean(apiStatus().lastError) && (
-            <View class="rounded-[9px] bg-[#FF3B30]/10 border border-[#FF3B30]/25 px-3 py-2">
-              <Text class="text-[11.5px] text-[#FF3B30] dark:text-[#FF453A]">
-                {apiStatus().lastError}
-              </Text>
-            </View>
-          )}
-
-          <View class="flex-row items-center justify-end gap-2 pt-2 border-t border-black/[0.05] dark:border-white/[0.06]">
-            <UiButton
-                size="sm"
-                variant="secondary"
-                icon="clock"
-                label={
-                  apiStatus().historyCount > 0
-                    ? t("settingsAiViewHistoryCount", { count: apiStatus().historyCount })
-                    : t("settingsAiViewHistory")
-                }
-                accessibilityLabel="查看 API 请求历史"
-                onPress={() => {
-                  historyOpen.set(true);
-                }}
-              />
-              <UiButton
-                size="sm"
-                variant="secondary"
-                icon="copy"
-                label={t("settingsAiCopyUrl")}
-                accessibilityLabel="复制 API 地址"
-                onPress={() => {
-                  void copyAgentBaseUrl();
-                }}
-              />
-          </View>
-
-          <View class="rounded-[11px] bg-black/[0.025] dark:bg-white/[0.04] border border-black/[0.05] dark:border-white/[0.07] p-3 flex-col gap-2">
-            <View class="flex-row items-center justify-between gap-3">
-              <View class="min-w-0 flex-1 flex-col gap-0.5">
-                <View class="flex-row items-center gap-1.5">
-                  <Text class="text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
-                    {t("settingsSkillHeader")}
-                  </Text>
-                  <UiBadge label={skillBadge().label} tone={skillBadge().tone} />
-                </View>
-                <Text
-                  style={TABULAR_NUMS_STYLE}
-                  class="text-[11px] text-[#5C5C62] dark:text-[#8E8E93] truncate"
-                >
-                  {apiStatus().skillDir}
-                </Text>
-              </View>
-              <View class="flex-row items-center gap-1.5 shrink-0">
-                <UiButton
-                  size="sm"
-                  variant="primary"
-                  icon={apiStatus().skillCurrent ? "check" : undefined}
-                  label={t("settingsSkillInstallBtn")}
-                  accessibilityLabel="安装或更新 Skill"
-                  onPress={() => {
-                    installAgentSkill();
-                  }}
+        return (
+          <View class="flex-col gap-3">
+            <AppleCard
+              title={t("settingsAiTitle")}
+              icon="zap"
+              iconColor={dark() ? "#0A84FF" : "#007AFF"}
+              right={
+                <UiBadge
+                  label={
+                    apiStatus().running
+                      ? t("settingsAiRunningBadge", { port: apiStatus().boundPort })
+                      : t("settingsAiStoppedBadge")
+                  }
+                  tone={apiStatus().running ? "success" : "neutral"}
                 />
-                <UiButton
-                  size="sm"
-                  variant="secondary"
-                  icon="copy"
-                  label={t("settingsSkillCopyMdBtn")}
-                  accessibilityLabel="复制 SKILL.md"
-                  onPress={() => {
-                    void copyAgentSkillMarkdown();
-                  }}
-                />
-                <UiButton
-                  size="sm"
-                  variant="secondary"
-                  icon="rotateCcw"
-                  label={t("settingsSkillRedetectBtn")}
-                  accessibilityLabel="重新检测 Skill"
-                  onPress={() => {
-                    refreshAgentApiStatus();
-                  }}
-                />
-                {apiStatus().skillInstalled && apiStatus().skillManaged && (
-                  <UiButton
-                    size="sm"
-                    variant="destructive"
-                    icon="trash"
-                    label={t("settingsSkillUninstallBtn")}
-                    accessibilityLabel="卸载 Skill"
-                    onPress={async () => {
-                      const ok = await confirmDestructiveAction({
-                        title: t("settingsSkillUninstallTitle"),
-                        description: t("settingsSkillUninstallDesc"),
-                        confirmLabel: t("settingsSkillUninstallBtn"),
-                      });
-                      if (ok) uninstallAgentSkill();
+              }
+            >
+              <View class="flex-col gap-3">
+                <View class="flex-row items-center justify-between gap-4">
+                  <View class="min-w-0 flex-1 flex-col gap-0.5">
+                    <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+                      {t("settingsAiEnableTitle")}
+                    </Text>
+                    <Text
+                      style={TABULAR_NUMS_STYLE}
+                      class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D] truncate"
+                    >
+                      {apiStatus().running
+                        ? t("settingsAiRunningAddr", {
+                            baseUrl: apiStatus().baseUrl,
+                            inst: apiStatus().instanceId.slice(0, 8),
+                          })
+                        : t("settingsAiPortRange", { range: apiStatus().portRange })}
+                    </Text>
+                  </View>
+                  <UiSwitch
+                    checked={apiStatus().enabled}
+                    accessibilityLabel="启用本地 AI API"
+                    onChange={(enabled) => {
+                      setAgentApiEnabled(enabled);
                     }}
                   />
+                </View>
+
+                {Boolean(apiStatus().lastError) && (
+                  <View class="rounded-[9px] bg-[#FF3B30]/10 border border-[#FF3B30]/25 px-3 py-2">
+                    <Text class="text-[11.5px] text-[#FF3B30] dark:text-[#FF453A]">
+                      {apiStatus().lastError}
+                    </Text>
+                  </View>
                 )}
+
+                <View class="flex-row items-center justify-end gap-2 pt-2 border-t border-black/[0.05] dark:border-white/[0.06]">
+                  <UiButton
+                    size="sm"
+                    variant="secondary"
+                    icon="clock"
+                    label={
+                      apiStatus().historyCount > 0
+                        ? t("settingsAiViewHistoryCount", { count: apiStatus().historyCount })
+                        : t("settingsAiViewHistory")
+                    }
+                    accessibilityLabel="查看 API 请求历史"
+                    onPress={() => {
+                      historyOpen.set(true);
+                    }}
+                  />
+                  <UiButton
+                    size="sm"
+                    variant="secondary"
+                    icon="copy"
+                    label={t("settingsAiCopyUrl")}
+                    accessibilityLabel="复制 API 地址"
+                    onPress={() => {
+                      void copyAgentBaseUrl();
+                    }}
+                  />
+                </View>
               </View>
-            </View>
+            </AppleCard>
+
+            <AppleCard
+              title={t("settingsSkillHeader")}
+              icon="code"
+              iconColor={dark() ? "#0A84FF" : "#007AFF"}
+              right={
+                <View class="flex-row items-center gap-1.5 shrink-0">
+                  <UiButton
+                    size="sm"
+                    variant="secondary"
+                    icon="folder"
+                    label={t("settingsSkillCustomDirBtn")}
+                    accessibilityLabel="安装 Skill 到自定义目录"
+                    onPress={() => {
+                      void installAgentSkillToCustomDir();
+                    }}
+                  />
+                  <UiButton
+                    size="sm"
+                    variant="secondary"
+                    icon="copy"
+                    label={t("settingsSkillCopyMdBtn")}
+                    accessibilityLabel="复制 SKILL.md"
+                    onPress={() => {
+                      void copyAgentSkillMarkdown();
+                    }}
+                  />
+                  <UiButton
+                    size="sm"
+                    variant="secondary"
+                    icon="rotateCcw"
+                    label={t("settingsSkillRedetectBtn")}
+                    accessibilityLabel="重新检测 Skill"
+                    onPress={() => {
+                      refreshAgentApiStatus();
+                    }}
+                  />
+                </View>
+              }
+            >
+              <View class="flex-col gap-3">
+                {/* Primary Recommended Target: Universal ~/.agents */}
+                <View class="rounded-[11px] bg-[#007AFF]/[0.05] dark:bg-[#0A84FF]/[0.09] border border-[#007AFF]/22 p-3 flex-row items-center justify-between gap-3 flex-wrap">
+                  <View class="min-w-[200px] flex-1 flex-col gap-1">
+                    <View class="flex-row items-center gap-1.5 flex-wrap">
+                      <Text class="text-[13px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+                        {primaryName}
+                      </Text>
+                      <UiBadge label={t("settingsSkillRecommended")} tone="primary" />
+                      <UiBadge label={primaryBadge.label} tone={primaryBadge.tone} />
+                    </View>
+                    <Text
+                      style={TABULAR_NUMS_STYLE}
+                      class="text-[11px] text-[#5C5C62] dark:text-[#AEAEB2] truncate"
+                    >
+                      {primary.dir}
+                    </Text>
+                  </View>
+
+                  <View class="flex-row items-center gap-1.5 shrink-0">
+                    <UiButton
+                      size="sm"
+                      variant="primary"
+                      icon={primary.current ? "check" : undefined}
+                      disabled={primary.current}
+                      label={targetInstallLabel(primary)}
+                      accessibilityLabel="安装或更新 Skill"
+                      onPress={() => {
+                        installAgentSkillTarget(primary.id, primaryName);
+                      }}
+                    />
+                    {primary.installed && (
+                      <UiButton
+                        size="sm"
+                        variant="secondary"
+                        icon="folder"
+                        label={t("settingsSkillOpenDirBtn")}
+                        accessibilityLabel="打开 Skill 目录"
+                        onPress={() => {
+                          openAgentSkillDir(primary.dir);
+                        }}
+                      />
+                    )}
+                    {primary.installed && primary.managed && (
+                      <UiButton
+                        size="sm"
+                        variant="destructive"
+                        icon="trash"
+                        label={t("settingsSkillUninstallBtn")}
+                        accessibilityLabel="卸载 Skill"
+                        onPress={async () => {
+                          const ok = await confirmDestructiveAction({
+                            title: t("settingsSkillUninstallTitle"),
+                            description: t("settingsSkillUninstallTargetDesc", {
+                              path: primary.displayPath,
+                            }),
+                            confirmLabel: t("settingsSkillUninstallBtn"),
+                          });
+                          if (ok) uninstallAgentSkillTarget(primary.id, primaryName);
+                        }}
+                      />
+                    )}
+                  </View>
+                </View>
+
+                {/* Other AI Clients */}
+                <View class="flex-col gap-1.5">
+                  <Text class="text-[11.5px] font-semibold text-[#5C5C62] dark:text-[#8E8E93] px-0.5">
+                    {t("settingsSkillOtherClientsLabel")}
+                  </Text>
+                  <View class="rounded-[11px] bg-black/[0.025] dark:bg-white/[0.04] border border-black/[0.05] dark:border-white/[0.07] px-3">
+                    {secondaryTargets.map((target, idx) => {
+                      const badge = targetBadge(target);
+                      const name = targetDisplayName(target);
+                      return (
+                        <View
+                          class={`flex-row items-center justify-between gap-3 py-2.5 ${
+                            idx > 0 ? "border-t border-black/[0.05] dark:border-white/[0.06]" : ""
+                          }`}
+                        >
+                          <View class="min-w-0 flex-1 flex-col gap-0.5">
+                            <View class="flex-row items-center gap-1.5 flex-wrap">
+                              <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+                                {name}
+                              </Text>
+                              {target.detected && (
+                                <UiBadge label={t("settingsSkillDetected")} tone="neutral" />
+                              )}
+                              {(target.installed || target.state === "unmanaged") && (
+                                <UiBadge label={badge.label} tone={badge.tone} />
+                              )}
+                            </View>
+                            <Text
+                              style={TABULAR_NUMS_STYLE}
+                              class="text-[11px] text-[#5C5C62] dark:text-[#8E8E93] truncate"
+                            >
+                              {target.displayPath}
+                            </Text>
+                          </View>
+
+                          <View class="flex-row items-center gap-1.5 shrink-0">
+                            <UiButton
+                              size="sm"
+                              variant={target.state === "outdated" ? "primary" : "secondary"}
+                              icon={target.current ? "check" : undefined}
+                              disabled={target.current}
+                              label={targetInstallLabel(target)}
+                              accessibilityLabel={`安装或更新 ${name} Skill`}
+                              onPress={() => {
+                                installAgentSkillTarget(target.id, name);
+                              }}
+                            />
+                            {target.installed && (
+                              <UiButton
+                                size="sm"
+                                variant="ghost"
+                                icon="folder"
+                                accessibilityLabel={`打开 ${name} Skill 目录`}
+                                onPress={() => {
+                                  openAgentSkillDir(target.dir);
+                                }}
+                              />
+                            )}
+                            {target.installed && target.managed && (
+                              <UiButton
+                                size="sm"
+                                variant="destructive"
+                                icon="trash"
+                                label={t("settingsSkillUninstallBtn")}
+                                accessibilityLabel={`卸载 ${name} Skill`}
+                                onPress={async () => {
+                                  const ok = await confirmDestructiveAction({
+                                    title: t("settingsSkillUninstallTitle"),
+                                    description: t("settingsSkillUninstallTargetDesc", {
+                                      path: target.displayPath,
+                                    }),
+                                    confirmLabel: t("settingsSkillUninstallBtn"),
+                                  });
+                                  if (ok) uninstallAgentSkillTarget(target.id, name);
+                                }}
+                              />
+                            )}
+                          </View>
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
+              </View>
+            </AppleCard>
           </View>
-        </View>
-      </AppleCard>
-      )}
+        );
+      })()}
 
       {/* Section 3: Privilege & WinDivert 2.2 Driver */}
       {activeSection() === "engine" && (

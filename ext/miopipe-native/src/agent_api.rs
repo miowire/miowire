@@ -41,6 +41,35 @@ const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
 // Exported NSH Structs & Module API
 // ============================================================================
 
+/// Installation status of MioPipe AI Skill for a single AI client directory.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct SkillTargetStatus {
+    /// Target identifier (`"agents" | "claude" | "codex" | "cursor" | "windsurf" | "gemini"`).
+    pub id: String,
+    /// Display name of the AI client.
+    pub label: String,
+    /// Whether this target is the primary recommended universal directory (`~/.agents`).
+    pub recommended: bool,
+    /// Whether the client's root config directory exists on disk.
+    pub detected: bool,
+    /// Whether `SKILL.md` exists inside this target directory.
+    pub installed: bool,
+    /// Whether installed `SKILL.md` matches the built-in template byte-for-byte.
+    pub current: bool,
+    /// Whether `.miopipe-skill` confirms MioPipe manages this target.
+    pub managed: bool,
+    /// One of `"current" | "outdated" | "not_installed" | "unmanaged"`.
+    pub state: String,
+    /// Human-readable status text.
+    pub message: String,
+    /// Compact tilde-prefixed display path (e.g. `~/.agents/skills/miopipe`).
+    pub display_path: String,
+    /// Full filesystem directory holding `SKILL.md`.
+    pub dir: String,
+    /// Full filesystem path to `SKILL.md`.
+    pub file: String,
+}
+
 /// Current configuration, discovery state, Skill status, and history counters.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct AgentApiStatus {
@@ -56,20 +85,22 @@ pub struct AgentApiStatus {
     pub base_url: String,
     /// Unique per-process 16-char hex instance identifier for service discovery.
     pub instance_id: String,
-    /// Whether `SKILL.md` exists in the managed Skill directory.
+    /// Whether `SKILL.md` exists in the primary managed Skill directory (`~/.agents`).
     pub skill_installed: bool,
     /// Whether installed `SKILL.md` matches the built-in template byte-for-byte.
     pub skill_current: bool,
-    /// Whether the `.miopipe-skill` marker confirms MioPipe owns that directory.
+    /// Whether the `.miopipe-skill` marker confirms MioPipe owns the primary directory.
     pub skill_managed: bool,
     /// One of `"current" | "outdated" | "not_installed" | "unmanaged"`.
     pub skill_state: String,
     /// Human-readable Skill installation status description.
     pub skill_message: String,
-    /// Directory holding `SKILL.md` (`%USERPROFILE%\.agents\skills\miopipe`).
+    /// Directory holding primary `SKILL.md` (`%USERPROFILE%\.agents\skills\miopipe`).
     pub skill_dir: String,
-    /// Full filesystem path to `SKILL.md`.
+    /// Full filesystem path to primary `SKILL.md`.
     pub skill_path: String,
+    /// Status across all supported AI client Skill directories (`agents` first as primary).
+    pub skill_targets: Vec<SkillTargetStatus>,
     /// Current number of recorded HTTP API call history entries (max 100).
     pub history_count: u32,
     /// Monotonic counter incremented whenever history is added or cleared.
@@ -163,9 +194,29 @@ impl AgentApi {
         install_skill_internal()
     }
 
-    /// Removes managed `SKILL.md` and `.miopipe-skill` (refuses to delete unmanaged skills).
+    /// Removes managed `SKILL.md` and `.miopipe-skill` from `%USERPROFILE%\.agents\skills\miopipe`.
     pub fn uninstall_skill() -> AgentApiActionResult {
         uninstall_skill_internal()
+    }
+
+    /// Atomically installs/updates `SKILL.md` into the specified client target (`agents`, `claude`, `codex`, `cursor`, `windsurf`, `gemini`).
+    pub fn install_skill_target(target_id: String) -> AgentApiActionResult {
+        install_skill_target_internal(&target_id)
+    }
+
+    /// Uninstalls managed `SKILL.md` from the specified client target.
+    pub fn uninstall_skill_target(target_id: String) -> AgentApiActionResult {
+        uninstall_skill_target_internal(&target_id)
+    }
+
+    /// Atomically installs/updates `SKILL.md` into a custom directory (creates `<dir>/miopipe` unless already named `miopipe`).
+    pub fn install_skill_to_custom_dir(base_dir: String) -> AgentApiActionResult {
+        install_skill_to_custom_dir_internal(&base_dir)
+    }
+
+    /// Opens an existing Skill directory in the OS file manager.
+    pub fn open_skill_dir(dir_path: String) -> AgentApiActionResult {
+        open_skill_dir_internal(&dir_path)
     }
 
     /// Returns recorded API request history entries ordered newest first (max 100).
@@ -283,16 +334,141 @@ fn config_file_path() -> PathBuf {
     PathBuf::from("agent_api.json")
 }
 
-fn skill_dir_path() -> PathBuf {
+fn home_dir_path() -> Option<PathBuf> {
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         if !home.trim().is_empty() {
-            return PathBuf::from(home)
-                .join(".agents")
-                .join("skills")
-                .join("miopipe");
+            return Some(PathBuf::from(home));
         }
     }
-    PathBuf::from(".agents").join("skills").join("miopipe")
+    None
+}
+
+struct SkillTargetSpec {
+    id: &'static str,
+    label: &'static str,
+    recommended: bool,
+    detect_rel: &'static [&'static str],
+    skill_rel: &'static [&'static str],
+    display_path: &'static str,
+}
+
+fn skill_target_specs() -> &'static [SkillTargetSpec] {
+    &[
+        SkillTargetSpec {
+            id: "agents",
+            label: "Universal Agents (~/.agents)",
+            recommended: true,
+            detect_rel: &[".agents"],
+            skill_rel: &[".agents", "skills", "miopipe"],
+            display_path: "~/.agents/skills/miopipe",
+        },
+        SkillTargetSpec {
+            id: "claude",
+            label: "Claude Code",
+            recommended: false,
+            detect_rel: &[".claude"],
+            skill_rel: &[".claude", "skills", "miopipe"],
+            display_path: "~/.claude/skills/miopipe",
+        },
+        SkillTargetSpec {
+            id: "codex",
+            label: "OpenAI Codex",
+            recommended: false,
+            detect_rel: &[".codex"],
+            skill_rel: &[".codex", "skills", "miopipe"],
+            display_path: "~/.codex/skills/miopipe",
+        },
+        SkillTargetSpec {
+            id: "cursor",
+            label: "Cursor",
+            recommended: false,
+            detect_rel: &[".cursor"],
+            skill_rel: &[".cursor", "skills", "miopipe"],
+            display_path: "~/.cursor/skills/miopipe",
+        },
+        SkillTargetSpec {
+            id: "windsurf",
+            label: "Windsurf",
+            recommended: false,
+            detect_rel: &[".codeium", "windsurf"],
+            skill_rel: &[".codeium", "windsurf", "skills", "miopipe"],
+            display_path: "~/.codeium/windsurf/skills/miopipe",
+        },
+        SkillTargetSpec {
+            id: "gemini",
+            label: "Gemini CLI / Antigravity",
+            recommended: false,
+            detect_rel: &[".gemini"],
+            skill_rel: &[".gemini", "skills", "miopipe"],
+            display_path: "~/.gemini/skills/miopipe",
+        },
+    ]
+}
+
+fn join_rel(base: &Path, parts: &[&str]) -> PathBuf {
+    let mut p = base.to_path_buf();
+    for seg in parts {
+        p.push(seg);
+    }
+    p
+}
+
+fn inspect_all_skill_targets(home_override: Option<&Path>) -> Vec<SkillTargetStatus> {
+    let base = home_override
+        .map(Path::to_path_buf)
+        .or_else(home_dir_path);
+
+    skill_target_specs()
+        .iter()
+        .map(|spec| {
+            let (detect_dir, dir) = match &base {
+                Some(h) => (join_rel(h, spec.detect_rel), join_rel(h, spec.skill_rel)),
+                None => (join_rel(Path::new("."), spec.detect_rel), join_rel(Path::new("."), spec.skill_rel)),
+            };
+            let detected = detect_dir.exists();
+            let insp = inspect_skill_at(&dir);
+            SkillTargetStatus {
+                id: spec.id.to_owned(),
+                label: spec.label.to_owned(),
+                recommended: spec.recommended,
+                detected,
+                installed: insp.installed,
+                current: insp.current,
+                managed: insp.managed,
+                state: insp.state.to_owned(),
+                message: insp.message,
+                display_path: spec.display_path.to_owned(),
+                dir: insp.dir.to_string_lossy().into_owned(),
+                file: insp.file.to_string_lossy().into_owned(),
+            }
+        })
+        .collect()
+}
+
+fn resolve_target_dir_by_id(target_id: &str, home_override: Option<&Path>) -> Result<(&'static SkillTargetSpec, PathBuf), String> {
+    let spec = skill_target_specs()
+        .iter()
+        .find(|s| s.id == target_id)
+        .ok_or_else(|| format!("未知 Skill 目标: {target_id}"))?;
+    let base = home_override
+        .map(Path::to_path_buf)
+        .or_else(home_dir_path)
+        .unwrap_or_else(|| PathBuf::from("."));
+    Ok((spec, join_rel(&base, spec.skill_rel)))
+}
+
+fn resolve_custom_skill_dir(base_dir: &str) -> Result<PathBuf, String> {
+    let trimmed = base_dir.trim();
+    if trimmed.is_empty() {
+        return Err("自定义安装目录不能为空".to_owned());
+    }
+    let raw = PathBuf::from(trimmed);
+    let already_miopipe = raw
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|name| name.eq_ignore_ascii_case("miopipe"))
+        .unwrap_or(false);
+    Ok(if already_miopipe { raw } else { raw.join("miopipe") })
 }
 
 fn load_persisted_config() -> PersistedConfig {
@@ -595,8 +771,8 @@ fn build_status(st: &AgentState) -> AgentApiStatus {
     } else {
         format!("http://127.0.0.1:{PORT_RANGE_START}")
     };
-    let skill_dir = skill_dir_path();
-    let skill = inspect_skill_at(&skill_dir);
+    let skill_targets = inspect_all_skill_targets(None);
+    let primary = &skill_targets[0];
     let (history_count, history_seq) = history_counts();
 
     AgentApiStatus {
@@ -606,13 +782,14 @@ fn build_status(st: &AgentState) -> AgentApiStatus {
         port_range: active_port_range_label(),
         base_url,
         instance_id: st.instance_id.clone(),
-        skill_installed: skill.installed,
-        skill_current: skill.current,
-        skill_managed: skill.managed,
-        skill_state: skill.state.to_owned(),
-        skill_message: skill.message,
-        skill_dir: skill.dir.to_string_lossy().into_owned(),
-        skill_path: skill.file.to_string_lossy().into_owned(),
+        skill_installed: primary.installed,
+        skill_current: primary.current,
+        skill_managed: primary.managed,
+        skill_state: primary.state.clone(),
+        skill_message: primary.message.clone(),
+        skill_dir: primary.dir.clone(),
+        skill_path: primary.file.clone(),
+        skill_targets,
         history_count,
         history_seq,
         last_error: st.last_error.clone(),
@@ -767,8 +944,56 @@ fn start_ephemeral_internal() -> AgentApiActionResult {
 }
 
 fn install_skill_internal() -> AgentApiActionResult {
-    let dir = skill_dir_path();
-    match install_skill_at(&dir) {
+    install_skill_target_internal("agents")
+}
+
+fn uninstall_skill_internal() -> AgentApiActionResult {
+    uninstall_skill_target_internal("agents")
+}
+
+fn install_skill_target_internal(target_id: &str) -> AgentApiActionResult {
+    match resolve_target_dir_by_id(target_id, None).and_then(|(spec, dir)| {
+        let skill = install_skill_at(&dir)?;
+        Ok((spec.label, skill))
+    }) {
+        Ok((label, skill)) => AgentApiActionResult {
+            ok: true,
+            message: format!("{label}: {}（{}）", skill.message, skill.file.display()),
+            status: current_status(),
+        },
+        Err(e) => AgentApiActionResult {
+            ok: false,
+            message: e,
+            status: current_status(),
+        },
+    }
+}
+
+fn uninstall_skill_target_internal(target_id: &str) -> AgentApiActionResult {
+    match resolve_target_dir_by_id(target_id, None).and_then(|(spec, dir)| {
+        let _ = uninstall_skill_at(&dir)?;
+        Ok(spec.label)
+    }) {
+        Ok(label) => AgentApiActionResult {
+            ok: true,
+            message: format!("已从 {label} 卸载 MioPipe Skill"),
+            status: current_status(),
+        },
+        Err(e) => AgentApiActionResult {
+            ok: false,
+            message: e,
+            status: current_status(),
+        },
+    }
+}
+
+fn install_skill_to_custom_dir_at(base_dir: &str) -> Result<SkillInspection, String> {
+    let target_dir = resolve_custom_skill_dir(base_dir)?;
+    install_skill_at(&target_dir)
+}
+
+fn install_skill_to_custom_dir_internal(base_dir: &str) -> AgentApiActionResult {
+    match install_skill_to_custom_dir_at(base_dir) {
         Ok(skill) => AgentApiActionResult {
             ok: true,
             message: format!("{}（{}）", skill.message, skill.file.display()),
@@ -782,17 +1007,33 @@ fn install_skill_internal() -> AgentApiActionResult {
     }
 }
 
-fn uninstall_skill_internal() -> AgentApiActionResult {
-    let dir = skill_dir_path();
-    match uninstall_skill_at(&dir) {
+fn open_skill_dir_internal(dir_path: &str) -> AgentApiActionResult {
+    let trimmed = dir_path.trim();
+    let path = Path::new(trimmed);
+    if trimmed.is_empty() || !path.is_dir() {
+        return AgentApiActionResult {
+            ok: false,
+            message: format!("Skill 目录不存在: {trimmed}"),
+            status: current_status(),
+        };
+    }
+
+    #[cfg(windows)]
+    let spawn_res = std::process::Command::new("explorer.exe").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let spawn_res = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spawn_res = std::process::Command::new("xdg-open").arg(path).spawn();
+
+    match spawn_res {
         Ok(_) => AgentApiActionResult {
             ok: true,
-            message: "已卸载 MioPipe Skill".to_owned(),
+            message: format!("已打开目录: {}", path.display()),
             status: current_status(),
         },
         Err(e) => AgentApiActionResult {
             ok: false,
-            message: e,
+            message: format!("无法打开目录: {e}"),
             status: current_status(),
         },
     }
@@ -2470,5 +2711,53 @@ mod tests {
         let s5 = uninstall_skill_at(&dir).unwrap();
         assert_eq!(s5.state, "not_installed");
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn multi_client_skill_targets_list_agents_first_and_install_custom_dir() {
+        let home = temp_test_dir("multi-skill-home");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+
+        let targets = inspect_all_skill_targets(Some(&home));
+        assert_eq!(targets.len(), 6);
+        assert_eq!(targets[0].id, "agents");
+        assert!(targets[0].recommended);
+
+        let claude = targets.iter().find(|t| t.id == "claude").unwrap();
+        assert!(claude.detected);
+        assert!(!claude.installed);
+
+        let cursor = targets.iter().find(|t| t.id == "cursor").unwrap();
+        assert!(!cursor.detected);
+
+        let (_, agents_dir) = resolve_target_dir_by_id("agents", Some(&home)).unwrap();
+        install_skill_at(&agents_dir).unwrap();
+        let targets_after = inspect_all_skill_targets(Some(&home));
+        assert_eq!(targets_after[0].state, "current");
+        assert!(targets_after[0].installed && targets_after[0].managed);
+
+        // Custom folder appends /miopipe unless folder itself is named miopipe
+        let custom_root = temp_test_dir("custom-skill-root");
+        let custom_sub = install_skill_to_custom_dir_at(&custom_root.to_string_lossy()).unwrap();
+        assert_eq!(custom_sub.dir, custom_root.join("miopipe"));
+        assert!(custom_sub.dir.join("SKILL.md").exists());
+
+        let direct_miopipe = custom_root.join("direct").join("miopipe");
+        fs::create_dir_all(&direct_miopipe).unwrap();
+        let custom_direct =
+            install_skill_to_custom_dir_at(&direct_miopipe.to_string_lossy()).unwrap();
+        assert_eq!(custom_direct.dir, direct_miopipe);
+        assert!(direct_miopipe.join("SKILL.md").exists());
+
+        // Unmanaged custom SKILL.md conflict must be preserved untouched
+        let conflict_dir = temp_test_dir("custom-skill-conflict");
+        let conflict_target = conflict_dir.join("miopipe");
+        fs::create_dir_all(&conflict_target).unwrap();
+        fs::write(conflict_target.join("SKILL.md"), "# custom unmanaged").unwrap();
+        assert!(install_skill_to_custom_dir_at(&conflict_dir.to_string_lossy()).is_err());
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&custom_root);
+        let _ = fs::remove_dir_all(&conflict_dir);
     }
 }

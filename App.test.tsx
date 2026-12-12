@@ -192,6 +192,14 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
   await app.waitFor("查看请求历史");
   await app.waitFor("复制地址");
   await app.waitFor("MioPipe AI Skill（薄 Skill · 动态发现）");
+  await app.waitFor("通用 Agent (~/.agents)");
+  await app.waitFor("首选");
+  await app.waitFor("自定义目录");
+  await app.waitFor("Claude Code");
+  await app.waitFor("OpenAI Codex");
+  await app.waitFor("Cursor");
+  await app.waitFor("Windsurf");
+  await app.waitFor("Gemini CLI / Antigravity");
   await app.waitFor("复制 MD");
   await app.waitFor("重新检测");
   await app.press("label:查看 API 请求历史");

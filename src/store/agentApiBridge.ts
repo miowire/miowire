@@ -23,6 +23,7 @@ import {
   helperInstalled,
   moveRulePriority,
   nowTickMs,
+  pickDirectoryPath,
   pipes,
   preferences,
   pushToast,
@@ -140,25 +141,61 @@ export function clearAgentApiHistory(): void {
 }
 
 export function installAgentSkill(): AgentApiActionResult {
-  const res = AgentApi.installSkill();
+  return installAgentSkillTarget("agents", "~/.agents");
+}
+
+export function uninstallAgentSkill(): AgentApiActionResult {
+  return uninstallAgentSkillTarget("agents", "~/.agents");
+}
+
+export function installAgentSkillTarget(targetId: string, label?: string): AgentApiActionResult {
+  const res = AgentApi.installSkillTarget(targetId);
   syncStatus(res.status);
   pushToast({
-    title: res.ok ? "已安装 / 更新 MioPipe AI Skill" : "安装 Skill 失败",
+    title: res.ok
+      ? `已安装 / 更新 ${label ?? targetId} Skill`
+      : `安装 ${label ?? targetId} Skill 失败`,
     description: res.message,
     tone: res.ok ? "success" : "destructive",
   });
   return res;
 }
 
-export function uninstallAgentSkill(): AgentApiActionResult {
-  const res = AgentApi.uninstallSkill();
+export function uninstallAgentSkillTarget(targetId: string, label?: string): AgentApiActionResult {
+  const res = AgentApi.uninstallSkillTarget(targetId);
   syncStatus(res.status);
   pushToast({
-    title: res.ok ? "已移除 MioPipe Skill" : "移除 Skill 失败",
+    title: res.ok
+      ? `已移除 ${label ?? targetId} Skill`
+      : `移除 ${label ?? targetId} Skill 失败`,
     description: res.message,
     tone: res.ok ? "info" : "destructive",
   });
   return res;
+}
+
+export async function installAgentSkillToCustomDir(): Promise<AgentApiActionResult | null> {
+  const picked = await pickDirectoryPath();
+  if (!picked) return null;
+  const res = AgentApi.installSkillToCustomDir(picked);
+  syncStatus(res.status);
+  pushToast({
+    title: res.ok ? "已安装 MioPipe Skill 到自定义目录" : "安装到自定义目录失败",
+    description: res.message,
+    tone: res.ok ? "success" : "destructive",
+  });
+  return res;
+}
+
+export function openAgentSkillDir(dirPath: string): void {
+  const res = AgentApi.openSkillDir(dirPath);
+  if (!res.ok) {
+    pushToast({
+      title: "无法打开 Skill 目录",
+      description: res.message,
+      tone: "warning",
+    });
+  }
 }
 
 export async function copyAgentSkillMarkdown(): Promise<void> {
