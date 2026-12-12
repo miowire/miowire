@@ -8,7 +8,7 @@ import {
   isAvailable as desktopAvailable,
   type MenuItem,
 } from "nsh/desktop";
-import trayIcon from "../../assets/tray.svg";
+import trayIcon from "../../assets/tray.png";
 import {
   engineRunning,
   globalBypass,
@@ -179,8 +179,8 @@ export function setupDesktopIntegration(): () => void {
           menu: trayMenu,
           onClick: showMainWindow,
         });
-      } catch {
-        // Ignore tray API errors in headless or unsupported desktop hosts
+      } catch (err) {
+        console.warn("[miopipe] Tray.set failed:", err);
       }
     };
 

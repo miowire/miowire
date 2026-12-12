@@ -3,6 +3,7 @@
   "id": "com.miopipe.app",
   "version": "1.0.0",
   "build": 1,
+  "icon": "assets/icon.png",
   "theme": "theme.json",
   "appearance": "system",
   "singleInstance": true,
