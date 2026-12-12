@@ -7,6 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
+miopipe-engine = { path = "../../crates/miopipe-engine" }
 nsh-core = "0.9.0"
 nsh-base = { version = "0.9.0", default-features = false }
 wirefilter-engine = { git = "https://github.com/cloudflare/wirefilter", rev = "8273d21f28c6948f480e2eabd8a1ab29f1049907" }

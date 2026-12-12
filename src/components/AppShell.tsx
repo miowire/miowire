@@ -35,6 +35,7 @@ import {
   apps,
   connections,
   dismissToast,
+  driverStatus,
   engineRunning,
   globalBypass,
   globalExpiresAt,
@@ -42,6 +43,7 @@ import {
   navBackStack,
   navigateTab,
   nowTickMs,
+  openEngineSettings,
   pipes,
   popNavBack,
   preferences,
@@ -523,9 +525,9 @@ export function AppShell() {
                 role="button"
                 accessible
                 accessibilityLabel="驱动与特权状态"
-                onPress={() => navigateTab("settings")}
+                onPress={openEngineSettings}
                 class={`flex-row items-center gap-1.5 px-2.5 py-1 rounded-full transition-colors duration-150 ${
-                  helperInstalled()
+                  driverStatus().active || helperInstalled()
                     ? pillSurfaceCls()
                     : "bg-[#FF9500]/14 hover:bg-[#FF9500]/22 border border-[#FF9500]/30"
                 }`}
@@ -534,20 +536,24 @@ export function AppShell() {
                   class={`w-1.5 h-1.5 rounded-full shrink-0 ${
                     !engineRunning()
                       ? "bg-[#AEAEB2]"
-                      : helperInstalled()
+                      : driverStatus().active || helperInstalled()
                         ? "bg-[#34C759] dark:bg-[#30D158]"
                         : "bg-[#FF9500]"
                   }`}
                 />
                 <Text
                   class={`text-[11.5px] font-medium truncate ${
-                    helperInstalled()
+                    driverStatus().active || helperInstalled()
                       ? "text-[#515156] dark:text-[#98989D]"
                       : "text-[#C96400] dark:text-[#FF9F0A]"
                   }`}
                   style={TABULAR_NUMS_STYLE}
                 >
-                  {helperInstalled() ? t("driverHelperReady") : t("driverMonitorOnly")}
+                  {driverStatus().active
+                    ? t("driverActiveBadge")
+                    : helperInstalled()
+                      ? t("driverHelperReady")
+                      : t("driverMonitorOnly")}
                 </Text>
               </View>
             </View>

@@ -7,9 +7,11 @@ use nsh_core::prelude::*;
 
 pub mod agent_api;
 pub mod expr_engine;
+pub mod shaper_bridge;
 pub mod win_probe;
 use agent_api::AgentApi;
 use expr_engine::ExprEngine;
+use shaper_bridge::TrafficEngine;
 use win_probe::SystemProbe;
 
 /// What the nshm exports to TSX, imported from `miopipe-native`.
@@ -21,6 +23,7 @@ fn native(registry: &mut Registry) {
         .module::<AgentApi>()
         .module::<ExprEngine>()
         .module::<SystemProbe>()
+        .module::<TrafficEngine>()
         .class::<Counter>();
 }
 

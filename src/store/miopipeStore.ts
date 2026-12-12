@@ -1,5 +1,5 @@
 import { Storage, batch, computed, effect, setColorScheme, signal } from "nsh";
-import { SystemProbe, type RawProcessNode } from "miopipe-native";
+import { SystemProbe, TrafficEngine, type DriverStatus, type RawProcessNode } from "miopipe-native";
 import type {
   AppPreferences,
   AppRule,
@@ -155,6 +155,167 @@ export const nowTickMs = signal<number>(Date.now());
 export const searchQuery = signal<string>("");
 export const connectionsPaused = signal<boolean>(false);
 export const helperInstalled = signal<boolean>(false);
+export const settingsActiveSection = signal<"general" | "engine" | "ai" | "data">("general");
+export const driverBusy = signal<boolean>(false);
+
+const DEFAULT_DRIVER_STATUS: DriverStatus = {
+  active: false,
+  mode: "monitor_only",
+  isElevated: false,
+  helperRegistered: false,
+  daemonAvailable: false,
+  daemonPid: null,
+  driverFilesPresent: false,
+  driverSignatureValid: false,
+  driverDir: "",
+  driverVersion: "2.2.2",
+  packetsPassed: 0,
+  packetsShaped: 0,
+  packetsDelayed: 0,
+  packetsDropped: 0,
+  packetsBlocked: 0,
+  queuedBytes: 0,
+  flowEntries: 0,
+  dnsCacheEntries: 0,
+  activeRules: 0,
+  activeApps: 0,
+  lastError: null,
+};
+
+export const driverStatus = signal<DriverStatus>({ ...DEFAULT_DRIVER_STATUS });
+
+function applyDriverStatus(st: DriverStatus): void {
+  driverStatus.set(st);
+  helperInstalled.set(st.helperRegistered || st.active || st.isElevated);
+}
+
+export function buildEnginePolicyJson(): string {
+  const prefs = preferences();
+  return JSON.stringify({
+    engineRunning: engineRunning(),
+    globalBypass: globalBypass(),
+    globalExpiresAt: globalExpiresAt(),
+    preferences: {
+      bypassLan: prefs.bypassLan,
+      bypassDns: prefs.bypassDns,
+      maxQueueMb: prefs.maxQueueMb,
+    },
+    pipes: pipes().map((p) => ({
+      id: p.id,
+      name: p.name,
+      enabled: p.enabled,
+      bandwidthMode: p.bandwidthMode,
+      pipe: p.pipe,
+      expiresAt: p.expiresAt,
+    })),
+    apps: apps().map((a) => ({
+      id: a.id,
+      name: a.name,
+      exePath: a.exePath,
+      isWildcard: a.isWildcard,
+      enabled: a.enabled,
+      expiresAt: a.expiresAt,
+      includeChildren: a.includeChildren,
+      childBucketMode: a.childBucketMode,
+      pipeGroupId: a.pipeGroupId,
+      binding: a.binding,
+    })),
+    rules: rules().map((r) => ({
+      id: r.id,
+      name: r.name,
+      enabled: r.enabled,
+      priority: r.priority,
+      expiresAt: r.expiresAt,
+      expression: r.mode === "visual" ? buildExpressionFromVisual(r.visualDraft) : r.expression,
+      conflictMode: r.conflictMode,
+      binding: r.binding,
+    })),
+  });
+}
+
+export function refreshDriverStatusAction(): void {
+  try {
+    applyDriverStatus(TrafficEngine.refreshStatus());
+  } catch {
+    // Ignore when native module is unavailable
+  }
+}
+
+export async function installHelperTaskAction(): Promise<void> {
+  if (driverBusy()) return;
+  driverBusy.set(true);
+  try {
+    const res = await TrafficEngine.installHelperTask();
+    applyDriverStatus(res.status);
+    if (res.ok && engineRunning() && !globalBypass()) {
+      applyDriverStatus(TrafficEngine.syncPolicy(buildEnginePolicyJson()));
+    }
+    pushToast({
+      title: res.ok ? "免 UAC 计划任务助手已就绪" : "安装后台助手未完成",
+      description: res.message,
+      tone: res.ok ? "success" : "warning",
+    });
+  } catch (err) {
+    pushToast({
+      title: "安装后台助手失败",
+      description: err instanceof Error ? err.message : String(err),
+      tone: "destructive",
+    });
+  } finally {
+    driverBusy.set(false);
+  }
+}
+
+export async function uninstallHelperTaskAction(): Promise<void> {
+  if (driverBusy()) return;
+  driverBusy.set(true);
+  try {
+    const res = await TrafficEngine.uninstallHelperTask();
+    applyDriverStatus(res.status);
+    pushToast({
+      title: res.ok ? "已卸载计划任务后台助手" : "卸载后台助手失败",
+      description: res.message,
+      tone: res.ok ? "info" : "warning",
+    });
+  } catch (err) {
+    pushToast({
+      title: "卸载后台助手失败",
+      description: err instanceof Error ? err.message : String(err),
+      tone: "destructive",
+    });
+  } finally {
+    driverBusy.set(false);
+  }
+}
+
+export async function elevateAndStartDriverAction(): Promise<void> {
+  if (driverBusy()) return;
+  driverBusy.set(true);
+  try {
+    engineRunning.set(true);
+    globalBypass.set(false);
+    const res = await TrafficEngine.startEngine(buildEnginePolicyJson(), true);
+    applyDriverStatus(res.status);
+    pushToast({
+      title: res.ok ? "WinDivert 2.2 驱动引擎已启动" : "未能挂载 WinDivert 驱动",
+      description: res.message,
+      tone: res.ok ? "success" : "warning",
+    });
+  } catch (err) {
+    pushToast({
+      title: "启动驱动失败",
+      description: err instanceof Error ? err.message : String(err),
+      tone: "destructive",
+    });
+  } finally {
+    driverBusy.set(false);
+  }
+}
+
+export function openEngineSettings(): void {
+  settingsActiveSection.set("engine");
+  navigateTab("settings");
+}
 
 export const windowVisible = signal<boolean>(true);
 export const windowMinimized = signal<boolean>(false);
@@ -450,10 +611,28 @@ export function toggleEngine(): void {
   if (!engineRunning()) {
     engineRunning.set(true);
     globalBypass.set(false);
-    pushToast({ title: "流量引擎已启动", description: "当前处于 M1 模拟模式（待接入 WinDivert 驱动）", tone: "success" });
+    try {
+      const st = TrafficEngine.syncPolicy(buildEnginePolicyJson());
+      applyDriverStatus(st);
+      pushToast({
+        title: "流量引擎已启动",
+        description: st.active
+          ? `WinDivert 2.2 数据面运行中 (${st.mode})`
+          : "当前处于监控模式；可在「设置 → 引擎与安全阀」一键安装助手或提权挂载驱动",
+        tone: "success",
+      });
+    } catch {
+      pushToast({ title: "流量引擎已启动", tone: "success" });
+    }
   } else {
     engineRunning.set(false);
     globalExpiresAt.set(null);
+    try {
+      const res = TrafficEngine.stopEngine();
+      applyDriverStatus(res.status);
+    } catch {
+      // Ignore in non-native sandbox
+    }
     pushToast({ title: "流量引擎已暂停", description: "所有连接已恢复系统直连", tone: "info" });
   }
 }
@@ -1212,12 +1391,36 @@ export function onWindowVisibilityChanged(active: boolean): void {
   }
 }
 
-/** Flushes pending persisted configuration and stops telemetry timers prior to app exit. */
+let policySyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+function schedulePolicySync(): void {
+  if (policySyncTimer !== null) clearTimeout(policySyncTimer);
+  policySyncTimer = setTimeout(() => {
+    policySyncTimer = null;
+    try {
+      const st = TrafficEngine.syncPolicy(buildEnginePolicyJson());
+      applyDriverStatus(st);
+    } catch {
+      // Ignore in non-native environments
+    }
+  }, 80);
+}
+
+/** Flushes pending persisted configuration, releases WinDivert handles, and stops timers prior to exit. */
 export async function shutdownCleanup(): Promise<void> {
   stopForegroundTimer();
   stopBackgroundExpiryTimer();
+  if (policySyncTimer !== null) {
+    clearTimeout(policySyncTimer);
+    policySyncTimer = null;
+  }
   try {
     SystemProbe.setTelemetryActive(false);
+  } catch {
+    // Ignore
+  }
+  try {
+    TrafficEngine.stopEngine();
   } catch {
     // Ignore
   }
@@ -1232,6 +1435,11 @@ export function startSimulationLoop(): () => void {
   if (simStarted) return () => {};
   simStarted = true;
   void hydratePersistedState();
+  try {
+    applyDriverStatus(TrafficEngine.getStatus());
+  } catch {
+    // Ignore in non-native environments
+  }
   effect(() => {
     void preferences();
     void pipes();
@@ -1239,9 +1447,11 @@ export function startSimulationLoop(): () => void {
     void rules();
     void engineRunning();
     void globalBypass();
+    void globalExpiresAt();
     if (persistenceHydrated) {
       schedulePersistState();
     }
+    schedulePolicySync();
   });
   startAgentApiBridge();
   let seq = 40;
@@ -1274,8 +1484,18 @@ export function startSimulationLoop(): () => void {
         pipeLiveStats(),
       );
 
+      let nextDriverSt: DriverStatus | null = null;
+      try {
+        nextDriverSt = TrafficEngine.getStatus();
+      } catch {
+        // Ignore in non-native environments
+      }
+
       seq += 1;
       batch(() => {
+        if (nextDriverSt) {
+          applyDriverStatus(nextDriverSt);
+        }
         systemLiveDownBps.set(downBps);
         systemLiveUpBps.set(upBps);
 

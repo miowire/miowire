@@ -1,5 +1,5 @@
 import { expect, open, test } from "nsh/test";
-import { AgentApi, SystemProbe } from "miopipe-native";
+import { AgentApi, SystemProbe, TrafficEngine } from "miopipe-native";
 
 test("MioPipe preserves scroll position on edits and supports bandwidth toggle + numeric presets", async () => {
   const app = await open("./App.tsx", {
@@ -162,6 +162,8 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
 
   await app.press("引擎与安全阀");
   await app.waitFor("特权分离与 WinDivert 2.2 驱动");
+  await app.waitFor("WinDivert 2.2 官方 EV 签名驱动校验");
+  await app.waitFor("EV 签名已验证 (2.2.2)");
   await app.press("停止驱动引擎");
   await app.waitFor("驱动已停止");
   await app.press("启动驱动引擎");
@@ -393,12 +395,17 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
       await app.waitFor("请求详情");
       await app.press("label:关闭对话框");
 
-      // Headless-only: verify native tiered sampling & ETW telemetry pause/resume gate
+      // Headless-only: verify native tiered sampling, ETW pause gate, and WinDivert binary + signature detection
       SystemProbe.setTelemetryActive(false);
       SystemProbe.setTelemetryActive(true);
       const minimalSample = await SystemProbe.sampleNetworkTiered("minimal");
       expect(minimalSample.connections.length).toBe(0);
       expect(minimalSample.rawProcesses.length).toBe(0);
+
+      const drvStatus = TrafficEngine.getStatus();
+      expect(drvStatus.driverFilesPresent).toBe(true);
+      expect(drvStatus.driverSignatureValid).toBe(true);
+      expect(drvStatus.daemonAvailable).toBe(true);
     } finally {
       AgentApi.stopEphemeral();
       AgentApi.clearHistory();

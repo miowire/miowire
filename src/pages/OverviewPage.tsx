@@ -23,14 +23,15 @@ import {
   apps,
   connections,
   downloadHistory,
+  driverStatus,
   engineRunning,
   getAppRuntime,
   getPipeLiveSpeed,
   globalBypass,
-  helperInstalled,
   navigateTab,
   nowTickMs,
   openAppDetail,
+  openEngineSettings,
   openPipeDetail,
   openRuleDetail,
   pipes,
@@ -55,11 +56,9 @@ export function OverviewPage() {
 
   const totalDownBps = () => systemLiveDownBps();
   const totalUpBps = () => systemLiveUpBps();
-  const totalDelayedPkts = computed(() =>
-    connections().reduce((s, c) => s + c.injectedDelayedPkts, 0),
-  );
+  const totalDelayedPkts = computed(() => Math.round(driverStatus().packetsDelayed));
   const totalLostPkts = computed(() =>
-    connections().reduce((s, c) => s + c.injectedLostPkts, 0),
+    Math.round(driverStatus().packetsDropped + driverStatus().packetsBlocked),
   );
 
   const activePipes = computed(() => pipes().filter((p) => p.enabled));
@@ -73,8 +72,8 @@ export function OverviewPage() {
 
   return (
     <Scroll class="flex-1 min-h-0" contentClass="p-3.5 flex-col gap-3 pb-6">
-      {/* M1 Prototype Notice Pill Card */}
-      {!helperInstalled() && (
+      {/* Driver Status Notice Pill Card (shown while in monitor-only standby) */}
+      {!driverStatus().active && (
         <View class="rounded-[12px] px-3.5 py-2.5 bg-[#FF9500]/10 dark:bg-[#FF9F0A]/14 border border-[#FF9500]/28 flex-row items-center justify-between gap-3 flex-wrap shrink-0">
           <View class="flex-row items-center gap-2.5 flex-1 min-w-[240px]">
             <Icon name="shieldAlert" size={16} color={dark() ? "#FF9F0A" : "#C96400"} />
@@ -92,11 +91,11 @@ export function OverviewPage() {
             variant="secondary"
             label={t("overviewM1Action")}
             onPress={() => {
-              helperInstalled.set(true);
+              openEngineSettings();
               pushToast({
                 title: t("overviewM1ToastTitle"),
                 description: t("overviewM1ToastDesc"),
-                tone: "success",
+                tone: "info",
               });
             }}
           />

@@ -1,0 +1,1012 @@
+//! Multi-threaded WinDivert 2.2 packet shaping runtime (`proc-tree`, `flow-track`, `packet-rx`, `packet-tx`).
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrd};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::packet::{DomainIpCache, FlowKey, parse_ip_packet};
+use crate::policy::{EnginePolicySnapshot, EngineRuntimeStatus};
+use crate::shaper::{
+    CompiledPolicy, PacketVerdict, ProcessMeta, ShaperMutableState, current_unix_ms,
+    evaluate_packet,
+};
+use crate::windivert_ffi::{
+    WINDIVERT_EVENT_FLOW_DELETED, WINDIVERT_EVENT_FLOW_ESTABLISHED, WINDIVERT_FLAG_RECV_ONLY,
+    WINDIVERT_FLAG_SNIFF, WINDIVERT_LAYER_FLOW, WINDIVERT_LAYER_NETWORK, WINDIVERT_MTU_MAX,
+    WINDIVERT_PARAM_QUEUE_LENGTH, WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
+    WinDivertAddress, flow_addr_to_ip, inspect_driver_files,
+};
+
+const PROC_EXIT_TTL: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+pub struct RuntimeCounters {
+    pub packets_passed: AtomicU64,
+    pub packets_shaped: AtomicU64,
+    pub packets_delayed: AtomicU64,
+    pub packets_dropped: AtomicU64,
+    pub packets_blocked: AtomicU64,
+    pub queued_bytes: AtomicU64,
+}
+
+#[derive(Default)]
+pub struct ProcessTable {
+    entries: HashMap<u32, (ProcessMeta, Option<Instant>)>,
+}
+
+impl ProcessTable {
+    pub fn update_snapshot(&mut self, live: Vec<(u32, u32, String, String)>, now: Instant) {
+        let mut by_pid: HashMap<u32, (u32, String, String)> =
+            HashMap::with_capacity(live.len());
+        for (pid, ppid, name, exe_path) in &live {
+            by_pid.insert(*pid, (*ppid, name.clone(), exe_path.clone()));
+        }
+
+        for &(pid, ppid, ref name, ref exe_path) in &live {
+            let mut ancestors = Vec::with_capacity(6);
+            ancestors.push(name.to_ascii_lowercase());
+            let mut cur_ppid = ppid;
+            let mut parent_name = None;
+            for step in 0..8 {
+                if cur_ppid <= 4 {
+                    break;
+                }
+                if let Some((next_ppid, pname, _)) = by_pid.get(&cur_ppid) {
+                    if step == 0 && !pname.eq_ignore_ascii_case(name) {
+                        parent_name = Some(pname.clone());
+                    }
+                    let low = pname.to_ascii_lowercase();
+                    if !ancestors.contains(&low) {
+                        ancestors.push(low);
+                    }
+                    if *next_ppid == cur_ppid {
+                        break;
+                    }
+                    cur_ppid = *next_ppid;
+                } else {
+                    break;
+                }
+            }
+            let meta = ProcessMeta {
+                pid,
+                parent_pid: ppid,
+                name: name.clone(),
+                name_lower: name.to_ascii_lowercase(),
+                exe_path: exe_path.clone(),
+                exe_path_lower: exe_path.replace('\\', "/").to_ascii_lowercase(),
+                parent_name,
+                ancestors_lower: ancestors,
+            };
+            self.entries.insert(pid, (meta, None));
+        }
+
+        // Mark missing processes with exit TTL, purge expired entries
+        self.entries.retain(|pid, (_, exited_at)| {
+            if by_pid.contains_key(pid) {
+                true
+            } else {
+                let exp = exited_at.get_or_insert(now + PROC_EXIT_TTL);
+                *exp > now
+            }
+        });
+    }
+
+    pub fn get(&self, pid: u32) -> Option<ProcessMeta> {
+        self.entries.get(&pid).map(|(m, _)| m.clone())
+    }
+}
+
+#[derive(Default)]
+pub struct FlowTable {
+    map: HashMap<FlowKey, u32>,
+    port_fallback: HashMap<(u8, u16), u32>,
+}
+
+impl FlowTable {
+    pub fn insert(&mut self, key: FlowKey, pid: u32) {
+        if self.map.len() > 32_768 {
+            self.map.clear();
+        }
+        if self.port_fallback.len() > 32_768 {
+            self.port_fallback.clear();
+        }
+        self.map.insert(key, pid);
+        if key.local_port > 0 {
+            self.port_fallback.insert((key.proto, key.local_port), pid);
+        }
+    }
+
+    pub fn remove(&mut self, key: &FlowKey) {
+        self.map.remove(key);
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn lookup(&self, key: &FlowKey) -> Option<u32> {
+        self.map
+            .get(key)
+            .copied()
+            .or_else(|| self.port_fallback.get(&(key.proto, key.local_port)).copied())
+    }
+}
+
+struct ScheduledPacket {
+    release_at: Instant,
+    seq: u64,
+    data: Vec<u8>,
+    addr: WinDivertAddress,
+}
+
+impl PartialEq for ScheduledPacket {
+    fn eq(&self, other: &Self) -> bool {
+        self.release_at == other.release_at && self.seq == other.seq
+    }
+}
+
+impl Eq for ScheduledPacket {}
+
+impl PartialOrd for ScheduledPacket {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScheduledPacket {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse order for min-heap via BinaryHeap
+        other
+            .release_at
+            .cmp(&self.release_at)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+#[cfg(windows)]
+struct TxWakeHandle(windows_sys::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+unsafe impl Send for TxWakeHandle {}
+#[cfg(windows)]
+unsafe impl Sync for TxWakeHandle {}
+#[cfg(windows)]
+impl Drop for TxWakeHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct DelayQueue {
+    heap: Mutex<BinaryHeap<ScheduledPacket>>,
+    wake_event: TxWakeHandle,
+}
+
+#[cfg(windows)]
+impl DelayQueue {
+    fn new() -> Result<Self, String> {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if ev.is_null() {
+            return Err("Failed creating TX wake event".to_owned());
+        }
+        Ok(Self {
+            heap: Mutex::new(BinaryHeap::with_capacity(256)),
+            wake_event: TxWakeHandle(ev),
+        })
+    }
+
+    fn signal(&self) {
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(self.wake_event.0);
+        }
+    }
+
+    fn push(&self, pkt: ScheduledPacket, counters: &RuntimeCounters, max_queue_bytes: u64) -> bool {
+        let sz = pkt.data.len() as u64;
+        let cur = counters.queued_bytes.load(AtomicOrd::Relaxed);
+        if cur + sz > max_queue_bytes {
+            counters.packets_dropped.fetch_add(1, AtomicOrd::Relaxed);
+            return false;
+        }
+        counters.queued_bytes.fetch_add(sz, AtomicOrd::Relaxed);
+        let wake_now = {
+            let mut h = match self.heap.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let prev_top = h.peek().map(|x| x.release_at);
+            let rel = pkt.release_at;
+            h.push(pkt);
+            prev_top.map(|t| rel < t).unwrap_or(true)
+        };
+        if wake_now {
+            self.signal();
+        }
+        true
+    }
+}
+
+pub struct ShaperRuntime {
+    stop_flag: Arc<AtomicBool>,
+    active_flag: Arc<AtomicBool>,
+    policy: Arc<RwLock<Arc<CompiledPolicy>>>,
+    shaper_state: Arc<Mutex<ShaperMutableState>>,
+    proc_table: Arc<RwLock<ProcessTable>>,
+    flow_table: Arc<RwLock<FlowTable>>,
+    dns_cache: Arc<RwLock<DomainIpCache>>,
+    counters: Arc<RuntimeCounters>,
+    last_error: Arc<Mutex<Option<String>>>,
+    #[cfg(windows)]
+    net_handle: Arc<Mutex<Option<Arc<crate::windivert_ffi::api::WinDivertHandle>>>>,
+    #[cfg(windows)]
+    flow_handle: Arc<Mutex<Option<Arc<crate::windivert_ffi::api::WinDivertHandle>>>>,
+    #[cfg(windows)]
+    delay_queue: Arc<Mutex<Option<Arc<DelayQueue>>>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    rule_count: AtomicU32,
+    app_count: AtomicU32,
+}
+
+impl Default for ShaperRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShaperRuntime {
+    pub fn new() -> Self {
+        let initial = Arc::new(CompiledPolicy::compile(&EnginePolicySnapshot::default()));
+        Self {
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            active_flag: Arc::new(AtomicBool::new(false)),
+            policy: Arc::new(RwLock::new(initial)),
+            shaper_state: Arc::new(Mutex::new(ShaperMutableState::default())),
+            proc_table: Arc::new(RwLock::new(ProcessTable::default())),
+            flow_table: Arc::new(RwLock::new(FlowTable::default())),
+            dns_cache: Arc::new(RwLock::new(DomainIpCache::default())),
+            counters: Arc::new(RuntimeCounters::default()),
+            last_error: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            net_handle: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            flow_handle: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            delay_queue: Arc::new(Mutex::new(None)),
+            threads: Mutex::new(Vec::new()),
+            rule_count: AtomicU32::new(0),
+            app_count: AtomicU32::new(0),
+        }
+    }
+
+    pub fn update_policy(&self, snapshot: &EnginePolicySnapshot) {
+        let compiled = Arc::new(CompiledPolicy::compile(snapshot));
+        self.rule_count
+            .store(compiled.rules.len() as u32, AtomicOrd::Relaxed);
+        self.app_count
+            .store(compiled.apps.len() as u32, AtomicOrd::Relaxed);
+        if let Ok(mut w) = self.policy.write() {
+            *w = compiled;
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active_flag.load(AtomicOrd::Relaxed)
+    }
+
+    pub fn status(&self, mode: &str, is_elevated: bool, helper_registered: bool, daemon_available: bool, daemon_pid: Option<u32>) -> EngineRuntimeStatus {
+        let insp = inspect_driver_files();
+        let flow_entries = self
+            .flow_table
+            .read()
+            .map(|f| f.len() as u32)
+            .unwrap_or(0);
+        let dns_cache_entries = self
+            .dns_cache
+            .read()
+            .map(|d| d.len() as u32)
+            .unwrap_or(0);
+        let err = self.last_error.lock().ok().and_then(|g| g.clone());
+
+        EngineRuntimeStatus {
+            active: self.is_active(),
+            mode: mode.to_owned(),
+            is_elevated,
+            helper_registered,
+            daemon_available,
+            daemon_pid,
+            driver_files_present: insp.files_present,
+            driver_signature_valid: insp.signature_valid,
+            driver_dir: insp.dir,
+            driver_version: insp.version,
+            packets_passed: self.counters.packets_passed.load(AtomicOrd::Relaxed),
+            packets_shaped: self.counters.packets_shaped.load(AtomicOrd::Relaxed),
+            packets_delayed: self.counters.packets_delayed.load(AtomicOrd::Relaxed),
+            packets_dropped: self.counters.packets_dropped.load(AtomicOrd::Relaxed),
+            packets_blocked: self.counters.packets_blocked.load(AtomicOrd::Relaxed),
+            queued_bytes: self.counters.queued_bytes.load(AtomicOrd::Relaxed),
+            flow_entries,
+            dns_cache_entries,
+            active_rules: self.rule_count.load(AtomicOrd::Relaxed),
+            active_apps: self.app_count.load(AtomicOrd::Relaxed),
+            last_error: err,
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn start(&self) -> Result<(), String> {
+        Err("WinDivert runtime is only supported on Windows".to_owned())
+    }
+
+    #[cfg(windows)]
+    pub fn start(&self) -> Result<(), String> {
+        use crate::windivert_ffi::api::WinDivertLib;
+
+        if self.active_flag.load(AtomicOrd::Relaxed) {
+            return Ok(());
+        }
+
+        if let Ok(mut e) = self.last_error.lock() {
+            *e = None;
+        }
+
+        let lib = match WinDivertLib::load() {
+            Ok(l) => l,
+            Err(err) => {
+                if let Ok(mut e) = self.last_error.lock() {
+                    *e = Some(err.clone());
+                }
+                return Err(err);
+            }
+        };
+
+        let net_h = match lib.open("!loopback and (ip or ipv6)", WINDIVERT_LAYER_NETWORK, 100, 0) {
+            Ok(h) => Arc::new(h),
+            Err(err) => {
+                if let Ok(mut e) = self.last_error.lock() {
+                    *e = Some(err.clone());
+                }
+                return Err(err);
+            }
+        };
+        let _ = net_h.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, 8192);
+        let _ = net_h.set_param(WINDIVERT_PARAM_QUEUE_TIME, 4000);
+        let _ = net_h.set_param(WINDIVERT_PARAM_QUEUE_SIZE, 16 * 1024 * 1024);
+
+        let flow_h = match lib.open(
+            "true",
+            WINDIVERT_LAYER_FLOW,
+            0,
+            WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY,
+        ) {
+            Ok(h) => Some(Arc::new(h)),
+            Err(_) => None, // Fall back cleanly to IpHelper socket table seeding if FLOW unavailable
+        };
+
+        let delay_q = match DelayQueue::new() {
+            Ok(q) => Arc::new(q),
+            Err(err) => {
+                drop(flow_h);
+                drop(net_h);
+                return Err(err);
+            }
+        };
+
+        // Initial synchronous process & socket table seed before packets flow
+        seed_process_table(&self.proc_table);
+        seed_iphelper_flows(&self.flow_table);
+
+        self.stop_flag.store(false, AtomicOrd::SeqCst);
+        *self.net_handle.lock().unwrap() = Some(net_h.clone());
+        *self.flow_handle.lock().unwrap() = flow_h.clone();
+        *self.delay_queue.lock().unwrap() = Some(delay_q.clone());
+        self.active_flag.store(true, AtomicOrd::SeqCst);
+
+        let mut handles = Vec::new();
+        let self_pid = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
+
+        // 1. Process tree refresh thread
+        {
+            let stop = self.stop_flag.clone();
+            let procs = self.proc_table.clone();
+            if let Ok(jh) = std::thread::Builder::new()
+                .name("miopipe-proc-tree".to_owned())
+                .spawn(move || {
+                    while !stop.load(AtomicOrd::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(750));
+                        if stop.load(AtomicOrd::Relaxed) {
+                            break;
+                        }
+                        seed_process_table(&procs);
+                    }
+                })
+            {
+                handles.push(jh);
+            }
+        }
+
+        // 2. WinDivert FLOW 5-tuple -> PID tracker thread
+        if let Some(fh) = flow_h {
+            let stop = self.stop_flag.clone();
+            let flows = self.flow_table.clone();
+            if let Ok(jh) = std::thread::Builder::new()
+                .name("miopipe-flow-track".to_owned())
+                .spawn(move || {
+                    let mut addr = WinDivertAddress::default();
+                    let mut dummy = [0u8; 64];
+                    while !stop.load(AtomicOrd::Relaxed) {
+                        match fh.recv(&mut dummy, &mut addr) {
+                            Ok(_) => {
+                                let flow = unsafe { addr.data.flow };
+                                let ev = addr.event();
+                                let is_v6 = addr.ipv6();
+                                let key = FlowKey {
+                                    proto: flow.protocol,
+                                    local_ip: flow_addr_to_ip(flow.local_addr, is_v6),
+                                    local_port: u16::from_be(flow.local_port),
+                                    remote_ip: flow_addr_to_ip(flow.remote_addr, is_v6),
+                                    remote_port: u16::from_be(flow.remote_port),
+                                };
+                                if let Ok(mut w) = flows.write() {
+                                    if ev == WINDIVERT_EVENT_FLOW_DELETED {
+                                        w.remove(&key);
+                                    } else if ev == WINDIVERT_EVENT_FLOW_ESTABLISHED {
+                                        w.insert(key, flow.process_id);
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                if stop.load(AtomicOrd::Relaxed) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                    }
+                })
+            {
+                handles.push(jh);
+            }
+        }
+
+        // 3. High-resolution TX delay scheduler thread
+        {
+            let stop = self.stop_flag.clone();
+            let net_tx = net_h.clone();
+            let q = delay_q.clone();
+            let counters = self.counters.clone();
+            if let Ok(jh) = std::thread::Builder::new()
+                .name("miopipe-packet-tx".to_owned())
+                .spawn(move || {
+                    run_tx_scheduler(stop, net_tx, q, counters);
+                })
+            {
+                handles.push(jh);
+            }
+        }
+
+        // 4. Packet RX, DNS snoop, policy evaluation & dispatch thread
+        {
+            let stop = self.stop_flag.clone();
+            let net_rx = net_h;
+            let q = delay_q;
+            let policy_rw = self.policy.clone();
+            let shaper_st = self.shaper_state.clone();
+            let procs = self.proc_table.clone();
+            let flows = self.flow_table.clone();
+            let dns_cache = self.dns_cache.clone();
+            let counters = self.counters.clone();
+            if let Ok(jh) = std::thread::Builder::new()
+                .name("miopipe-packet-rx".to_owned())
+                .spawn(move || {
+                    run_packet_rx_loop(
+                        self_pid,
+                        stop,
+                        net_rx,
+                        q,
+                        policy_rw,
+                        shaper_st,
+                        procs,
+                        flows,
+                        dns_cache,
+                        counters,
+                    );
+                })
+            {
+                handles.push(jh);
+            }
+        }
+
+        *self.threads.lock().unwrap() = handles;
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        self.stop_flag.store(true, AtomicOrd::SeqCst);
+        self.active_flag.store(false, AtomicOrd::SeqCst);
+
+        #[cfg(windows)]
+        {
+            if let Some(h) = self.net_handle.lock().unwrap().as_ref() {
+                h.shutdown();
+            }
+            if let Some(h) = self.flow_handle.lock().unwrap().as_ref() {
+                h.shutdown();
+            }
+            if let Some(q) = self.delay_queue.lock().unwrap().as_ref() {
+                q.signal();
+            }
+        }
+
+        let joined: Vec<JoinHandle<()>> = self.threads.lock().unwrap().drain(..).collect();
+        for jh in joined {
+            let _ = jh.join();
+        }
+
+        #[cfg(windows)]
+        {
+            // Flush any queued packets immediately back into network stack before closing WinDivert handle
+            if let (Some(q), Some(net_h)) = (
+                self.delay_queue.lock().unwrap().take(),
+                self.net_handle.lock().unwrap().take(),
+            ) {
+                if let Ok(mut heap) = q.heap.lock() {
+                    while let Some(pkt) = heap.pop() {
+                        let _ = net_h.send(&pkt.data, &pkt.addr);
+                    }
+                }
+                self.counters.queued_bytes.store(0, AtomicOrd::Relaxed);
+                drop(net_h);
+            } else {
+                *self.delay_queue.lock().unwrap() = None;
+                *self.net_handle.lock().unwrap() = None;
+            }
+            *self.flow_handle.lock().unwrap() = None;
+        }
+    }
+}
+
+impl Drop for ShaperRuntime {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(windows)]
+fn run_tx_scheduler(
+    stop: Arc<AtomicBool>,
+    net_tx: Arc<crate::windivert_ffi::api::WinDivertHandle>,
+    q: Arc<DelayQueue>,
+    counters: Arc<RuntimeCounters>,
+) {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        CreateWaitableTimerExW, SetWaitableTimer, WaitForMultipleObjects,
+    };
+
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+
+    let timer = unsafe {
+        CreateWaitableTimerExW(
+            std::ptr::null(),
+            std::ptr::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
+        )
+    };
+    let mut seq_wait_fallback = timer.is_null();
+
+    while !stop.load(AtomicOrd::Relaxed) {
+        let now = Instant::now();
+        let mut next_deadline: Option<Instant> = None;
+
+        {
+            let mut heap = match q.heap.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            while let Some(top) = heap.peek() {
+                if top.release_at <= now + Duration::from_micros(250) {
+                    let pkt = heap.pop().unwrap();
+                    counters
+                        .queued_bytes
+                        .fetch_sub(pkt.data.len() as u64, AtomicOrd::Relaxed);
+                    let _ = net_tx.send(&pkt.data, &pkt.addr);
+                } else {
+                    next_deadline = Some(top.release_at);
+                    break;
+                }
+            }
+        }
+
+        if stop.load(AtomicOrd::Relaxed) {
+            break;
+        }
+
+        if let Some(deadline) = next_deadline {
+            let wait_dur = deadline.saturating_duration_since(Instant::now());
+            if !seq_wait_fallback {
+                // Relative negative 100ns intervals for SetWaitableTimer
+                let hundreds_ns = -((wait_dur.as_nanos() / 100).max(1) as i64);
+                let ok = unsafe {
+                    SetWaitableTimer(timer, &hundreds_ns, 0, None, std::ptr::null(), 0) != 0
+                };
+                if ok {
+                    let handles = [timer, q.wake_event.0];
+                    let _ = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 250) };
+                } else {
+                    seq_wait_fallback = true;
+                }
+            }
+            if seq_wait_fallback {
+                let handles = [q.wake_event.0];
+                let ms = wait_dur.as_millis().clamp(1, 50) as u32;
+                let _ = unsafe { WaitForMultipleObjects(1, handles.as_ptr(), 0, ms) };
+            }
+        } else {
+            let handles = [q.wake_event.0];
+            let rc = unsafe { WaitForMultipleObjects(1, handles.as_ptr(), 0, 250) };
+            let _ = rc == WAIT_OBJECT_0;
+        }
+    }
+
+    if !timer.is_null() {
+        unsafe { CloseHandle(timer) };
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn run_packet_rx_loop(
+    self_pid: u32,
+    stop: Arc<AtomicBool>,
+    net_rx: Arc<crate::windivert_ffi::api::WinDivertHandle>,
+    delay_q: Arc<DelayQueue>,
+    policy_rw: Arc<RwLock<Arc<CompiledPolicy>>>,
+    shaper_st: Arc<Mutex<ShaperMutableState>>,
+    procs: Arc<RwLock<ProcessTable>>,
+    flows: Arc<RwLock<FlowTable>>,
+    dns_cache: Arc<RwLock<DomainIpCache>>,
+    counters: Arc<RuntimeCounters>,
+) {
+    let mut buf = vec![0u8; WINDIVERT_MTU_MAX];
+    let mut addr = WinDivertAddress::default();
+    let mut seq = 0u64;
+    let mut last_reseed = Instant::now();
+
+    while !stop.load(AtomicOrd::Relaxed) {
+        let len = match net_rx.recv(&mut buf, &mut addr) {
+            Ok(n) => n,
+            Err(_) => {
+                if stop.load(AtomicOrd::Relaxed) {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let raw = &buf[..len];
+        let now = Instant::now();
+        let now_ms = current_unix_ms();
+
+        let pol = match policy_rw.read() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+
+        let outbound = addr.outbound();
+        let Some(parsed) = parse_ip_packet(raw, outbound) else {
+            counters.packets_passed.fetch_add(1, AtomicOrd::Relaxed);
+            let _ = net_rx.send(raw, &addr);
+            continue;
+        };
+
+        // Passively snoop inbound DNS responses without hijacking or delaying DNS
+        if !outbound && parsed.src_port == 53 && parsed.payload_offset < raw.len() {
+            if let Ok(mut cache) = dns_cache.write() {
+                cache.snoop_dns_response(&raw[parsed.payload_offset..], now);
+            }
+        }
+
+        // Fast zero-overhead bypass if engine stopped / global bypass / no active rules
+        if !pol.has_shaping_rules(now_ms) {
+            counters.packets_passed.fetch_add(1, AtomicOrd::Relaxed);
+            let _ = net_rx.send(raw, &addr);
+            continue;
+        }
+
+        let fk = parsed.flow_key();
+        let mut pid_opt = flows.read().ok().and_then(|f| f.lookup(&fk));
+        if pid_opt.is_none() && now.duration_since(last_reseed) >= Duration::from_millis(250) {
+            last_reseed = now;
+            seed_iphelper_flows(&flows);
+            pid_opt = flows.read().ok().and_then(|f| f.lookup(&fk));
+        }
+
+        // Mandatory self-PID exemption so GUI <-> Daemon loopback or probes are never touched
+        if pid_opt == Some(self_pid) {
+            counters.packets_passed.fetch_add(1, AtomicOrd::Relaxed);
+            let _ = net_rx.send(raw, &addr);
+            continue;
+        }
+
+        let proc_meta = pid_opt.and_then(|pid| procs.read().ok().and_then(|t| t.get(pid)));
+        let domain_opt = dns_cache
+            .read()
+            .ok()
+            .and_then(|c| c.lookup(parsed.remote_ip, now).map(ToOwned::to_owned));
+
+        let verdict = {
+            let mut st = match shaper_st.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            evaluate_packet(
+                &pol,
+                &mut st,
+                &parsed,
+                proc_meta.as_ref(),
+                domain_opt.as_deref(),
+                now,
+                now_ms,
+            )
+        };
+
+        match verdict {
+            PacketVerdict::Bypass => {
+                counters.packets_passed.fetch_add(1, AtomicOrd::Relaxed);
+                let _ = net_rx.send(raw, &addr);
+            }
+            PacketVerdict::Block => {
+                counters.packets_blocked.fetch_add(1, AtomicOrd::Relaxed);
+            }
+            PacketVerdict::Drop => {
+                counters.packets_dropped.fetch_add(1, AtomicOrd::Relaxed);
+            }
+            PacketVerdict::Deliver {
+                release_at,
+                delayed,
+                duplicate,
+            } => {
+                counters.packets_shaped.fetch_add(1, AtomicOrd::Relaxed);
+                if duplicate {
+                    let _ = net_rx.send(raw, &addr);
+                }
+                if !delayed {
+                    let _ = net_rx.send(raw, &addr);
+                } else {
+                    counters.packets_delayed.fetch_add(1, AtomicOrd::Relaxed);
+                    seq = seq.wrapping_add(1);
+                    let item = ScheduledPacket {
+                        release_at,
+                        seq,
+                        data: raw.to_vec(),
+                        addr,
+                    };
+                    if !delay_q.push(item, &counters, pol.max_queue_bytes) {
+                        // Queue full: already counted as dropped inside push()
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn seed_process_table(proc_table: &Arc<RwLock<ProcessTable>>) {
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    static PATH_CACHE: Mutex<Option<HashMap<(u32, String), String>>> = Mutex::new(None);
+    let mut cache = PATH_CACHE
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or_default();
+
+    let mut live = Vec::with_capacity(256);
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == -1isize as *mut core::ffi::c_void || snap.is_null() {
+            *PATH_CACHE.lock().unwrap() = Some(cache);
+            return;
+        }
+        let mut entry: PROCESSENTRY32W = zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let pid = entry.th32ProcessID;
+                let ppid = entry.th32ParentProcessID;
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if pid > 4 && !name.is_empty() {
+                    let key = (pid, name.to_ascii_lowercase());
+                    let exe_path = if let Some(hit) = cache.get(&key) {
+                        hit.clone()
+                    } else {
+                        let mut resolved = None;
+                        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                        if !h.is_null() {
+                            let mut buf = [0u16; 1024];
+                            let mut sz = buf.len() as u32;
+                            if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut sz) != 0
+                                && sz > 0
+                            {
+                                resolved = Some(String::from_utf16_lossy(&buf[..sz as usize]));
+                            }
+                            CloseHandle(h);
+                        }
+                        let path = resolved.unwrap_or_else(|| name.clone());
+                        cache.insert(key, path.clone());
+                        path
+                    };
+                    live.push((pid, ppid, name, exe_path));
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+
+    if cache.len() > 2048 {
+        cache.clear();
+    }
+    *PATH_CACHE.lock().unwrap() = Some(cache);
+
+    if let Ok(mut w) = proc_table.write() {
+        w.update_snapshot(live, Instant::now());
+    }
+}
+
+#[cfg(windows)]
+fn seed_iphelper_flows(flow_table: &Arc<RwLock<FlowTable>>) {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCPTABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    let mut items: Vec<(FlowKey, u32)> = Vec::with_capacity(256);
+
+    unsafe {
+        // TCPv4 active table
+        let mut sz = 0u32;
+        let r1 = GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut sz,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+        if (r1 == ERROR_INSUFFICIENT_BUFFER || r1 == NO_ERROR) && sz > 0 {
+            let mut buf = vec![0u8; sz as usize];
+            if GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut sz,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            ) == NO_ERROR
+            {
+                let tbl = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+                let rows = std::slice::from_raw_parts(tbl.table.as_ptr(), tbl.dwNumEntries as usize);
+                for row in rows {
+                    if row.dwRemoteAddr == 0 {
+                        continue;
+                    }
+                    let [la, lb, lc, ld] = row.dwLocalAddr.to_le_bytes();
+                    let [ra, rb, rc, rd] = row.dwRemoteAddr.to_le_bytes();
+                    items.push((
+                        FlowKey {
+                            proto: 6,
+                            local_ip: IpAddr::V4(Ipv4Addr::new(la, lb, lc, ld)),
+                            local_port: u16::from_be(row.dwLocalPort as u16),
+                            remote_ip: IpAddr::V4(Ipv4Addr::new(ra, rb, rc, rd)),
+                            remote_port: u16::from_be(row.dwRemotePort as u16),
+                        },
+                        row.dwOwningPid,
+                    ));
+                }
+            }
+        }
+
+        // UDPv4 bound sockets (wildcard remote 0.0.0.0:0 -> stored in port_fallback!)
+        let mut usz = 0u32;
+        let u1 = GetExtendedUdpTable(
+            std::ptr::null_mut(),
+            &mut usz,
+            0,
+            AF_INET as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        );
+        if (u1 == ERROR_INSUFFICIENT_BUFFER || u1 == NO_ERROR) && usz > 0 {
+            let mut buf = vec![0u8; usz as usize];
+            if GetExtendedUdpTable(
+                buf.as_mut_ptr().cast(),
+                &mut usz,
+                0,
+                AF_INET as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            ) == NO_ERROR
+            {
+                let tbl = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
+                let rows = std::slice::from_raw_parts(tbl.table.as_ptr(), tbl.dwNumEntries as usize);
+                for row in rows {
+                    let [la, lb, lc, ld] = row.dwLocalAddr.to_le_bytes();
+                    items.push((
+                        FlowKey {
+                            proto: 17,
+                            local_ip: IpAddr::V4(Ipv4Addr::new(la, lb, lc, ld)),
+                            local_port: u16::from_be(row.dwLocalPort as u16),
+                            remote_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                            remote_port: 0,
+                        },
+                        row.dwOwningPid,
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Ok(mut w) = flow_table.write() {
+        for (k, pid) in items {
+            w.insert(k, pid);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_table_builds_ancestor_chain_and_retains_ttl_grace_period() {
+        let mut tbl = ProcessTable::default();
+        let t0 = Instant::now();
+        tbl.update_snapshot(
+            vec![
+                (100, 1, "pwsh.exe".to_owned(), r"C:\pwsh.exe".to_owned()),
+                (200, 100, "aria2c.exe".to_owned(), r"C:\aria2c.exe".to_owned()),
+            ],
+            t0,
+        );
+        let child = tbl.get(200).unwrap();
+        assert_eq!(child.parent_name.as_deref(), Some("pwsh.exe"));
+        assert_eq!(child.ancestors_lower, vec!["aria2c.exe", "pwsh.exe"]);
+
+        // Exited PID stays alive within 10s grace period
+        tbl.update_snapshot(vec![(100, 1, "pwsh.exe".to_owned(), r"C:\pwsh.exe".to_owned())], t0 + Duration::from_secs(2));
+        assert!(tbl.get(200).is_some());
+
+        // Expired after 10s TTL
+        tbl.update_snapshot(vec![(100, 1, "pwsh.exe".to_owned(), r"C:\pwsh.exe".to_owned())], t0 + Duration::from_secs(13));
+        assert!(tbl.get(200).is_none());
+    }
+}

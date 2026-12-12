@@ -14,16 +14,23 @@ import {
 } from "../ui";
 import {
   apps,
+  driverBusy,
+  driverStatus,
+  elevateAndStartDriverAction,
   engineRunning,
   exportConfigSnapshotJson,
   helperInstalled,
   importConfigSnapshotJson,
+  installHelperTaskAction,
   pipes,
   preferences,
   pushToast,
+  refreshDriverStatusAction,
   resetAllPreferences,
   rules,
+  settingsActiveSection,
   toggleEngine,
+  uninstallHelperTaskAction,
   updatePreferences,
 } from "../store/miopipeStore";
 import {
@@ -45,7 +52,8 @@ export function SettingsPage() {
   const prefs = () => preferences();
   const dark = () => isDark();
   const apiStatus = () => agentApiStatus();
-  const activeSection = signal<SettingsCategory>("general");
+  const drv = () => driverStatus();
+  const activeSection = settingsActiveSection;
   const historyOpen = signal(false);
   const skillBadge = (): { label: string; tone: "success" | "warning" | "neutral" } => {
     switch (apiStatus().skillState) {
@@ -386,8 +394,14 @@ export function SettingsPage() {
         iconColor={dark() ? "#30D158" : "#248A3D"}
         right={
           <UiBadge
-            label={helperInstalled() ? t("settingsDriverBadgeReady") : t("settingsDriverBadgeMock")}
-            tone={helperInstalled() ? "success" : "warning"}
+            label={
+              drv().active
+                ? t("settingsDriverBadgeActive")
+                : drv().helperRegistered
+                  ? t("settingsDriverBadgeReady")
+                  : t("settingsDriverBadgeMock")
+            }
+            tone={drv().active ? "success" : drv().helperRegistered ? "primary" : "warning"}
           />
         }
       >
@@ -401,19 +415,33 @@ export function SettingsPage() {
                 {t("settingsHelperDesc")}
               </Text>
             </View>
-            <UiButton
-              size="sm"
-              variant={helperInstalled() ? "secondary" : "primary"}
-              label={helperInstalled() ? t("settingsHelperUninstall") : t("settingsHelperInstall")}
-              onPress={() => {
-                const next = !helperInstalled();
-                helperInstalled.set(next);
-                pushToast({
-                  title: next ? t("settingsHelperToastOn") : t("settingsHelperToastOff"),
-                  tone: next ? "success" : "info",
-                });
-              }}
-            />
+            <View class="flex-row items-center gap-1.5 shrink-0">
+              {!drv().active && !drv().isElevated && (
+                <UiButton
+                  size="sm"
+                  variant="secondary"
+                  icon="zap"
+                  disabled={driverBusy()}
+                  label={t("settingsElevateStartBtn")}
+                  onPress={() => {
+                    void elevateAndStartDriverAction();
+                  }}
+                />
+              )}
+              <UiButton
+                size="sm"
+                variant={drv().helperRegistered ? "secondary" : "primary"}
+                disabled={driverBusy()}
+                label={drv().helperRegistered ? t("settingsHelperUninstall") : t("settingsHelperInstall")}
+                onPress={() => {
+                  if (drv().helperRegistered) {
+                    void uninstallHelperTaskAction();
+                  } else {
+                    void installHelperTaskAction();
+                  }
+                }}
+              />
+            </View>
           </View>
 
           <View class="flex-row items-center justify-between gap-2 pt-2 border-t border-black/[0.05] dark:border-white/[0.06]">
@@ -424,11 +452,37 @@ export function SettingsPage() {
                 color={engineRunning() ? (dark() ? "#30D158" : "#248A3D") : dark() ? "#98989D" : "#5C5C62"}
               />
               <View class="min-w-0 flex-1">
-                <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
-                  {engineRunning() ? t("settingsWinDivertStatusOn") : t("settingsWinDivertStatusOff")}
-                </Text>
+                <View class="flex-row items-center gap-2 flex-wrap">
+                  <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+                    {engineRunning() ? t("settingsWinDivertStatusOn") : t("settingsWinDivertStatusOff")}
+                  </Text>
+                  <UiBadge
+                    label={
+                      drv().mode === "daemon"
+                        ? t("settingsDriverModeDaemon", { pid: drv().daemonPid ?? "-" })
+                        : drv().mode === "in_process"
+                          ? t("settingsDriverModeInProcess", { pid: "-" })
+                          : t("settingsDriverModeMonitor")
+                    }
+                    tone={drv().active ? "success" : "neutral"}
+                  />
+                </View>
                 <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D]">
                   {t("settingsWinDivertDesc")}
+                </Text>
+                <Text
+                  class="text-[11px] text-[#5C5C62] dark:text-[#8E8E93] mt-0.5 truncate"
+                  style={TABULAR_NUMS_STYLE}
+                >
+                  {t("settingsDriverLiveStats", {
+                    passed: Math.round(drv().packetsPassed),
+                    shaped: Math.round(drv().packetsShaped),
+                    delayed: Math.round(drv().packetsDelayed),
+                    dropped: Math.round(drv().packetsDropped),
+                    blocked: Math.round(drv().packetsBlocked),
+                    flows: drv().flowEntries,
+                    dns: drv().dnsCacheEntries,
+                  })}
                 </Text>
               </View>
             </View>
@@ -442,13 +496,59 @@ export function SettingsPage() {
 
           <View class="flex-row items-center justify-between gap-2 pt-2 border-t border-black/[0.05] dark:border-white/[0.06]">
             <View class="flex-row items-center gap-2 min-w-0 flex-1">
-              <Icon name="check" size={14} color={dark() ? "#30D158" : "#248A3D"} />
-              <Text class="text-[12px] text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
-                {t("settingsWinDivertSignCheck")}
+              <Icon
+                name={drv().driverFilesPresent && drv().driverSignatureValid ? "check" : "shieldAlert"}
+                size={14}
+                color={
+                  drv().driverFilesPresent && drv().driverSignatureValid
+                    ? dark()
+                      ? "#30D158"
+                      : "#248A3D"
+                    : dark()
+                      ? "#FF9F0A"
+                      : "#C96400"
+                }
+              />
+              <View class="min-w-0 flex-1">
+                <Text class="text-[12px] text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                  {t("settingsWinDivertSignCheck")}
+                </Text>
+                {drv().driverDir && (
+                  <Text
+                    class="text-[10.5px] text-[#5C5C62] dark:text-[#8E8E93] truncate"
+                    style={TABULAR_NUMS_STYLE}
+                  >
+                    {drv().driverDir}
+                  </Text>
+                )}
+              </View>
+            </View>
+            <View class="flex-row items-center gap-1.5 shrink-0">
+              <UiBadge
+                label={
+                  drv().driverFilesPresent && drv().driverSignatureValid
+                    ? t("settingsWinDivertSigValid", { version: drv().driverVersion })
+                    : t("settingsWinDivertSigMissing")
+                }
+                tone={drv().driverFilesPresent && drv().driverSignatureValid ? "success" : "warning"}
+              />
+              <UiButton
+                size="xs"
+                variant="ghost"
+                icon="rotateCcw"
+                accessibilityLabel="刷新驱动状态"
+                onPress={refreshDriverStatusAction}
+              />
+            </View>
+          </View>
+
+          {drv().lastError && (
+            <View class="rounded-[9px] px-2.5 py-2 bg-[#FF3B30]/10 border border-[#FF3B30]/25">
+              <Text class="text-[11px] text-[#C92A22] dark:text-[#FF6961] truncate">
+                {drv().lastError}
               </Text>
             </View>
-            <UiBadge label={t("settingsWinDivertM2Badge")} tone="neutral" />
-          </View>
+          )}
         </View>
       </AppleCard>
 
