@@ -18,7 +18,9 @@ jobs:
   build-windows:
     name: Build Windows x64 (Inno Setup + Portable ZIP)
     runs-on: windows-latest
-    shell: pwsh
+    defaults:
+      run:
+        shell: pwsh
 
     steps:
       - name: Checkout repository
@@ -26,11 +28,13 @@ jobs:
 
       - name: Resolve release version
         id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           $raw = if ($env:GITHUB_REF_TYPE -eq "tag") {
             $env:GITHUB_REF_NAME
           } else {
-            "${{ github.event.inputs.version }}"
+            "$env:INPUT_VERSION"
           }
           $clean = $raw.Trim().TrimStart("v", "V")
           if (-not $clean) { $clean = "0.0.1" }
