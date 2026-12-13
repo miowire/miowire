@@ -1,8 +1,8 @@
 {
   "name": "MioPipe",
   "id": "com.miopipe.app",
-  "version": "0.0.1",
-  "build": 1,
+  "version": "0.0.2",
+  "build": 2,
   "icon": "assets/icon.png",
   "theme": "theme.json",
   "appearance": "system",

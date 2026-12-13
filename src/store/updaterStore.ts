@@ -72,9 +72,9 @@ let startupScheduled = false;
 
 export function getCurrentAppVersion(): string {
   try {
-    return shellInfo().version || "0.0.1";
+    return shellInfo().version || "0.0.2";
   } catch {
-    return "0.0.1";
+    return "0.0.2";
   }
 }
 
