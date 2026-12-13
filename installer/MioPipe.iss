@@ -50,4 +50,4 @@ Name: "{autodesktop}\MioPipe"; Filename: "{app}\MioPipe.exe"; Tasks: desktopicon
 Filename: "{app}\MioPipe.exe"; Description: "{cm:LaunchProgram,MioPipe}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""MioPipeDriverHelper"" /F"; Flags: runhidden; RunOnceId: "RemoveMioPipeHelper"
+Filename: "{app}\bin\miopipe-daemon.exe"; Parameters: "--uninstall-helper"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveMioPipeHelper"

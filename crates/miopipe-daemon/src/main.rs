@@ -3,6 +3,8 @@
 //! Invoked via Windows Scheduled Task (UAC-free once installed) or temporary `runas`.
 //! Monitors GUI parent PID every 500ms and tears down all WinDivert handles immediately on exit.
 
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -276,6 +278,16 @@ pub fn run_control_server(
 }
 
 fn main() {
+    if std::env::args().skip(1).any(|arg| arg == "--uninstall-helper") {
+        if miopipe_engine::helper::helper_task_exists_for_current_user() {
+            if let Err(err) = miopipe_engine::helper::uninstall_helper_task() {
+                eprintln!("miopipe-daemon: uninstall helper failed: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     let cfg = match parse_cli_args() {
         Ok(c) => c,
         Err(err) => {

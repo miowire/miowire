@@ -447,6 +447,18 @@ pub fn install_helper_task() -> Result<(), String> {
     res
 }
 
+pub fn helper_task_exists_for_current_user() -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let task_name = task_name_for_current_user();
+    cmd_no_window("schtasks.exe")
+        .args(["/Query", "/TN", &task_name])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
 pub fn uninstall_helper_task() -> Result<(), String> {
     if !cfg!(windows) {
         return Ok(());
