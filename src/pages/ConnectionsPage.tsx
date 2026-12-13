@@ -39,6 +39,7 @@ import {
   elevateAndStartDriverAction,
   engineRunning,
   globalBypass,
+  installHelperTaskAction,
   inspectedConnectionId,
   openAppDetail,
   openEngineSettings,
@@ -895,24 +896,49 @@ export function ConnectionsPage() {
             />
           </View>
           <View class="flex-row items-center gap-1.5 shrink-0">
-            {!driverStatus().isElevated && (
-              <UiButton
-                size="sm"
-                variant="primary"
-                icon="zap"
-                disabled={driverBusy()}
-                label={t("connElevationStartBtn")}
-                onPress={() => {
-                  void elevateAndStartDriverAction();
-                }}
-              />
+            {!driverStatus().isElevated && !driverStatus().helperRegistered ? (
+              <>
+                <UiButton
+                  size="sm"
+                  variant="primary"
+                  icon="shield"
+                  disabled={driverBusy()}
+                  label={t("authPermanentBtn")}
+                  onPress={() => {
+                    void installHelperTaskAction();
+                  }}
+                />
+                <UiButton
+                  size="sm"
+                  variant="secondary"
+                  icon="zap"
+                  disabled={driverBusy()}
+                  label={t("authOnceBtn")}
+                  onPress={() => {
+                    void elevateAndStartDriverAction();
+                  }}
+                />
+              </>
+            ) : (
+              <>
+                <UiButton
+                  size="sm"
+                  variant="primary"
+                  icon="play"
+                  disabled={driverBusy()}
+                  label={t("authStartNowBtn")}
+                  onPress={() => {
+                    void elevateAndStartDriverAction();
+                  }}
+                />
+                <UiButton
+                  size="sm"
+                  variant="secondary"
+                  label={t("authSettingsBtn")}
+                  onPress={openEngineSettings}
+                />
+              </>
             )}
-            <UiButton
-              size="sm"
-              variant="secondary"
-              label={t("connElevationSettingsBtn")}
-              onPress={openEngineSettings}
-            />
           </View>
         </View>
       )}

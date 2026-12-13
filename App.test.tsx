@@ -11,6 +11,8 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
   // 1. Overview & unified sidebar bypass toggle
   await app.waitFor("下载速率 (↓)");
   await app.waitFor("上传速率 (↑)");
+  await app.waitFor("永久授权 (免 UAC)");
+  await app.waitFor("单次授权");
   await app.waitFor("豁免本机回环 (127.0.0.1)");
   expect(app.texts()).not.toContain("全局直通开关");
   await app.press("label:豁免本机回环");
@@ -146,8 +148,8 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
   await app.waitFor("按应用汇总");
   await app.waitFor("按连接明细");
   await app.waitFor("当前为非管理员模式且驱动未启动，暂无法读取单应用与单连接实时网速");
-  await app.waitFor("提权启动");
-  await app.waitFor("免 UAC 设置");
+  await app.waitFor("永久授权 (免 UAC)");
+  await app.waitFor("单次授权");
   await app.waitFor("控流策略");
   await app.waitFor("下载速率");
   await app.waitFor("上传速率");

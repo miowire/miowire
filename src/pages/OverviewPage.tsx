@@ -31,6 +31,7 @@ import {
   getAppRuntime,
   getPipeLiveSpeed,
   globalBypass,
+  installHelperTaskAction,
   navigateTab,
   nowTickMs,
   openAppDetail,
@@ -39,7 +40,6 @@ import {
   openRuleDetail,
   pipes,
   preferences,
-  pushToast,
   rules,
   setItemCountdown,
   systemLiveDownBps,
@@ -84,31 +84,49 @@ export function OverviewPage() {
             </Text>
           </View>
           <View class="flex-row items-center gap-2 shrink-0">
-            {!driverStatus().isElevated && (
-              <UiButton
-                size="sm"
-                variant="primary"
-                icon="zap"
-                disabled={driverBusy()}
-                label={t("overviewElevateNowBtn")}
-                onPress={() => {
-                  void elevateAndStartDriverAction();
-                }}
-              />
+            {!driverStatus().isElevated && !driverStatus().helperRegistered ? (
+              <>
+                <UiButton
+                  size="sm"
+                  variant="primary"
+                  icon="shield"
+                  disabled={driverBusy()}
+                  label={t("authPermanentBtn")}
+                  onPress={() => {
+                    void installHelperTaskAction();
+                  }}
+                />
+                <UiButton
+                  size="sm"
+                  variant="secondary"
+                  icon="zap"
+                  disabled={driverBusy()}
+                  label={t("authOnceBtn")}
+                  onPress={() => {
+                    void elevateAndStartDriverAction();
+                  }}
+                />
+              </>
+            ) : (
+              <>
+                <UiButton
+                  size="sm"
+                  variant="primary"
+                  icon="play"
+                  disabled={driverBusy()}
+                  label={t("authStartNowBtn")}
+                  onPress={() => {
+                    void elevateAndStartDriverAction();
+                  }}
+                />
+                <UiButton
+                  size="sm"
+                  variant="secondary"
+                  label={t("authSettingsBtn")}
+                  onPress={openEngineSettings}
+                />
+              </>
             )}
-            <UiButton
-              size="sm"
-              variant="secondary"
-              label={t("overviewM1Action")}
-              onPress={() => {
-                openEngineSettings();
-                pushToast({
-                  title: t("overviewM1ToastTitle"),
-                  description: t("overviewM1ToastDesc"),
-                  tone: "info",
-                });
-              }}
-            />
           </View>
         </View>
       )}

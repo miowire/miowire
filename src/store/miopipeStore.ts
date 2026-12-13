@@ -248,14 +248,23 @@ export async function installHelperTaskAction(): Promise<void> {
   try {
     const res = await TrafficEngine.installHelperTask();
     applyDriverStatus(res.status);
-    if (res.ok && engineRunning() && !globalBypass()) {
-      applyDriverStatus(TrafficEngine.syncPolicy(buildEnginePolicyJson()));
+    if (res.ok) {
+      engineRunning.set(true);
+      globalBypass.set(false);
+      const started = await TrafficEngine.startEngine(buildEnginePolicyJson(), false);
+      applyDriverStatus(started.status);
+      pushToast({
+        title: started.ok ? "永久授权已就绪，驱动已自动启动" : "免 UAC 计划任务助手已就绪",
+        description: started.ok ? started.message : res.message,
+        tone: started.ok ? "success" : "warning",
+      });
+    } else {
+      pushToast({
+        title: "安装后台助手未完成",
+        description: res.message,
+        tone: "warning",
+      });
     }
-    pushToast({
-      title: res.ok ? "免 UAC 计划任务助手已就绪" : "安装后台助手未完成",
-      description: res.message,
-      tone: res.ok ? "success" : "warning",
-    });
   } catch (err) {
     pushToast({
       title: "安装后台助手失败",
