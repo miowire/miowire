@@ -17,15 +17,19 @@ import {
   ContextMenu,
   DataTable,
   Dialog,
+  Editor,
   Input,
   Menu,
   MenuItem,
   MenuSeparator,
   Popover,
+  ResizablePanel,
+  ResizablePanelGroup,
   Select,
   Slider,
   Submenu,
   Switch,
+  Tree,
   type DataTableCell,
   type DataTableClasses,
   type DataTableColumn,
@@ -34,7 +38,17 @@ import {
   type DataTableProps,
   type DataTableRef,
   type DataTableSort,
+  type EditorClasses,
+  type EditorProps,
+  type EditorRef,
+  type EditorSearchResult,
+  type ResizablePanelGroupProps,
+  type ResizablePanelProps,
   type SelectItem,
+  type TreeEntry,
+  type TreeItem,
+  type TreeProps,
+  type TreeRef,
 } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
 import {
@@ -1398,7 +1412,7 @@ export function UiToastStack(props: {
   onDismiss: (id: string) => void;
 }) {
   return (
-    <View class="pointer-events-none absolute left-3.5 bottom-3.5 flex-col gap-2 max-w-[320px]">
+    <View class="pointer-events-none absolute right-3.5 bottom-10 flex-col gap-2 max-w-[320px]">
       {props.items.map((item) => (
         <ToastItemCard item={item} onDismiss={props.onDismiss} />
       ))}
@@ -1453,3 +1467,103 @@ export function AppleDataTable<T = Record<string, unknown>>(props: DataTableProp
 }
 
 export const UiDataTable = AppleDataTable;
+
+export type {
+  EditorClasses,
+  EditorProps,
+  EditorRef,
+  EditorSearchResult,
+  ResizablePanelGroupProps,
+  ResizablePanelProps,
+  TreeEntry,
+  TreeItem,
+  TreeProps,
+  TreeRef,
+};
+
+export function UiSplitPaneGroup(props: ResizablePanelGroupProps) {
+  const isVertical = () => props.axis === "vertical";
+  return (
+    <ResizablePanelGroup
+      handleClass={
+        isVertical()
+          ? "h-[9px] bg-black/[0.03] dark:bg-white/[0.03] group-hover:bg-[#007AFF]/14 group-active:bg-[#007AFF]/22 transition-colors"
+          : "w-[9px] bg-black/[0.03] dark:bg-white/[0.03] group-hover:bg-[#007AFF]/14 group-active:bg-[#007AFF]/22 transition-colors"
+      }
+      renderHandle={(ctx) => {
+        const active = ctx.state !== "idle";
+        if (ctx.axis === "vertical") {
+          return (
+            <View class="h-[9px] w-full items-center justify-center">
+              <View class="w-full h-[1px] bg-black/[0.09] dark:bg-white/[0.11] items-center justify-center">
+                <View
+                  class={`h-[4px] w-12 rounded-full transition-colors ${
+                    active ? "bg-[#007AFF] dark:bg-[#0A84FF]" : "bg-[#8E8E93] dark:bg-[#98989D]"
+                  }`}
+                />
+              </View>
+            </View>
+          );
+        }
+        return (
+          <View class="w-[9px] h-full items-center justify-center">
+            <View class="h-full w-[1px] bg-black/[0.09] dark:bg-white/[0.11] items-center justify-center">
+              <View
+                class={`w-[4px] h-9 rounded-full transition-colors ${
+                  active ? "bg-[#007AFF] dark:bg-[#0A84FF]" : "bg-[#8E8E93] dark:bg-[#98989D]"
+                }`}
+              />
+            </View>
+          </View>
+        );
+      }}
+      {...props}
+    />
+  );
+}
+
+export function UiSplitPane(props: ResizablePanelProps) {
+  return <ResizablePanel {...props} />;
+}
+
+export function AppleCodeEditor(props: EditorProps) {
+  const defaultClasses: EditorClasses = {
+    gutter: "px-2 bg-black/[0.02] dark:bg-white/[0.025] border-r border-black/[0.05] dark:border-white/[0.06]",
+    lineNumber: "text-[#8E8E93] dark:text-[#636366] text-[11px]",
+    activeLineNumber: "text-[#1D1D1F] dark:text-[#F5F5F7] font-semibold",
+    foldMarker: "text-[#8E8E93] hover:text-[#1D1D1F] dark:text-[#8E8E93] dark:hover:text-[#F5F5F7]",
+    content: "px-2.5 py-1.5",
+    activeLine: "bg-black/[0.03] dark:bg-white/[0.04]",
+    selection: "bg-[#007AFF]/20 dark:bg-[#0A84FF]/30",
+    searchMatch: "bg-[#FF9F0A]/28 dark:bg-[#FF9F0A]/32 rounded-[2px]",
+    currentSearchMatch: "bg-[#FF9500]/55 dark:bg-[#FF9F0A]/60 rounded-[2px]",
+    indentGuide: "bg-black/[0.07] dark:bg-white/[0.08]",
+    placeholder: "text-[#8E8E93] dark:text-[#636366]",
+  };
+
+  return (
+    <Editor
+      fontSize={12}
+      lineHeight={18}
+      lineNumbers
+      folding
+      highlighting
+      scrollBeyondLastLine={false}
+      class={`flex-1 min-h-0 rounded-[8px] border border-black/[0.07] dark:border-white/[0.09] bg-[#F8F8FA] dark:bg-[#141416] text-[#1D1D1F] dark:text-[#E5E5EA] overflow-hidden ${props.class ?? ""}`}
+      {...props}
+      classes={{ ...defaultClasses, ...(props.classes ?? {}) }}
+    />
+  );
+}
+
+export const UiCodeEditor = AppleCodeEditor;
+
+export function UiTree(props: TreeProps) {
+  return (
+    <Tree
+      listClass="p-1.5 flex-col gap-0.5"
+      itemClass="group rounded-[7px] px-2 py-1 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] selected:bg-[#007AFF]/[0.13] dark:selected:bg-[#0A84FF]/[0.20] transition-colors"
+      {...props}
+    />
+  );
+}

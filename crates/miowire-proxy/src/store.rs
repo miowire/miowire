@@ -17,6 +17,8 @@ use crate::ws_sse::{SseEventRecord, WsFrameRecord};
 pub const INLINE_BODY_LIMIT: usize = 64 * 1024;
 pub const MAX_SPOOL_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 512 * 1024;
+const MAX_BODY_SEARCH_BYTES: usize = 128 * 1024;
+const MAX_IMAGE_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 
 pub fn current_unix_ms() -> u64 {
     SystemTime::now()
@@ -113,9 +115,13 @@ pub struct BodyPayloadView {
     pub truncated: bool,
     pub is_binary: bool,
     pub content_encoding: String,
+    pub content_type: String,
     pub text: String,
     pub pretty_json: Option<String>,
     pub hex_preview: String,
+    pub image_data_uri: Option<String>,
+    pub image_width: Option<u32>,
+    pub image_height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +130,9 @@ pub struct FlowDetail {
     pub summary: FlowSummary,
     pub request_headers: Vec<HeaderEntry>,
     pub response_headers: Vec<HeaderEntry>,
+    pub query_params: Vec<HeaderEntry>,
+    pub request_cookies: Vec<HeaderEntry>,
+    pub response_cookies: Vec<HeaderEntry>,
     pub request_body: BodyPayloadView,
     pub response_body: BodyPayloadView,
     pub ws_frames: Vec<WsFrameRecord>,
@@ -135,7 +144,8 @@ pub struct FlowDetail {
 #[serde(rename_all = "camelCase", default)]
 pub struct FlowQuery {
     pub search: String,
-    pub category: String, // "all" | "json" | "ws" | "sse" | "error"
+    pub search_body: bool,
+    pub category: String, // "all" | "http" | "json" | "text" | "media" | "ws" | "sse" | "error"
     pub host: String,
     pub process: String,
     pub limit: Option<usize>,
@@ -300,8 +310,18 @@ impl CaptureStore {
         }
     }
 
-    pub fn begin_flow(&self, mut summary: FlowSummary, req_headers: Vec<HeaderEntry>, req_body: &[u8]) -> Option<u64> {
-        if !self.is_recording() {
+    pub fn begin_flow(&self, summary: FlowSummary, req_headers: Vec<HeaderEntry>, req_body: &[u8]) -> Option<u64> {
+        self.begin_flow_with_force(summary, req_headers, req_body, false)
+    }
+
+    pub fn begin_flow_with_force(
+        &self,
+        mut summary: FlowSummary,
+        req_headers: Vec<HeaderEntry>,
+        req_body: &[u8],
+        force: bool,
+    ) -> Option<u64> {
+        if !force && !self.is_recording() {
             return None;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -473,20 +493,20 @@ impl CaptureStore {
             .map(|(name, count)| FacetCount { name, count })
             .collect();
         domains.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
-        domains.truncate(40);
+        domains.truncate(100);
 
         let mut processes: Vec<FacetCount> = proc_map
             .into_iter()
             .map(|(name, count)| FacetCount { name, count })
             .collect();
         processes.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
-        processes.truncate(40);
+        processes.truncate(100);
 
-        let search_lc = q.search.trim().to_ascii_lowercase();
+        let search_trimmed = q.search.trim();
         let host_lc = q.host.trim().to_ascii_lowercase();
         let proc_lc = q.process.trim().to_ascii_lowercase();
         let cat = q.category.trim().to_ascii_lowercase();
-        let limit = q.limit.unwrap_or(500).clamp(1, 2000);
+        let limit = q.limit.unwrap_or(1000).clamp(1, 5000);
 
         let mut matched = Vec::with_capacity(limit.min(g.order.len()));
         for &id in g.order.iter().rev() {
@@ -503,7 +523,7 @@ impl CaptureStore {
             if !matches_category(s, &cat) {
                 continue;
             }
-            if !search_lc.is_empty() && !matches_search(s, &search_lc) {
+            if !search_trimmed.is_empty() && !matches_search(flow, search_trimmed, q.search_body) {
                 continue;
             }
             matched.push(s.clone());
@@ -531,12 +551,13 @@ impl CaptureStore {
         let (req_raw, req_trunc) = flow.request_spool.read_bytes();
         let (resp_raw, resp_trunc) = flow.response_spool.read_bytes();
 
+        let req_ct = header_value(&flow.request_headers, "content-type");
         let req_view = build_body_view(
             &req_raw,
             flow.request_spool.byte_len().max(flow.summary.req_bytes),
             req_trunc,
             &req_enc,
-            header_value(&flow.request_headers, "content-type"),
+            req_ct,
         );
         let resp_view = build_body_view(
             &resp_raw,
@@ -550,12 +571,38 @@ impl CaptureStore {
             summary: flow.summary.clone(),
             request_headers: flow.request_headers.clone(),
             response_headers: flow.response_headers.clone(),
+            query_params: parse_query_params(&flow.summary.url),
+            request_cookies: parse_request_cookies(&flow.request_headers),
+            response_cookies: parse_response_cookies(&flow.response_headers),
             request_body: req_view,
             response_body: resp_view,
             ws_frames: flow.ws_frames.clone(),
             sse_events: flow.sse_events.clone(),
             timing: flow.timing.clone(),
         })
+    }
+
+    pub fn get_replay_source(&self, id: u64) -> Option<(String, String, Vec<HeaderEntry>, Vec<u8>)> {
+        let g = self.inner.lock().ok()?;
+        let flow = g.flows.get(&id)?;
+        let (req_raw, _) = flow.request_spool.read_bytes();
+        let raw_bytes = if !req_raw.is_empty() {
+            req_raw
+        } else {
+            flow.request_body_raw.clone()
+        };
+        let enc = header_value(&flow.request_headers, "content-encoding");
+        let decoded = if enc.is_empty() {
+            raw_bytes
+        } else {
+            decode_content_encoding(&raw_bytes, enc)
+        };
+        Some((
+            flow.summary.method.clone(),
+            flow.summary.url.clone(),
+            flow.request_headers.clone(),
+            decoded,
+        ))
     }
 
     pub fn build_curl(&self, id: u64) -> Option<String> {
@@ -666,6 +713,182 @@ impl CaptureStore {
         }))
         .unwrap_or_default()
     }
+
+    pub fn import_har(&self, har_json: &str) -> Result<usize, String> {
+        let root: Value = serde_json::from_str(har_json)
+            .map_err(|e| format!("HAR JSON 解析失败: {e}"))?;
+        let entries = root
+            .get("log")
+            .and_then(|l| l.get("entries"))
+            .and_then(|e| e.as_array())
+            .ok_or_else(|| "无效的 HAR 1.2 格式：缺少 log.entries 数组".to_owned())?;
+
+        let mut imported = 0usize;
+        for entry in entries {
+            let Some(req) = entry.get("request") else {
+                continue;
+            };
+            let method = req
+                .get("method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("GET")
+                .to_ascii_uppercase();
+            let raw_url = req.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if raw_url.is_empty() {
+                continue;
+            }
+            let (scheme, host, path) = split_url_components(raw_url);
+            let proto = normalize_har_protocol(
+                req.get("httpVersion")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| entry.get("response").and_then(|r| r.get("httpVersion")).and_then(|v| v.as_str()))
+                    .unwrap_or("HTTP/1.1"),
+            );
+            let req_headers = parse_har_headers(req.get("headers"));
+            let req_body_str = req
+                .get("postData")
+                .and_then(|p| p.get("text"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("");
+            let req_bytes = req_body_str.as_bytes();
+
+            let resp = entry.get("response");
+            let status = resp
+                .and_then(|r| r.get("status"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u16;
+            let resp_headers = parse_har_headers(resp.and_then(|r| r.get("headers")));
+            let resp_content = resp.and_then(|r| r.get("content"));
+            let mut content_type = resp_content
+                .and_then(|c| c.get("mimeType"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if content_type.is_empty() {
+                content_type = header_value(&resp_headers, "content-type").to_owned();
+            }
+
+            let resp_bytes: Vec<u8> = if let Some(text) = resp_content.and_then(|c| c.get("text")).and_then(|v| v.as_str()) {
+                let enc = resp_content.and_then(|c| c.get("encoding")).and_then(|v| v.as_str()).unwrap_or("");
+                if enc.eq_ignore_ascii_case("base64") {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(text.trim())
+                        .unwrap_or_else(|_| text.as_bytes().to_vec())
+                } else {
+                    text.as_bytes().to_vec()
+                }
+            } else {
+                Vec::new()
+            };
+
+            let total_ms = entry.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0).round() as u32;
+            let timings = entry.get("timings");
+            let timing = FlowTiming {
+                dns_tcp_ms: timings.and_then(|t| t.get("connect")).and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0).round() as u32,
+                tls_ms: timings.and_then(|t| t.get("ssl")).and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0).round() as u32,
+                ttfb_ms: timings.and_then(|t| t.get("wait")).and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0).round() as u32,
+                download_ms: timings.and_then(|t| t.get("receive")).and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0).round() as u32,
+                total_ms,
+            };
+
+            let started_at_ms = current_unix_ms();
+            let id = self.begin_flow_with_force(
+                FlowSummary {
+                    id: 0,
+                    started_at_ms,
+                    method,
+                    scheme,
+                    host,
+                    path,
+                    url: raw_url.to_owned(),
+                    status,
+                    protocol: proto.clone(),
+                    content_type: content_type.clone(),
+                    req_bytes: req_bytes.len() as u64,
+                    resp_bytes: resp_bytes.len() as u64,
+                    duration_ms: total_ms,
+                    state: "active".to_owned(),
+                    process_pid: None,
+                    process_name: "HAR Import".to_owned(),
+                    process_path: String::new(),
+                    message_count: 0,
+                    error: None,
+                },
+                req_headers,
+                req_bytes,
+                true,
+            );
+            if let Some(fid) = id {
+                // Note: response body inside HAR content is already decoded, strip content-encoding
+                // header if present so detail view does not attempt double-decompression.
+                let clean_resp_headers: Vec<HeaderEntry> = resp_headers
+                    .into_iter()
+                    .filter(|h| !h.name.eq_ignore_ascii_case("content-encoding"))
+                    .collect();
+                self.set_response_head(fid, status, Some(&proto), clean_resp_headers, content_type);
+                let total_len = resp_bytes.len() as u64;
+                self.complete_flow(fid, &resp_bytes, total_len, timing, None);
+                imported += 1;
+            }
+        }
+        Ok(imported)
+    }
+}
+
+fn parse_har_headers(val: Option<&Value>) -> Vec<HeaderEntry> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(|v| v.as_str())?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let value = item.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            Some(HeaderEntry {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn normalize_har_protocol(raw: &str) -> String {
+    let lc = raw.trim().to_ascii_lowercase();
+    if lc.contains("h3") || lc.contains("http/3") {
+        "H3->H2".to_owned()
+    } else if lc == "h2" || lc.contains("http/2") {
+        "H2".to_owned()
+    } else if lc.contains("ws") {
+        "WS".to_owned()
+    } else if lc.contains("sse") {
+        "SSE".to_owned()
+    } else if lc.contains("tunnel") {
+        "TUNNEL".to_owned()
+    } else {
+        "HTTP/1.1".to_owned()
+    }
+}
+
+fn split_url_components(raw_url: &str) -> (String, String, String) {
+    let (scheme, rest) = match raw_url.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => ("http".to_owned(), raw_url),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => match rest.find('?') {
+            Some(qidx) => (&rest[..qidx], &rest[qidx..]),
+            None => (rest, "/"),
+        },
+    };
+    let host = if let Some(b) = authority.strip_prefix('[') {
+        b.split_once(']').map(|(h, _)| h).unwrap_or(authority)
+    } else {
+        authority.split_once(':').map(|(h, _)| h).unwrap_or(authority)
+    };
+    (scheme, host.to_owned(), path.to_owned())
 }
 
 impl Drop for CaptureStore {
@@ -676,9 +899,28 @@ impl Drop for CaptureStore {
 }
 
 fn matches_category(s: &FlowSummary, cat: &str) -> bool {
+    let ct = s.content_type.to_ascii_lowercase();
     match cat {
         "" | "all" => true,
-        "json" => s.content_type.to_ascii_lowercase().contains("json"),
+        "http" => {
+            !s.protocol.eq_ignore_ascii_case("TUNNEL") && !s.protocol.eq_ignore_ascii_case("WS")
+        }
+        "json" => ct.contains("json"),
+        "text" => {
+            !ct.contains("text/event-stream")
+                && (ct.contains("html")
+                    || ct.contains("javascript")
+                    || ct.contains("ecmascript")
+                    || ct.contains("css")
+                    || ct.contains("xml")
+                    || ct.starts_with("text/"))
+        }
+        "media" => {
+            ct.starts_with("image/")
+                || ct.starts_with("video/")
+                || ct.starts_with("audio/")
+                || ct.contains("font/")
+        }
         "ws" => s.protocol.eq_ignore_ascii_case("WS"),
         "sse" => s.protocol.eq_ignore_ascii_case("SSE"),
         "error" => s.status >= 400 || s.state == "error",
@@ -686,15 +928,94 @@ fn matches_category(s: &FlowSummary, cat: &str) -> bool {
     }
 }
 
-fn matches_search(s: &FlowSummary, needle: &str) -> bool {
-    s.url.to_ascii_lowercase().contains(needle)
-        || s.host.to_ascii_lowercase().contains(needle)
-        || s.path.to_ascii_lowercase().contains(needle)
-        || s.method.to_ascii_lowercase().contains(needle)
-        || s.process_name.to_ascii_lowercase().contains(needle)
-        || s.protocol.to_ascii_lowercase().contains(needle)
-        || s.status.to_string().contains(needle)
-        || s.content_type.to_ascii_lowercase().contains(needle)
+fn matches_status_filter(status: u16, pat: &str) -> bool {
+    if pat.len() == 3 && pat.ends_with("xx") {
+        if let Some(d) = pat.as_bytes().first().and_then(|&b| (b as char).to_digit(10)) {
+            return (status / 100) as u32 == d;
+        }
+    }
+    if let Ok(exact) = pat.parse::<u16>() {
+        return status == exact;
+    }
+    status.to_string().contains(pat)
+}
+
+fn body_contains_needle(storage: &BodyStorage, headers: &[HeaderEntry], needle: &str) -> bool {
+    let raw: std::borrow::Cow<'_, [u8]> = match storage {
+        BodyStorage::Empty => return false,
+        BodyStorage::Inline(v) => std::borrow::Cow::Borrowed(v.as_slice()),
+        BodyStorage::Spool { path, .. } => {
+            let Ok(mut f) = fs::File::open(path) else {
+                return false;
+            };
+            let mut buf = vec![0u8; MAX_BODY_SEARCH_BYTES];
+            let Ok(n) = f.read(&mut buf) else {
+                return false;
+            };
+            buf.truncate(n);
+            std::borrow::Cow::Owned(buf)
+        }
+    };
+    if raw.is_empty() {
+        return false;
+    }
+    let enc = header_value(headers, "content-encoding");
+    let decoded = if enc.is_empty() {
+        raw.into_owned()
+    } else {
+        decode_content_encoding(&raw, enc)
+    };
+    let slice = &decoded[..decoded.len().min(MAX_BODY_SEARCH_BYTES)];
+    String::from_utf8_lossy(slice)
+        .to_ascii_lowercase()
+        .contains(needle)
+}
+
+fn matches_search(flow: &StoredFlow, query: &str, search_body: bool) -> bool {
+    let s = &flow.summary;
+    for raw_tok in query.split_whitespace() {
+        let tok = raw_tok.to_ascii_lowercase();
+        let matched = if let Some(val) = tok.strip_prefix("method:").or_else(|| tok.strip_prefix("m:")) {
+            s.method.to_ascii_lowercase().contains(val)
+        } else if let Some(val) = tok.strip_prefix("status:").or_else(|| tok.strip_prefix("s:")) {
+            matches_status_filter(s.status, val)
+        } else if let Some(val) = tok.strip_prefix("host:").or_else(|| tok.strip_prefix("domain:")) {
+            s.host.to_ascii_lowercase().contains(val)
+        } else if let Some(val) = tok.strip_prefix("proc:").or_else(|| tok.strip_prefix("app:")) {
+            s.process_name.to_ascii_lowercase().contains(val)
+        } else if let Some(val) = tok.strip_prefix("proto:") {
+            s.protocol.to_ascii_lowercase().contains(val)
+        } else if let Some(val) = tok.strip_prefix("type:").or_else(|| tok.strip_prefix("ct:")) {
+            s.content_type.to_ascii_lowercase().contains(val)
+        } else {
+            let summary_hit = s.url.to_ascii_lowercase().contains(&tok)
+                || s.host.to_ascii_lowercase().contains(&tok)
+                || s.path.to_ascii_lowercase().contains(&tok)
+                || s.method.to_ascii_lowercase().contains(&tok)
+                || s.process_name.to_ascii_lowercase().contains(&tok)
+                || s.protocol.to_ascii_lowercase().contains(&tok)
+                || s.status.to_string().contains(&tok)
+                || s.content_type.to_ascii_lowercase().contains(&tok);
+
+            if summary_hit {
+                true
+            } else if search_body {
+                let header_hit = flow.request_headers.iter().chain(flow.response_headers.iter()).any(|h| {
+                    h.name.to_ascii_lowercase().contains(&tok)
+                        || h.value.to_ascii_lowercase().contains(&tok)
+                });
+                header_hit
+                    || body_contains_needle(&flow.request_spool, &flow.request_headers, &tok)
+                    || body_contains_needle(&flow.response_spool, &flow.response_headers, &tok)
+            } else {
+                false
+            }
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn header_value<'a>(headers: &'a [HeaderEntry], key: &str) -> &'a str {
@@ -788,9 +1109,13 @@ fn build_body_view(
             truncated: truncated_spool,
             is_binary: false,
             content_encoding: encoding.to_owned(),
+            content_type: content_type.to_owned(),
             text: String::new(),
             pretty_json: None,
             hex_preview: String::new(),
+            image_data_uri: None,
+            image_width: None,
+            image_height: None,
         };
     }
 
@@ -800,15 +1125,38 @@ fn build_body_view(
     let slice = &decoded[..decoded.len().min(MAX_TEXT_PREVIEW_BYTES)];
     let hex_preview = format_hex_preview(&decoded, 1024);
 
+    let mime_base = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let (image_data_uri, image_width, image_height) =
+        if mime_base.starts_with("image/") && decoded.len() <= MAX_IMAGE_PREVIEW_BYTES {
+            let dims = sniff_image_dimensions(&decoded);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&decoded);
+            (
+                Some(format!("data:{mime_base};base64,{b64}")),
+                dims.map(|d| d.0),
+                dims.map(|d| d.1),
+            )
+        } else {
+            (None, None, None)
+        };
+
     if is_binary {
         return BodyPayloadView {
             size_bytes,
             truncated,
             is_binary: true,
             content_encoding: encoding.to_owned(),
+            content_type: content_type.to_owned(),
             text: format!("[Binary payload · {} bytes]", size_bytes),
             pretty_json: None,
             hex_preview,
+            image_data_uri,
+            image_width,
+            image_height,
         };
     }
 
@@ -831,10 +1179,175 @@ fn build_body_view(
         truncated,
         is_binary: false,
         content_encoding: encoding.to_owned(),
+        content_type: content_type.to_owned(),
         text,
         pretty_json,
         hex_preview,
+        image_data_uri,
+        image_width,
+        image_height,
     }
+}
+
+fn sniff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + IHDR width (bytes 16..20) + height (bytes 20..24)
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some((w, h));
+    }
+    // GIF87a / GIF89a
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        return Some((w, h));
+    }
+    // WebP (RIFF....WEBP)
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        match &bytes[12..16] {
+            b"VP8X" if bytes.len() >= 30 => {
+                let w = 1 + (u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]));
+                let h = 1 + (u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]));
+                return Some((w, h));
+            }
+            b"VP8 " if bytes.len() >= 30 => {
+                let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+                let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+                return Some((w, h));
+            }
+            b"VP8L" if bytes.len() >= 25 => {
+                let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+                let w = (bits & 0x3FFF) + 1;
+                let h = ((bits >> 14) & 0x3FFF) + 1;
+                return Some((w, h));
+            }
+            _ => {}
+        }
+    }
+    // JPEG SOF0/SOF1/SOF2 marker scan
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 4 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if marker == 0x00 || (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if matches!(marker, 0xC0 | 0xC1 | 0xC2 | 0xC3) && i + 7 <= bytes.len() {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                return Some((w, h));
+            }
+            if seg_len < 2 {
+                break;
+            }
+            i += seg_len;
+        }
+    }
+    None
+}
+
+fn percent_decode(raw: &str) -> String {
+    let plus_fixed = raw.replace('+', " ");
+    let bytes = plus_fixed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn parse_query_params(url: &str) -> Vec<HeaderEntry> {
+    let Some((_, q_part)) = url.split_once('?') else {
+        return Vec::new();
+    };
+    let q_clean = q_part.split('#').next().unwrap_or(q_part);
+    q_clean
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.split_once('=') {
+            Some((k, v)) => HeaderEntry {
+                name: percent_decode(k),
+                value: percent_decode(v),
+            },
+            None => HeaderEntry {
+                name: percent_decode(part),
+                value: String::new(),
+            },
+        })
+        .collect()
+}
+
+pub fn parse_request_cookies(headers: &[HeaderEntry]) -> Vec<HeaderEntry> {
+    let mut out = Vec::new();
+    for h in headers {
+        if !h.name.eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        for pair in h.value.split(';') {
+            let trimmed = pair.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match trimmed.split_once('=') {
+                Some((k, v)) => out.push(HeaderEntry {
+                    name: k.trim().to_owned(),
+                    value: v.trim().to_owned(),
+                }),
+                None => out.push(HeaderEntry {
+                    name: trimmed.to_owned(),
+                    value: String::new(),
+                }),
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_response_cookies(headers: &[HeaderEntry]) -> Vec<HeaderEntry> {
+    headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("set-cookie"))
+        .map(|h| match h.value.split_once('=') {
+            Some((k, rest)) => HeaderEntry {
+                name: k.trim().to_owned(),
+                value: rest.trim().to_owned(),
+            },
+            None => HeaderEntry {
+                name: "cookie".to_owned(),
+                value: h.value.trim().to_owned(),
+            },
+        })
+        .collect()
 }
 
 fn shell_quote(s: &str) -> String {
@@ -905,4 +1418,165 @@ fn format_iso_ms(ms: u64) -> String {
 pub fn default_spool_dir(base_cache_dir: &Path) -> PathBuf {
     let pid = std::process::id();
     base_cache_dir.join("capture_spool").join(format!("pid_{pid}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_spool(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "miowire_store_test_{tag}_{}_{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        let _ = fs::create_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn structured_search_and_body_search_work() {
+        let dir = test_spool("search");
+        let store = CaptureStore::new(dir.clone(), 50);
+        let id1 = store
+            .begin_flow(
+                FlowSummary {
+                    id: 0,
+                    started_at_ms: 1000,
+                    method: "POST".to_owned(),
+                    scheme: "https".to_owned(),
+                    host: "api.example.com".to_owned(),
+                    path: "/v1/orders?filter=a%20b&page=2".to_owned(),
+                    url: "https://api.example.com/v1/orders?filter=a%20b&page=2".to_owned(),
+                    status: 201,
+                    protocol: "H2".to_owned(),
+                    content_type: "application/json".to_owned(),
+                    req_bytes: 0,
+                    resp_bytes: 0,
+                    duration_ms: 15,
+                    state: "active".to_owned(),
+                    process_pid: None,
+                    process_name: "curl.exe".to_owned(),
+                    process_path: String::new(),
+                    message_count: 0,
+                    error: None,
+                },
+                vec![
+                    HeaderEntry { name: "Cookie".to_owned(), value: "sid=abc123; theme=dark".to_owned() },
+                ],
+                br#"{"orderToken":"secret-xyz"}"#,
+            )
+            .unwrap();
+        store.set_response_head(
+            id1,
+            201,
+            Some("H2"),
+            vec![
+                HeaderEntry { name: "Set-Cookie".to_owned(), value: "csrf=tok99; Path=/; HttpOnly".to_owned() },
+            ],
+            "application/json".to_owned(),
+        );
+        store.complete_flow(id1, br#"{"result":"created-item"}"#, 25, FlowTiming::default(), None);
+
+        // Structured token filter
+        let res = store.list(&FlowQuery {
+            search: "method:POST status:2xx proc:curl".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(res.flows.len(), 1);
+
+        // Body search off -> does not match payload token
+        let no_body = store.list(&FlowQuery {
+            search: "created-item".to_owned(),
+            search_body: false,
+            ..Default::default()
+        });
+        assert_eq!(no_body.flows.len(), 0);
+
+        // Body search on -> matches response body token
+        let with_body = store.list(&FlowQuery {
+            search: "created-item".to_owned(),
+            search_body: true,
+            ..Default::default()
+        });
+        assert_eq!(with_body.flows.len(), 1);
+
+        // Detail query params + cookies
+        let detail = store.detail(id1).unwrap();
+        assert_eq!(detail.query_params.len(), 2);
+        assert_eq!(detail.query_params[0].name, "filter");
+        assert_eq!(detail.query_params[0].value, "a b");
+        assert_eq!(detail.request_cookies.len(), 2);
+        assert_eq!(detail.request_cookies[0].name, "sid");
+        assert_eq!(detail.response_cookies.len(), 1);
+        assert_eq!(detail.response_cookies[0].name, "csrf");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_dimension_sniff_and_har_round_trip() {
+        let dir = test_spool("har_rt");
+        let store = CaptureStore::new(dir.clone(), 50);
+
+        // Minimal 320x180 PNG IHDR signature bytes
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png_bytes.extend_from_slice(&13u32.to_be_bytes());
+        png_bytes.extend_from_slice(b"IHDR");
+        png_bytes.extend_from_slice(&320u32.to_be_bytes());
+        png_bytes.extend_from_slice(&180u32.to_be_bytes());
+
+        let img_id = store
+            .begin_flow(
+                FlowSummary {
+                    id: 0,
+                    started_at_ms: 5000,
+                    method: "GET".to_owned(),
+                    scheme: "https".to_owned(),
+                    host: "cdn.example.com".to_owned(),
+                    path: "/banner.png".to_owned(),
+                    url: "https://cdn.example.com/banner.png".to_owned(),
+                    status: 200,
+                    protocol: "H2".to_owned(),
+                    content_type: "image/png".to_owned(),
+                    req_bytes: 0,
+                    resp_bytes: png_bytes.len() as u64,
+                    duration_ms: 9,
+                    state: "active".to_owned(),
+                    process_pid: None,
+                    process_name: "chrome.exe".to_owned(),
+                    process_path: String::new(),
+                    message_count: 0,
+                    error: None,
+                },
+                Vec::new(),
+                &[],
+            )
+            .unwrap();
+        store.set_response_head(img_id, 200, Some("H2"), Vec::new(), "image/png".to_owned());
+        store.complete_flow(img_id, &png_bytes, png_bytes.len() as u64, FlowTiming::default(), None);
+
+        let detail = store.detail(img_id).unwrap();
+        assert_eq!(detail.response_body.image_width, Some(320));
+        assert_eq!(detail.response_body.image_height, Some(180));
+        assert!(detail
+            .response_body
+            .image_data_uri
+            .as_deref()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        let exported = store.export_har(None);
+        store.clear();
+        assert_eq!(store.list(&FlowQuery::default()).total_count, 0);
+
+        let count = store.import_har(&exported).unwrap();
+        assert_eq!(count, 1);
+        let restored = store.list(&FlowQuery::default());
+        assert_eq!(restored.total_count, 1);
+        assert_eq!(restored.flows[0].process_name, "HAR Import");
+        assert_eq!(restored.flows[0].host, "cdn.example.com");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

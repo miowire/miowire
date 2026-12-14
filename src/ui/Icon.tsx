@@ -36,7 +36,17 @@ export type IconName =
   | "rotateCcw"
   | "folder"
   | "file"
-  | "info";
+  | "info"
+  | "columns"
+  | "rows"
+  | "list"
+  | "send"
+  | "edit"
+  | "download"
+  | "upload"
+  | "wrapText"
+  | "image"
+  | "globe";
 
 export type TokenColorKey = {
   [K in keyof Tokens]: Tokens[K] extends string ? K : never;
@@ -198,6 +208,56 @@ const ICON_SHAPES: Record<IconName, ShapeSpec[]> = {
     { kind: "circle", cx: 12, cy: 12, r: 9 },
     { kind: "path", d: "M12 16v-4" },
     { kind: "circle", cx: 12, cy: 8, r: 0.9, fill: true },
+  ],
+  columns: [
+    { kind: "rect", x: 3, y: 4, w: 18, h: 16, rx: 2 },
+    { kind: "path", d: "M12 4v16" },
+  ],
+  rows: [
+    { kind: "rect", x: 3, y: 4, w: 18, h: 16, rx: 2 },
+    { kind: "path", d: "M3 12h18" },
+  ],
+  list: [
+    { kind: "path", d: "M8 6h13" },
+    { kind: "path", d: "M8 12h13" },
+    { kind: "path", d: "M8 18h13" },
+    { kind: "circle", cx: 4, cy: 6, r: 0.9, fill: true },
+    { kind: "circle", cx: 4, cy: 12, r: 0.9, fill: true },
+    { kind: "circle", cx: 4, cy: 18, r: 0.9, fill: true },
+  ],
+  send: [
+    { kind: "path", d: "m22 2-7 20-4-9-9-4Z" },
+    { kind: "path", d: "M22 2 11 13" },
+  ],
+  edit: [
+    { kind: "path", d: "M12 20h9" },
+    { kind: "path", d: "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" },
+  ],
+  download: [
+    { kind: "path", d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" },
+    { kind: "path", d: "m7 10 5 5 5-5" },
+    { kind: "path", d: "M12 15V3" },
+  ],
+  upload: [
+    { kind: "path", d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" },
+    { kind: "path", d: "m17 8-5-5-5 5" },
+    { kind: "path", d: "M12 3v12" },
+  ],
+  wrapText: [
+    { kind: "path", d: "M3 6h18" },
+    { kind: "path", d: "M3 12h15a3 3 0 1 1 0 6h-4" },
+    { kind: "path", d: "m16 16-2 2 2 2" },
+    { kind: "path", d: "M3 18h7" },
+  ],
+  image: [
+    { kind: "rect", x: 3, y: 3, w: 18, h: 18, rx: 2 },
+    { kind: "circle", cx: 9, cy: 9, r: 2 },
+    { kind: "path", d: "m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" },
+  ],
+  globe: [
+    { kind: "circle", cx: 12, cy: 12, r: 9 },
+    { kind: "path", d: "M3 12h18" },
+    { kind: "path", d: "M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18Z" },
   ],
 };
 

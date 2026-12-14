@@ -15,7 +15,7 @@ pub use platform::{
     DetectedUpstream, PlatformCertStore, PlatformProcessLookup, PlatformProxyConfig, ProcessIdentity,
     current_platform,
 };
-pub use proxy::ProxyController;
+pub use proxy::{ProxyController, ReplayRequest};
 pub use store::{
     BodyPayloadView, CaptureConfig, CaptureStore, FacetCount, FlowDetail, FlowListResult, FlowQuery,
     FlowSummary, FlowTiming, HeaderEntry, default_spool_dir, host_matches_pattern,
@@ -498,6 +498,49 @@ mod tests {
         assert!(!spool.join(format!("flow_{first_id}_resp.bin")).exists());
 
         let _ = CertificateDer::from(vec![1u8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_and_repeat_flow_records_new_capture() {
+        let dir = temp_dir("replay");
+        let ctrl = ProxyController::new(&dir.join("ca"), dir.join("spool")).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let origin_port = rt.block_on(spawn_http_origin(|req| async move {
+            let method = req.method().as_str().to_owned();
+            let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/").to_owned();
+            let body = format!(r#"{{"method":"{method}","path":"{path}"}}"#);
+            hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+                .unwrap()
+        }));
+
+        let first_id = ctrl
+            .replay_request(ReplayRequest {
+                method: "POST".to_owned(),
+                url: format!("http://127.0.0.1:{origin_port}/api/replay?ok=1"),
+                headers: vec![HeaderEntry {
+                    name: "X-MioWire".to_owned(),
+                    value: "v2".to_owned(),
+                }],
+                body: r#"{"ping":true}"#.to_owned(),
+            })
+            .unwrap();
+
+        let d1 = ctrl.store().detail(first_id).unwrap();
+        assert_eq!(d1.summary.status, 200);
+        assert_eq!(d1.summary.process_name, "MioWire Replay");
+        assert!(d1.response_body.text.contains("/api/replay?ok=1"));
+
+        let second_id = ctrl.repeat_flow(first_id).unwrap();
+        assert_ne!(first_id, second_id);
+        let d2 = ctrl.store().detail(second_id).unwrap();
+        assert_eq!(d2.summary.status, 200);
+        assert_eq!(ctrl.store().list(&FlowQuery::default()).total_count, 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

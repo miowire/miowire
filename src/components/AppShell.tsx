@@ -70,7 +70,7 @@ import {
 } from "../store/miowireStore";
 import {
   caDialogOpen,
-  captureBusy,
+  captureCategory,
   captureDomains,
   captureHostFilter,
   captureProcessFilter,
@@ -79,7 +79,6 @@ import {
   captureTotalCount,
   refreshCaptureCaStatusAction,
   startCapturePolling,
-  toggleCaptureProxyAction,
 } from "../store/captureStore";
 import { AppsPage } from "../pages/AppsPage";
 import { CapturePage } from "../pages/CapturePage";
@@ -455,19 +454,22 @@ export function AppShell() {
               })}
             </View>
           ) : (
-            <View class="flex-1 flex-col gap-1.5 min-h-0">
+            <View class="flex-1 flex-col gap-1 min-h-0">
               <View
                 role="tab"
                 accessible
                 accessibilityLabel={t("captureFlows")}
                 onPress={() => {
                   captureSubTab.set("flows");
+                  captureCategory.set("all");
+                  captureHostFilter.set("");
+                  captureProcessFilter.set("");
                   if (activeTab() === "settings") {
                     switchAppMode("capture");
                   }
                 }}
-                class={`h-[35px] px-3 rounded-[9px] flex-row items-center justify-between transition-all duration-150 ${
-                  activeTab() !== "settings"
+                class={`h-[33px] px-3 rounded-[9px] flex-row items-center justify-between transition-all duration-150 ${
+                  activeTab() !== "settings" && captureCategory() === "all" && !captureHostFilter() && !captureProcessFilter()
                     ? "bg-black/[0.08] dark:bg-white/[0.13] border border-black/[0.03] dark:border-white/[0.05]"
                     : "hover:bg-black/[0.045] dark:hover:bg-white/[0.065]"
                 }`}
@@ -475,12 +477,12 @@ export function AppShell() {
                 <View class="flex-row items-center gap-2.5 min-w-0">
                   <Icon
                     name="activity"
-                    size={16}
+                    size={15.5}
                     color={activeTab() !== "settings" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
                   />
                   <Text
-                    class={`text-[13px] truncate ${
-                      activeTab() !== "settings"
+                    class={`text-[12.5px] truncate ${
+                      activeTab() !== "settings" && captureCategory() === "all"
                         ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
                         : "font-medium text-[#3A3A3C] dark:text-[#E5E5EA]"
                     }`}
@@ -620,7 +622,7 @@ export function AppShell() {
           )}
 
           {appMode() === "capture" && activeTab() !== "settings" ? (
-            <View class={`mt-2 rounded-[12px] p-2.5 ${cardSurfaceClass()} flex-col gap-2 shrink-0`}>
+            <View class={`mt-2 rounded-[12px] p-2.5 ${cardSurfaceClass()} flex-col gap-1.5 shrink-0`}>
               <View class="flex-row items-center justify-between gap-1.5">
                 <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
                   <UiStatusDot tone={captureStatus().running ? "success" : "muted"} />
@@ -638,19 +640,20 @@ export function AppShell() {
                 <Text class="text-[10.5px] text-[#5C5C62] dark:text-[#98989D] truncate">
                   {captureStatus().systemProxyActive ? t("captureSysProxyOn") : t("captureSysProxyOff")}
                 </Text>
-                <Text class={`text-[10.5px] font-medium truncate ${captureStatus().caTrusted ? "text-[#248A3D] dark:text-[#30D158]" : "text-[#C96400] dark:text-[#FF9F0A]"}`}>
-                  {captureStatus().caTrusted ? t("captureCaTrusted") : t("captureCaUntrusted")}
-                </Text>
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel="查看证书状态"
+                  onPress={() => {
+                    void refreshCaptureCaStatusAction();
+                    caDialogOpen.set(true);
+                  }}
+                >
+                  <Text class={`text-[10.5px] font-medium truncate ${captureStatus().caTrusted ? "text-[#248A3D] dark:text-[#30D158]" : "text-[#C96400] dark:text-[#FF9F0A]"}`}>
+                    {captureStatus().caTrusted ? t("captureCaTrusted") : t("captureCaUntrusted")}
+                  </Text>
+                </View>
               </View>
-
-              <UiButton
-                size="sm"
-                variant={captureStatus().running ? "secondary" : "primary"}
-                icon={captureStatus().running ? "pause" : "play"}
-                disabled={captureBusy()}
-                label={captureStatus().running ? t("captureStopBtn") : t("captureStartBtn")}
-                onPress={() => void toggleCaptureProxyAction()}
-              />
             </View>
           ) : (
             <View class={`mt-2 rounded-[12px] p-2.5 ${cardSurfaceClass()} flex-col gap-2 shrink-0`}>
@@ -813,7 +816,11 @@ export function AppShell() {
           desktop={{ windowDrag: true }}
           class="shrink-0 flex-row items-center bg-transparent"
           style={{
-            height: desktopAvailable ? Math.max(titleBar().height || 0, 44) : 44,
+            height: desktopAvailable
+              ? Math.max(titleBar().height || 0, appMode() === "capture" && activeTab() !== "settings" ? 36 : 44)
+              : appMode() === "capture" && activeTab() !== "settings"
+                ? 36
+                : 44,
             paddingLeft: 16,
             paddingRight: desktopAvailable ? Math.max((titleBar().right || 0) + 14, 152) : 16,
           }}
@@ -849,44 +856,26 @@ export function AppShell() {
           <View class="flex-1 min-w-0 flex-row items-center justify-end">
             <View desktop={{ windowDrag: false }}>
               {appMode() === "capture" && activeTab() !== "settings" ? (
-                <View
-                  role="button"
-                  accessible
-                  accessibilityLabel="抓包与证书状态"
-                  onPress={() => {
-                    void refreshCaptureCaStatusAction();
-                    caDialogOpen.set(true);
-                  }}
-                  class={`flex-row items-center gap-1.5 px-2.5 py-1 rounded-full transition-colors duration-150 ${
-                    captureStatus().caTrusted
-                      ? pillSurfaceCls()
-                      : "bg-[#FF9500]/14 hover:bg-[#FF9500]/22 border border-[#FF9500]/30"
-                  }`}
-                >
+                captureStatus().running && (
                   <View
-                    class={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                      captureStatus().running
-                        ? "bg-[#34C759] dark:bg-[#30D158]"
-                        : captureStatus().caTrusted
-                          ? "bg-[#AEAEB2]"
-                          : "bg-[#FF9500]"
-                    }`}
-                  />
-                  <Text
-                    class={`text-[11.5px] font-medium truncate ${
-                      captureStatus().caTrusted
-                        ? "text-[#515156] dark:text-[#98989D]"
-                        : "text-[#C96400] dark:text-[#FF9F0A]"
-                    }`}
-                    style={TABULAR_NUMS_STYLE}
+                    role="button"
+                    accessible
+                    accessibilityLabel="抓包与证书状态"
+                    onPress={() => {
+                      void refreshCaptureCaStatusAction();
+                      caDialogOpen.set(true);
+                    }}
+                    class={`flex-row items-center gap-1.5 px-2.5 py-1 rounded-full transition-colors duration-150 ${pillSurfaceCls()}`}
                   >
-                    {captureStatus().running
-                      ? `MITM :${captureStatus().port}`
-                      : captureStatus().caTrusted
-                        ? t("captureCaTrusted")
-                        : t("captureCaUntrusted")}
-                  </Text>
-                </View>
+                    <View class="w-1.5 h-1.5 rounded-full shrink-0 bg-[#34C759] dark:bg-[#30D158]" />
+                    <Text
+                      class="text-[11.5px] font-medium truncate text-[#515156] dark:text-[#98989D]"
+                      style={TABULAR_NUMS_STYLE}
+                    >
+                      {`MITM :${captureStatus().port}`}
+                    </Text>
+                  </View>
+                )
               ) : (
                 <View
                   role="button"

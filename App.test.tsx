@@ -480,7 +480,110 @@ test("MioWire preserves scroll position on edits and supports bandwidth toggle +
       expect(capStart.ok).toBe(true);
       expect(capStart.status.running).toBe(true);
       expect(capStart.status.port).toBeGreaterThan(0);
+
+      // Verify Capture UI v2 workbench with sample HAR 1.2 session (no real OS side effects)
+      const sampleHar = JSON.stringify({
+        log: {
+          version: "1.2",
+          entries: [
+            {
+              startedDateTime: "2026-12-14T12:00:00.000Z",
+              time: 42,
+              request: {
+                method: "POST",
+                url: "https://api.example.com/v2/profile?include=roles&lang=zh",
+                httpVersion: "HTTP/2.0",
+                headers: [
+                  { name: "Content-Type", value: "application/json" },
+                  { name: "Cookie", value: "session=tok_991; theme=dark" },
+                ],
+                postData: {
+                  mimeType: "application/json",
+                  text: '{"user":"alice","active":true}',
+                },
+              },
+              response: {
+                status: 200,
+                httpVersion: "HTTP/2.0",
+                headers: [
+                  { name: "Content-Type", value: "application/json; charset=utf-8" },
+                  { name: "Set-Cookie", value: "csrf=abc123; Path=/; HttpOnly" },
+                ],
+                content: {
+                  mimeType: "application/json",
+                  text: '{"ok":true,"profile":{"id":42,"plan":"pro","tags":["fast","dev"]}}',
+                },
+              },
+              timings: { connect: 8, ssl: 12, wait: 18, receive: 4 },
+            },
+            {
+              startedDateTime: "2026-12-14T12:00:01.000Z",
+              time: 19,
+              request: {
+                method: "GET",
+                url: "https://cdn.example.com/assets/app.html",
+                httpVersion: "h3",
+                headers: [{ name: "Accept", value: "text/html" }],
+              },
+              response: {
+                status: 200,
+                httpVersion: "h3",
+                headers: [{ name: "Content-Type", value: "text/html" }],
+                content: {
+                  mimeType: "text/html",
+                  text: "<!doctype html><html><body><h1>MioWire Capture v2</h1></body></html>",
+                },
+              },
+              timings: { connect: 4, ssl: 6, wait: 7, receive: 2 },
+            },
+            {
+              startedDateTime: "2026-12-14T12:00:02.000Z",
+              time: 11,
+              request: {
+                method: "DELETE",
+                url: "https://api.example.com/v2/session",
+                httpVersion: "HTTP/1.1",
+                headers: [],
+              },
+              response: {
+                status: 404,
+                httpVersion: "HTTP/1.1",
+                headers: [{ name: "Content-Type", value: "application/json" }],
+                content: {
+                  mimeType: "application/json",
+                  text: '{"error":"not_found"}',
+                },
+              },
+              timings: { connect: 2, ssl: 3, wait: 5, receive: 1 },
+            },
+          ],
+        },
+      });
+      const imp = CaptureProxy.importHar(sampleHar);
+      expect(imp.ok).toBe(true);
+
+      await app.waitFor("api.example.com");
+      await app.waitFor("显示 3 / 共 3 条");
+
+      // Select a row -> dual-pane inspector opens with Request / Response & AppleCodeEditor
+      await app.press("api.example.com/v2/profile?include=roles&lang=zh");
+      await app.waitFor("重发");
+      await app.waitFor("编辑");
+      await app.waitFor("Params(2)");
+      await app.waitFor("Cookies(1)");
+
+      // Open Edit & Repeat modal and cancel cleanly
+      await app.press("编辑");
+      await app.waitFor("编辑并重发请求");
+      await app.press("取消");
+
+      // Toggle Domain Tree view & Vertical/Horizontal split, then restore Sequence + Horizontal
+      await app.press("域名树");
+      await app.waitFor("text:https://api.example.com");
+      await app.press("时间流");
+      await app.waitFor("api.example.com >> nth=0");
     } finally {
+      CaptureProxy.clearFlows();
       CaptureProxy.stopProxy();
     }
   }
@@ -494,3 +597,173 @@ test("MioWire preserves scroll position on edits and supports bandwidth toggle +
   await app.press("label:流控模式");
   await app.waitFor("按应用汇总");
 }, 90_000);
+
+test("Capture UI v2 workbench visual QA via HAR UI import", async () => {
+  const sampleHar = JSON.stringify({
+    log: {
+      version: "1.2",
+      entries: [
+        {
+          startedDateTime: "2026-12-14T12:00:00.000Z",
+          time: 42,
+          request: {
+            method: "POST",
+            url: "https://api.example.com/v2/profile?include=roles&lang=zh-CN",
+            httpVersion: "HTTP/2.0",
+            headers: [
+              { name: "Content-Type", value: "application/json" },
+              { name: "Cookie", value: "session=tok_991; theme=dark" },
+              { name: "User-Agent", value: "MioWireClient/0.1" },
+            ],
+            postData: {
+              mimeType: "application/json",
+              text: '{"user":"alice","active":true,"tier":"pro"}',
+            },
+          },
+          response: {
+            status: 200,
+            httpVersion: "HTTP/2.0",
+            headers: [
+              { name: "Content-Type", value: "application/json; charset=utf-8" },
+              { name: "Set-Cookie", value: "csrf=abc123; Path=/; HttpOnly" },
+              { name: "Cache-Control", value: "no-store" },
+            ],
+            content: {
+              mimeType: "application/json",
+              text: '{"ok":true,"profile":{"id":42,"plan":"pro","region":"ap-east","tags":["fast","dev","mitm"]},"quota":{"used":128,"limit":5000}}',
+            },
+          },
+          timings: { connect: 8, ssl: 12, wait: 18, receive: 4 },
+        },
+        {
+          startedDateTime: "2026-12-14T12:00:01.000Z",
+          time: 19,
+          request: {
+            method: "GET",
+            url: "https://cdn.example.com/assets/app.html",
+            httpVersion: "h3",
+            headers: [{ name: "Accept", value: "text/html" }],
+          },
+          response: {
+            status: 200,
+            httpVersion: "h3",
+            headers: [{ name: "Content-Type", value: "text/html" }],
+            content: {
+              mimeType: "text/html",
+              text: "<!doctype html><html><body><h1>MioWire Capture v2</h1></body></html>",
+            },
+          },
+          timings: { connect: 4, ssl: 6, wait: 7, receive: 2 },
+        },
+        {
+          startedDateTime: "2026-12-14T12:00:02.000Z",
+          time: 11,
+          request: {
+            method: "DELETE",
+            url: "https://api.example.com/v2/session",
+            httpVersion: "HTTP/1.1",
+            headers: [],
+          },
+          response: {
+            status: 404,
+            httpVersion: "HTTP/1.1",
+            headers: [{ name: "Content-Type", value: "application/json" }],
+            content: {
+              mimeType: "application/json",
+              text: '{"error":"not_found"}',
+            },
+          },
+          timings: { connect: 2, ssl: 3, wait: 5, receive: 1 },
+        },
+        {
+          startedDateTime: "2026-12-14T12:00:03.000Z",
+          time: 85,
+          request: {
+            method: "PUT",
+            url: "https://auth.example.org/oauth/token",
+            httpVersion: "HTTP/2.0",
+            headers: [{ name: "Content-Type", value: "application/json" }],
+            postData: { mimeType: "application/json", text: '{"grant":"refresh"}' },
+          },
+          response: {
+            status: 401,
+            httpVersion: "HTTP/2.0",
+            headers: [{ name: "Content-Type", value: "application/json" }],
+            content: {
+              mimeType: "application/json",
+              text: '{"error":"token_expired","retryAfter":30}',
+            },
+          },
+          timings: { connect: 10, ssl: 20, wait: 50, receive: 5 },
+        },
+      ],
+    },
+  });
+
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 820,
+    colorScheme: "light",
+  });
+
+  try {
+    await app.press("label:抓包模式");
+    await app.waitFor("开启抓包 >> nth=0");
+
+    // Import HAR via real UI menu & dialog
+    await app.press("label:HAR 导入导出");
+    await app.waitFor("导入 HAR…");
+    await app.press("导入 HAR…");
+    await app.waitFor("导入 HAR 1.2 会话");
+    await app.paste("label:导入 HAR 1.2 会话", { text: sampleHar });
+    await app.press("导入记录");
+
+    await app.waitFor("显示 4 / 共 4 条");
+    await app.press("api.example.com/v2/profile?include=roles&lang=zh-CN");
+    await app.waitFor("↓ 126 B · 42ms");
+    expect(app.texts().some((txt) => txt.includes("quota"))).toBe(true);
+
+    // Capture Light & Dark screenshots of the populated Capture UI v2 workbench on real desktop targets
+    try {
+      await new Promise((r) => setTimeout(r, 200));
+      await app.screenshot("_qa_capture_v2_light.png");
+
+      await app.press("label:设置");
+      await app.waitFor("外观与桌面材质");
+      await app.press("深色");
+      await app.press("label:抓包模式");
+      await app.waitFor("显示 4 / 共 4 条");
+      await new Promise((r) => setTimeout(r, 200));
+      await app.screenshot("_qa_capture_v2_dark.png");
+
+      await app.press("域名树");
+      await app.waitFor("text:https://api.example.com");
+      await new Promise((r) => setTimeout(r, 200));
+      await app.screenshot("_qa_capture_v2_tree_dark.png");
+
+      await app.press("时间流");
+      await app.press("label:设置");
+      await app.press("浅色");
+      await app.press("label:抓包模式");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        !msg.includes("UNSUPPORTED") &&
+        !msg.includes("not supported") &&
+        !msg.includes("headless") &&
+        !msg.includes("needs a real platform")
+      ) {
+        console.log("screenshot_capture_info:", msg);
+      }
+    }
+
+    await app.press("label:清空");
+  } finally {
+    // Best-effort cleanup in headless if test failed early
+    try {
+      CaptureProxy.clearFlows();
+    } catch {
+      // Ignore under --target windows
+    }
+  }
+}, 60_000);

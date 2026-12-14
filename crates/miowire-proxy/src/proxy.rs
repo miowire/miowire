@@ -33,6 +33,17 @@ use crate::store::{
 };
 use crate::ws_sse::{SseStreamParser, WsFrameParser};
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayRequest {
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<HeaderEntry>,
+    #[serde(default)]
+    pub body: String,
+}
+
 type ProxyBoxBody = BoxBody<Bytes, hyper::Error>;
 
 struct ChannelBody {
@@ -262,6 +273,162 @@ impl ProxyController {
             current_platform().restore_system_proxy()?;
         }
         Ok(())
+    }
+
+    pub fn repeat_flow(&self, flow_id: u64) -> Result<u64, String> {
+        let (method, url, headers, body_bytes) = self
+            .store
+            .get_replay_source(flow_id)
+            .ok_or_else(|| format!("未找到抓包记录 #{flow_id}"))?;
+        let filtered_headers: Vec<HeaderEntry> = headers
+            .into_iter()
+            .filter(|h| !h.name.eq_ignore_ascii_case("content-encoding"))
+            .collect();
+        let body = String::from_utf8_lossy(&body_bytes).into_owned();
+        self.replay_request(ReplayRequest {
+            method,
+            url,
+            headers: filtered_headers,
+            body,
+        })
+    }
+
+    pub fn replay_request(&self, req: ReplayRequest) -> Result<u64, String> {
+        let raw_url = req.url.trim();
+        if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
+            return Err("重发 URL 必须以 http:// 或 https:// 开头".to_owned());
+        }
+        let uri: Uri = raw_url
+            .parse()
+            .map_err(|e| format!("重发 URL 无效: {e}"))?;
+        let scheme = uri.scheme_str().unwrap_or("http").to_ascii_lowercase();
+        let is_https = scheme == "https";
+        let authority = uri
+            .authority()
+            .map(|a| a.as_str().to_owned())
+            .ok_or_else(|| "重发 URL 缺少主机名".to_owned())?;
+        let path_and_query = uri
+            .path_and_query()
+            .map(|pq| pq.as_str().to_owned())
+            .unwrap_or_else(|| "/".to_owned());
+        let (target_host, target_port) = split_host_port(&authority, if is_https { 443 } else { 80 });
+
+        let method_text = req.method.trim();
+        let method = if method_text.is_empty() {
+            Method::GET
+        } else {
+            Method::from_bytes(method_text.to_ascii_uppercase().as_bytes())
+                .map_err(|e| format!("无效 HTTP Method `{method_text}`: {e}"))?
+        };
+
+        let body_bytes = req.body.into_bytes();
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(Uri::try_from(path_and_query.as_str()).unwrap_or_else(|_| Uri::from_static("/")));
+        let mut stored_headers = Vec::new();
+        for h in req.headers {
+            let name_trim = h.name.trim();
+            if name_trim.is_empty() || name_trim.starts_with(':') {
+                continue;
+            }
+            let lc = name_trim.to_ascii_lowercase();
+            if matches!(
+                lc.as_str(),
+                "host" | "content-length" | "proxy-connection" | "connection" | "keep-alive" | "te" | "trailer"
+            ) {
+                continue;
+            }
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(name_trim.as_bytes()),
+                HeaderValue::from_str(h.value.trim()),
+            ) {
+                stored_headers.push(HeaderEntry {
+                    name: hn.as_str().to_owned(),
+                    value: h.value.trim().to_owned(),
+                });
+                builder = builder.header(hn, hv);
+            }
+        }
+        if !body_bytes.is_empty() {
+            let len_str = body_bytes.len().to_string();
+            builder = builder.header(http::header::CONTENT_LENGTH, len_str.as_str());
+            stored_headers.push(HeaderEntry {
+                name: "content-length".to_owned(),
+                value: len_str,
+            });
+        }
+        stored_headers.insert(
+            0,
+            HeaderEntry {
+                name: "host".to_owned(),
+                value: authority.clone(),
+            },
+        );
+
+        let req_parts = builder
+            .body(())
+            .map_err(|e| format!("构造重发请求失败: {e}"))?;
+
+        let started = Instant::now();
+        let started_ms = current_unix_ms();
+        let flow_id = self
+            .store
+            .begin_flow_with_force(
+                FlowSummary {
+                    id: 0,
+                    started_at_ms: started_ms,
+                    method: method.as_str().to_owned(),
+                    scheme,
+                    host: target_host.clone(),
+                    path: path_and_query.clone(),
+                    url: raw_url.to_owned(),
+                    status: 0,
+                    protocol: if is_https { "H2" } else { "HTTP/1.1" }.to_owned(),
+                    content_type: String::new(),
+                    req_bytes: body_bytes.len() as u64,
+                    resp_bytes: 0,
+                    duration_ms: 0,
+                    state: "active".to_owned(),
+                    process_pid: None,
+                    process_name: "MioWire Replay".to_owned(),
+                    process_path: String::new(),
+                    message_count: 0,
+                    error: None,
+                },
+                stored_headers,
+                &body_bytes,
+                true,
+            )
+            .ok_or_else(|| "无法创建重发记录".to_owned())?;
+
+        let cfg = self.config_snapshot();
+        let listen_port = self.listen_port.lock().ok().and_then(|g| *g).unwrap_or(0);
+        let shared = Arc::new(ProxyShared {
+            config: self.config.clone(),
+            ca: self.ca.clone(),
+            store: self.store.clone(),
+            listen_port,
+        });
+
+        self.runtime.block_on(async move {
+            let resp = forward_standard_http(
+                req_parts,
+                body_bytes,
+                is_https,
+                &target_host,
+                target_port,
+                &authority,
+                &cfg,
+                &shared,
+                Some(flow_id),
+                started,
+            )
+            .await;
+            let mut resp_body = resp.into_body();
+            while resp_body.frame().await.is_some() {}
+        });
+
+        Ok(flow_id)
     }
 }
 

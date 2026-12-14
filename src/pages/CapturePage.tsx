@@ -1,21 +1,36 @@
-import { Clipboard, Scroll, Text, View, signal } from "nsh";
-import type { CaptureFlowDetail, CaptureFlowSummary } from "miowire-native";
+import { Clipboard, Image, Scroll, Text, View, computed, effect, signal } from "nsh";
+import { Menu, isAvailable as desktopAvailable, type MenuItem } from "nsh/desktop";
+import type { CaptureFlowDetail, CaptureFlowSummary, CaptureHeaderEntry } from "miowire-native";
 import {
   AppleCard,
+  AppleCodeEditor,
+  AppleDataTable,
   AppleSegmented,
   Icon,
   TABULAR_NUMS_STYLE,
   UiBadge,
   UiButton,
-  UiContextMenu,
   UiDialog,
   UiEmpty,
   UiInput,
+  UiMenu,
   UiMenuItem,
   UiMenuSeparator,
   UiNumberInput,
+  UiSplitPane,
+  UiSplitPaneGroup,
   UiStatusDot,
   UiSwitch,
+  UiTree,
+  type DataTableCell,
+  type DataTableColumn,
+  type DataTableContextMenu,
+  type DataTableRef,
+  type DataTableSort,
+  type EditorRef,
+  type EditorSearchResult,
+  type TreeEntry,
+  type TreeItem,
   cardSurfaceClass,
   isDark,
   useAccentPalette,
@@ -28,34 +43,67 @@ import {
   captureConfig,
   captureFlows,
   captureHostFilter,
+  captureInspectorMode,
+  captureInspectorSize,
   captureProcessFilter,
   captureSearch,
+  captureSearchBody,
+  captureSort,
+  captureSplitAxis,
   captureStatus,
   captureTotalCount,
+  captureViewMode,
   clearCaptureFlowsAction,
   copyCaptureCurlAction,
   detectLocalUpstreamsAction,
   detectedUpstreams,
   exportCaptureHarAction,
+  harImportDialogOpen,
+  importCaptureHarAction,
   installCaptureCaAction,
+  openEditRepeatDialog,
   refreshCaptureCaStatusAction,
+  repeatFlowAction,
+  replayBusy,
+  replayDialogOpen,
+  replayDraft,
   selectCaptureFlowAction,
   selectedFlowDetail,
   selectedFlowId,
+  sendEditedReplayAction,
   shapeHostFromCapture,
   shapeProcessFromCapture,
   toggleCaptureProxyAction,
   toggleCaptureRecordingAction,
   uninstallCaptureCaAction,
   updateCaptureConfigAction,
+  updateCaptureUiPrefs,
   upstreamDialogOpen,
   type CaptureCategory,
+  type CaptureInspectorMode,
+  type CaptureViewMode,
 } from "../store/captureStore";
 import { pushToast } from "../store/miowireStore";
 import { t } from "../i18n";
 
 type InspectorTab = "overview" | "request" | "response" | "messages" | "timing";
+type SplitMetaTab = "io" | "overview" | "messages";
+type ReqSubTab = "params" | "headers" | "cookies" | "body";
+type RespSubTab = "body" | "headers" | "cookies" | "preview";
 type BodyViewMode = "pretty" | "raw" | "hex";
+
+interface FlowTableRowData {
+  [key: string]: unknown;
+  id: string;
+  status: string;
+  method: string;
+  url: string;
+  proto: string;
+  type: string;
+  size: string;
+  time: string;
+  process: string;
+}
 
 function formatBytesCompact(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -64,9 +112,24 @@ function formatBytesCompact(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function shortContentType(ct: string): string {
+  const base = ct.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!base) return "--";
+  if (base.includes("json")) return "json";
+  if (base.includes("html")) return "html";
+  if (base.includes("javascript") || base.includes("ecmascript")) return "js";
+  if (base.includes("css")) return "css";
+  if (base.includes("xml") || base.includes("svg")) return "xml";
+  if (base.includes("event-stream")) return "sse";
+  if (base.startsWith("image/")) return base.slice(6) || "img";
+  if (base.startsWith("text/")) return base.slice(5) || "text";
+  const slash = base.indexOf("/");
+  return slash >= 0 ? base.slice(slash + 1) : base;
+}
+
 function statusTone(status: number, state: string): "success" | "warning" | "destructive" | "neutral" {
   if (state === "error" || status >= 500) return "destructive";
-  if (status >= 400 || status >= 300) return "warning";
+  if (status >= 300) return "warning";
   if (status >= 200 && status < 300) return "success";
   return "neutral";
 }
@@ -103,6 +166,47 @@ function formatClock(ms: number): string {
   return `${hh}:${mm}:${ss}`;
 }
 
+function detectBodyLanguage(
+  contentType: string,
+  text: string,
+  hasPrettyJson: boolean,
+  mode: BodyViewMode,
+): { lang: string | null; badge: string } {
+  if (mode === "hex") return { lang: null, badge: "HEX" };
+  const ct = contentType.toLowerCase();
+  if (hasPrettyJson || ct.includes("json")) return { lang: "json", badge: "JSON" };
+  if (ct.includes("html")) return { lang: "html", badge: "HTML" };
+  if (ct.includes("xml") || ct.includes("svg")) return { lang: "xml", badge: "XML" };
+  if (ct.includes("javascript") || ct.includes("ecmascript") || ct.includes("typescript")) {
+    return { lang: "javascript", badge: "JS" };
+  }
+  if (ct.includes("css")) return { lang: "css", badge: "CSS" };
+  const trimmed = text.trimStart().toLowerCase();
+  if (trimmed.startsWith("<!doctype html") || trimmed.startsWith("<html")) {
+    return { lang: "html", badge: "HTML" };
+  }
+  if (trimmed.startsWith("<?xml") || trimmed.startsWith("<svg")) {
+    return { lang: "xml", badge: "XML" };
+  }
+  return { lang: null, badge: "TEXT" };
+}
+
+function toggleColumnSort(current: DataTableSort, col: DataTableColumn): DataTableSort {
+  if (current.key === col.key) {
+    return {
+      key: col.key,
+      direction: current.direction === "descending" ? "ascending" : "descending",
+    };
+  }
+  return {
+    key: col.key,
+    direction:
+      col.key === "id" || col.key === "size" || col.key === "time"
+        ? "descending"
+        : "ascending",
+  };
+}
+
 function aggregateSseText(detail: CaptureFlowDetail): string {
   if (detail.sseEvents.length === 0) return "";
   const chunks: string[] = [];
@@ -133,119 +237,551 @@ function aggregateSseText(detail: CaptureFlowDetail): string {
   return chunks.join("");
 }
 
-function FlowBodyViewer(props: {
-  headers: Array<{ name: string; value: string }>;
-  body: CaptureFlowDetail["requestBody"];
-  mode: BodyViewMode;
-  onModeChange: (m: BodyViewMode) => void;
+function KeyValueTablePane(props: {
+  entries: CaptureHeaderEntry[];
+  emptyLabel: string;
+  copyLabel?: string;
 }) {
-  const dark = () => isDark();
-  const displayBody = () => {
-    if (props.mode === "hex") return props.body.hexPreview || "(empty)";
-    if (props.mode === "pretty" && props.body.prettyJson) return props.body.prettyJson;
-    return props.body.text || "(empty)";
-  };
-
   return (
-    <View class="flex-col gap-2.5">
-      <View class="rounded-[10px] border border-black/[0.06] dark:border-white/[0.08] p-2.5 flex-col gap-1.5">
-        <View class="flex-row items-center justify-between gap-2">
-          <Text class="text-[11.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
-            Headers ({props.headers.length})
-          </Text>
+    <View class="flex-1 min-h-0 flex-col">
+      <View class="px-2.5 py-1.5 border-b border-black/[0.05] dark:border-white/[0.06] flex-row items-center justify-between gap-2 shrink-0">
+        <Text class="text-[11px] font-medium text-[#5C5C62] dark:text-[#98989D]" style={TABULAR_NUMS_STYLE}>
+          {t("captureKvCount", { count: props.entries.length })}
+        </Text>
+        {props.entries.length > 0 && (
           <UiButton
             size="sm"
             variant="ghost"
             icon="copy"
-            label={t("captureCopyBtn")}
+            label={props.copyLabel ?? t("captureCopyBtn")}
             onPress={async () => {
-              const txt = props.headers.map((h) => `${h.name}: ${h.value}`).join("\n");
+              const txt = props.entries.map((h) => `${h.name}: ${h.value}`).join("\n");
               await Clipboard.writeText(txt);
               pushToast({ title: t("captureCopiedHeaders"), tone: "info" });
             }}
           />
-        </View>
-        {props.headers.length === 0 ? (
-          <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D]">(none)</Text>
-        ) : (
-          props.headers.map((h) => (
-            <View class="flex-row items-start gap-2 text-[11.5px] border-t border-black/[0.04] dark:border-white/[0.05] pt-1">
-              <Text class="w-[126px] shrink-0 font-semibold text-[#515156] dark:text-[#AEAEB2]">
-                {h.name}
-              </Text>
-              <Text class="flex-1 min-w-0 font-mono text-[#1D1D1F] dark:text-[#F5F5F7]">
-                {h.value}
-              </Text>
-            </View>
-          ))
         )}
       </View>
 
-      <View class="rounded-[10px] border border-black/[0.06] dark:border-white/[0.08] p-2.5 flex-col gap-2">
-        <View class="flex-row items-center justify-between gap-2 flex-wrap">
-          <View class="flex-row items-center gap-1.5">
-            <Text class="text-[11.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
-              Body ({formatBytesCompact(props.body.sizeBytes)})
-            </Text>
-            {Boolean(props.body.contentEncoding) && (
-              <UiBadge label={props.body.contentEncoding} tone="neutral" />
-            )}
-            {props.body.truncated && <UiBadge label="Truncated" tone="warning" />}
-          </View>
-          <View class="flex-row items-center gap-1.5">
-            <AppleSegmented<BodyViewMode>
-              size="sm"
-              class="w-[172px]"
-              value={props.mode}
-              options={[
-                { value: "pretty", label: "Pretty" },
-                { value: "raw", label: "Raw" },
-                { value: "hex", label: "Hex" },
-              ]}
-              onChange={props.onModeChange}
-            />
-            {props.body.sizeBytes > 0 && (
-              <UiButton
-                size="sm"
-                variant="ghost"
-                icon="copy"
-                onPress={async () => {
-                  await Clipboard.writeText(displayBody());
-                  pushToast({ title: t("captureCopiedBody"), tone: "info" });
-                }}
-              />
-            )}
-          </View>
+      {props.entries.length === 0 ? (
+        <View class="flex-1 items-center justify-center p-4">
+          <Text class="text-[11.5px] text-[#8E8E93]">{props.emptyLabel}</Text>
+        </View>
+      ) : (
+        <Scroll class="flex-1 min-h-0" contentClass="flex-col">
+          {props.entries.map((item, idx) => (
+            <View
+              class={`px-2.5 py-1.5 flex-row items-start gap-2.5 border-b border-black/[0.035] dark:border-white/[0.045] ${
+                idx % 2 === 1 ? "bg-black/[0.015] dark:bg-white/[0.02]" : ""
+              }`}
+            >
+              <Text class="w-[136px] shrink-0 text-[11.5px] font-semibold text-[#515156] dark:text-[#AEAEB2]">
+                {item.name}
+              </Text>
+              <Text class="flex-1 min-w-0 text-[11.5px] font-mono text-[#1D1D1F] dark:text-[#F5F5F7]">
+                {item.value || "(empty)"}
+              </Text>
+            </View>
+          ))}
+        </Scroll>
+      )}
+    </View>
+  );
+}
+
+function PayloadCodePane(props: {
+  body: CaptureFlowDetail["requestBody"];
+  findPlaceholder?: string;
+}) {
+  const mode = signal<BodyViewMode>("pretty");
+  const wrap = signal<boolean>(true);
+  const findQuery = signal<string>("");
+  const searchResult = signal<EditorSearchResult>({ count: 0, current: null });
+  let editorRef: EditorRef | null = null;
+  const dark = () => isDark();
+
+  const displayBody = () => {
+    if (mode() === "hex") return props.body.hexPreview || "(empty)";
+    if (mode() === "pretty" && props.body.prettyJson) return props.body.prettyJson;
+    return props.body.text || "(empty)";
+  };
+
+  const langMeta = () =>
+    detectBodyLanguage(
+      props.body.contentType,
+      props.body.text,
+      Boolean(props.body.prettyJson),
+      mode(),
+    );
+
+  return (
+    <View class="flex-1 min-h-0 flex-col gap-1.5 p-2">
+      <View class="flex-row items-center justify-between gap-1.5 flex-wrap shrink-0">
+        <View class="flex-row items-center gap-1.5">
+          <AppleSegmented<BodyViewMode>
+            size="sm"
+            class="w-[164px]"
+            value={mode()}
+            options={[
+              { value: "pretty", label: "Pretty" },
+              { value: "raw", label: "Raw" },
+              { value: "hex", label: "Hex" },
+            ]}
+            onChange={(m) => mode.set(m)}
+          />
+          <UiBadge label={langMeta().badge} tone="neutral" />
+          {Boolean(props.body.contentEncoding) && (
+            <UiBadge label={props.body.contentEncoding} tone="neutral" />
+          )}
+          {props.body.truncated && <UiBadge label="Truncated" tone="warning" />}
         </View>
 
-        <View
-          class={`rounded-[8px] p-2.5 border ${
-            dark()
-              ? "bg-[#18181A] border-white/[0.07]"
-              : "bg-[#F7F7F9] border-black/[0.06]"
-          }`}
-        >
-          <Text class="text-[11.5px] leading-[17px] font-mono text-[#1D1D1F] dark:text-[#E5E5EA]">
-            {displayBody()}
+        <View class="flex-row items-center gap-1">
+          <UiInput
+            class="w-[116px] h-[28px]"
+            icon="search"
+            value={findQuery()}
+            placeholder={props.findPlaceholder ?? t("captureBodySearchPlaceholder")}
+            onChange={(v) => findQuery.set(v)}
+          />
+          {Boolean(findQuery().trim()) && (
+            <View class="flex-row items-center gap-0.5 px-1.5 h-[28px] rounded-[7px] bg-black/[0.04] dark:bg-white/[0.07]">
+              <Text class="text-[10.5px] font-medium text-[#5C5C62] dark:text-[#AEAEB2]" style={TABULAR_NUMS_STYLE}>
+                {searchResult().count > 0 && searchResult().current !== null && searchResult().current !== undefined
+                  ? `${searchResult().current! + 1}/${searchResult().count}`
+                  : `0/${searchResult().count}`}
+              </Text>
+              <View
+                role="button"
+                accessible
+                accessibilityLabel="上一个匹配"
+                onPress={() => editorRef?.run("findPrevious")}
+                class="p-0.5 rounded-[5px] hover:bg-black/[0.06] dark:hover:bg-white/[0.10]"
+              >
+                <Icon name="chevronUp" size={11} color={dark() ? "#AEAEB2" : "#515156"} />
+              </View>
+              <View
+                role="button"
+                accessible
+                accessibilityLabel="下一个匹配"
+                onPress={() => editorRef?.run("findNext")}
+                class="p-0.5 rounded-[5px] hover:bg-black/[0.06] dark:hover:bg-white/[0.10]"
+              >
+                <Icon name="chevronDown" size={11} color={dark() ? "#AEAEB2" : "#515156"} />
+              </View>
+            </View>
+          )}
+          <UiButton
+            size="sm"
+            variant={wrap() ? "tinted" : "ghost"}
+            icon="wrapText"
+            accessibilityLabel={t("captureWrapToggle")}
+            onPress={() => wrap.update((w) => !w)}
+          />
+          {props.body.sizeBytes > 0 && (
+            <UiButton
+              size="sm"
+              variant="ghost"
+              icon="copy"
+              accessibilityLabel={t("captureCopyBtn")}
+              onPress={async () => {
+                await Clipboard.writeText(displayBody());
+                pushToast({ title: t("captureCopiedBody"), tone: "info" });
+              }}
+            />
+          )}
+        </View>
+      </View>
+
+      <AppleCodeEditor
+        ref={(r) => {
+          editorRef = r;
+        }}
+        value={displayBody()}
+        language={langMeta().lang}
+        readOnly
+        softWrap={wrap()}
+        folding={mode() !== "hex"}
+        search={findQuery().trim() ? { query: findQuery().trim() } : null}
+        onSearchChange={({ result }) => searchResult.set(result)}
+        accessibilityLabel="抓包正文代码视图"
+      />
+    </View>
+  );
+}
+
+function ImagePreviewPane(props: { body: CaptureFlowDetail["responseBody"] }) {
+  const loadError = signal<string | null>(null);
+  const dark = () => isDark();
+  const dimsLabel = () => {
+    if (props.body.imageWidth && props.body.imageHeight) {
+      return `${props.body.imageWidth} × ${props.body.imageHeight}`;
+    }
+    return "--";
+  };
+
+  return (
+    <View class="flex-1 min-h-0 flex-col p-2.5 gap-2">
+      <View class="flex-row items-center justify-between gap-2 shrink-0">
+        <View class="flex-row items-center gap-1.5">
+          <UiBadge label={dimsLabel()} tone="primary" />
+          <UiBadge label={props.body.contentType || "image"} tone="neutral" />
+          <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D]" style={TABULAR_NUMS_STYLE}>
+            {formatBytesCompact(props.body.sizeBytes)}
           </Text>
         </View>
+        {Boolean(props.body.imageDataUri) && (
+          <UiButton
+            size="sm"
+            variant="ghost"
+            icon="copy"
+            label="Data URI"
+            onPress={async () => {
+              if (props.body.imageDataUri) {
+                await Clipboard.writeText(props.body.imageDataUri);
+                pushToast({ title: t("captureCopiedBody"), tone: "info" });
+              }
+            }}
+          />
+        )}
+      </View>
+
+      <View
+        class={`flex-1 min-h-0 rounded-[8px] border items-center justify-center p-3 overflow-hidden ${
+          dark()
+            ? "bg-[#141416] border-white/[0.09]"
+            : "bg-[#F4F4F6] border-black/[0.07]"
+        }`}
+      >
+        {props.body.imageDataUri && !loadError() ? (
+          <Image
+            src={props.body.imageDataUri}
+            style={{ width: "100%", height: "100%", objectFit: "contain" }}
+            onError={({ message }) => loadError.set(message)}
+          />
+        ) : (
+          <View class="flex-col items-center gap-1.5">
+            <Icon name="image" size={24} color={dark() ? "#636366" : "#8E8E93"} />
+            <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D] text-center">
+              {loadError() ?? t("captureEmptyImagePreview")}
+            </Text>
+          </View>
+        )}
       </View>
     </View>
   );
 }
 
-function FlowInspectorPane(props: { detail: CaptureFlowDetail }) {
-  const inspectorTab = signal<InspectorTab>("overview");
-  const bodyMode = signal<BodyViewMode>("pretty");
-  const sseAggregated = signal<boolean>(false);
-  const dark = () => isDark();
+function RequestSubPane(props: { detail: CaptureFlowDetail }) {
+  const active = signal<ReqSubTab>("headers");
+  const d = () => props.detail;
+
+  const effectiveTab = (): ReqSubTab => {
+    const cur = active();
+    if (cur === "params" && d().queryParams.length === 0) return "headers";
+    if (cur === "cookies" && d().requestCookies.length === 0) return "headers";
+    return cur;
+  };
+
+  return (
+    <View class="flex-1 min-h-0 flex-col bg-transparent overflow-hidden">
+      <View class="px-2.5 py-1.5 border-b border-black/[0.05] dark:border-white/[0.06] bg-black/[0.02] dark:bg-white/[0.025] flex-row items-center justify-between gap-2 shrink-0">
+        <View class="flex-row items-center gap-1.5">
+          <Text class="text-[11px] font-bold uppercase tracking-[0.04em] text-[#515156] dark:text-[#AEAEB2]">
+            {t("captureTabRequest")}
+          </Text>
+          <Text class="text-[10.5px] text-[#8E8E93]" style={TABULAR_NUMS_STYLE}>
+            ↑ {formatBytesCompact(d().summary.reqBytes)}
+          </Text>
+        </View>
+        <View class="flex-row items-center gap-1">
+          {([
+            ["params", `${t("captureTabParams")}(${d().queryParams.length})`],
+            ["headers", `${t("captureTabHeaders")}(${d().requestHeaders.length})`],
+            ["cookies", `${t("captureTabCookies")}(${d().requestCookies.length})`],
+            ["body", t("captureTabBody")],
+          ] as Array<[ReqSubTab, string]>).map(([id, label]) => {
+            const selected = () => effectiveTab() === id;
+            return (
+              <UiButton
+                size="sm"
+                variant={selected() ? "tinted" : "ghost"}
+                label={label}
+                onPress={() => active.set(id)}
+              />
+            );
+          })}
+        </View>
+      </View>
+
+      {effectiveTab() === "params" && (
+        <KeyValueTablePane entries={d().queryParams} emptyLabel="No query parameters" />
+      )}
+      {effectiveTab() === "headers" && (
+        <KeyValueTablePane entries={d().requestHeaders} emptyLabel="No request headers" />
+      )}
+      {effectiveTab() === "cookies" && (
+        <KeyValueTablePane entries={d().requestCookies} emptyLabel="No request cookies" />
+      )}
+      {effectiveTab() === "body" && <PayloadCodePane body={d().requestBody} />}
+    </View>
+  );
+}
+
+function ResponseSubPane(props: { detail: CaptureFlowDetail }) {
+  const active = signal<RespSubTab>("body");
+  const d = () => props.detail;
+  const hasImage = () => Boolean(d().responseBody.imageDataUri);
+
+  const effectiveTab = (): RespSubTab => {
+    const cur = active();
+    if (cur === "preview" && !hasImage()) return "body";
+    if (cur === "cookies" && d().responseCookies.length === 0) return "headers";
+    return cur;
+  };
+
+  const tabItems = (): Array<[RespSubTab, string]> => {
+    const items: Array<[RespSubTab, string]> = [
+      ["body", t("captureTabBody")],
+      ["headers", `${t("captureTabHeaders")}(${d().responseHeaders.length})`],
+      ["cookies", `${t("captureTabCookies")}(${d().responseCookies.length})`],
+    ];
+    if (hasImage()) {
+      items.push(["preview", t("captureTabPreview")]);
+    }
+    return items;
+  };
+
+  return (
+    <View class="flex-1 min-h-0 flex-col bg-transparent overflow-hidden">
+      <View class="px-2.5 py-1.5 border-b border-black/[0.05] dark:border-white/[0.06] bg-black/[0.02] dark:bg-white/[0.025] flex-row items-center justify-between gap-2 shrink-0">
+        <View class="flex-row items-center gap-1.5">
+          <Text class="text-[11px] font-bold uppercase tracking-[0.04em] text-[#515156] dark:text-[#AEAEB2]">
+            {t("captureTabResponse")}
+          </Text>
+          <UiBadge
+            label={d().summary.status > 0 ? String(d().summary.status) : d().summary.state}
+            tone={statusTone(d().summary.status, d().summary.state)}
+          />
+          <Text class="text-[10.5px] text-[#8E8E93]" style={TABULAR_NUMS_STYLE}>
+            ↓ {formatBytesCompact(d().summary.respBytes)} · {d().summary.durationMs}ms
+          </Text>
+        </View>
+        <View class="flex-row items-center gap-1">
+          {tabItems().map(([id, label]) => {
+            const selected = () => effectiveTab() === id;
+            return (
+              <UiButton
+                size="sm"
+                variant={selected() ? "tinted" : "ghost"}
+                label={label}
+                onPress={() => active.set(id)}
+              />
+            );
+          })}
+        </View>
+      </View>
+
+      {effectiveTab() === "body" && <PayloadCodePane body={d().responseBody} />}
+      {effectiveTab() === "headers" && (
+        <KeyValueTablePane entries={d().responseHeaders} emptyLabel="No response headers" />
+      )}
+      {effectiveTab() === "cookies" && (
+        <KeyValueTablePane entries={d().responseCookies} emptyLabel="No Set-Cookie headers" />
+      )}
+      {effectiveTab() === "preview" && <ImagePreviewPane body={d().responseBody} />}
+    </View>
+  );
+}
+
+function OverviewAndTimingPane(props: { detail: CaptureFlowDetail }) {
   const accent = () => useAccentPalette();
+  const d = () => props.detail;
+  const s = () => d().summary;
+
+  return (
+    <Scroll class="flex-1 min-h-0" contentClass="p-3 flex-col gap-3">
+      <View class="flex-col gap-1.5">
+        {[
+          ["URL", s().url],
+          ["Method / Status", `${s().method} · ${s().status || "--"} (${s().state})`],
+          ["Protocol", s().protocol],
+          ["Content-Type", s().contentType || "--"],
+          [
+            t("captureProcessLabel"),
+            s().processName
+              ? `${s().processName}${s().processPid ? ` (PID ${s().processPid})` : ""}`
+              : t("captureUnknownProcess"),
+          ],
+          ["Payload", `↑ ${formatBytesCompact(s().reqBytes)} · ↓ ${formatBytesCompact(s().respBytes)}`],
+          ["Time", formatClock(s().startedAtMs)],
+        ].map(([k, v]) => (
+          <View class="flex-row items-start justify-between gap-3 py-1 border-b border-black/[0.04] dark:border-white/[0.05]">
+            <Text class="text-[11.5px] font-medium text-[#5C5C62] dark:text-[#98989D] shrink-0">
+              {k}
+            </Text>
+            <Text class="text-[11.5px] font-mono text-[#1D1D1F] dark:text-[#F5F5F7] text-right flex-1 min-w-0">
+              {v}
+            </Text>
+          </View>
+        ))}
+
+        {s().protocol === "TUNNEL" && (
+          <View class="mt-1 p-2.5 rounded-[9px] bg-[#FF9500]/10 border border-[#FF9500]/25">
+            <Text class="text-[11.5px] text-[#B25A00] dark:text-[#FF9F0A]">
+              {t("captureTunnelNotice")}
+            </Text>
+          </View>
+        )}
+
+        {Boolean(s().error) && (
+          <View class="mt-1 p-2.5 rounded-[9px] bg-[#FF3B30]/10 border border-[#FF3B30]/25">
+            <Text class="text-[11.5px] text-[#C92A22] dark:text-[#FF6961]">{s().error}</Text>
+          </View>
+        )}
+      </View>
+
+      <View class="h-[1px] bg-black/[0.06] dark:bg-white/[0.08]" />
+
+      <View class="flex-col gap-2">
+        <Text class="text-[12px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+          {t("captureTabTiming")}
+        </Text>
+        {[
+          ["DNS / TCP Connect", d().timing.dnsTcpMs, "#007AFF"],
+          ["TLS Handshake", d().timing.tlsMs, "#AF52DE"],
+          ["TTFB (Wait)", d().timing.ttfbMs, "#FF9500"],
+          ["Body Download", d().timing.downloadMs, "#34C759"],
+          ["Total Duration", d().timing.totalMs, accent().solid],
+        ].map(([label, val, color]) => {
+          const total = Math.max(1, d().timing.totalMs);
+          const pct = Math.min(100, Math.max(4, Math.round(((val as number) / total) * 100)));
+          return (
+            <View class="flex-col gap-1">
+              <View class="flex-row items-center justify-between">
+                <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D]">{label as string}</Text>
+                <Text
+                  class="text-[11.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                  style={TABULAR_NUMS_STYLE}
+                >
+                  {val as number} ms
+                </Text>
+              </View>
+              <View class="h-[6px] rounded-full bg-black/[0.06] dark:bg-white/[0.08] overflow-hidden">
+                <View
+                  class="h-full rounded-full"
+                  style={{ width: `${pct}%`, backgroundColor: color as string }}
+                />
+              </View>
+            </View>
+          );
+        })}
+      </View>
+    </Scroll>
+  );
+}
+
+function MessagesStreamPane(props: { detail: CaptureFlowDetail }) {
+  const sseAggregated = signal<boolean>(false);
+  const d = () => props.detail;
+
+  return (
+    <Scroll class="flex-1 min-h-0" contentClass="p-3 flex-col gap-2">
+      {d().wsFrames.length > 0 && (
+        <>
+          <Text class="text-[12px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+            WebSocket Frames ({d().wsFrames.length})
+          </Text>
+          {d().wsFrames.map((f) => (
+            <View class="p-2 rounded-[9px] border border-black/[0.06] dark:border-white/[0.08] flex-col gap-1">
+              <View class="flex-row items-center justify-between gap-2">
+                <View class="flex-row items-center gap-1.5">
+                  <UiBadge
+                    label={f.direction === "send" ? "↑ SEND" : "↓ RECV"}
+                    tone={f.direction === "send" ? "success" : "primary"}
+                  />
+                  <UiBadge label={f.opcode} tone="neutral" />
+                  <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D]" style={TABULAR_NUMS_STYLE}>
+                    {formatBytesCompact(f.length)}
+                  </Text>
+                </View>
+                <Text class="text-[10.5px] text-[#5C5C62] dark:text-[#98989D]" style={TABULAR_NUMS_STYLE}>
+                  {formatClock(f.timestampMs)}
+                </Text>
+              </View>
+              <Text class="text-[11.5px] font-mono text-[#1D1D1F] dark:text-[#E5E5EA]">
+                {f.preview || "(empty)"}
+              </Text>
+            </View>
+          ))}
+        </>
+      )}
+
+      {d().sseEvents.length > 0 && (
+        <>
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-[12px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+              SSE Events ({d().sseEvents.length})
+            </Text>
+            <UiButton
+              size="sm"
+              variant={sseAggregated() ? "primary" : "secondary"}
+              label={sseAggregated() ? t("captureSseRawEvents") : t("captureSseAggregate")}
+              onPress={() => sseAggregated.update((v) => !v)}
+            />
+          </View>
+          {sseAggregated() ? (
+            <View class="p-2.5 rounded-[9px] bg-[#F7F7F9] dark:bg-[#18181A] border border-black/[0.06] dark:border-white/[0.08]">
+              <Text class="text-[12px] leading-[18px] text-[#1D1D1F] dark:text-[#E5E5EA]">
+                {aggregateSseText(d()) || "(empty)"}
+              </Text>
+            </View>
+          ) : (
+            d().sseEvents.map((ev) => (
+              <View class="p-2 rounded-[9px] border border-black/[0.06] dark:border-white/[0.08] flex-col gap-1">
+                <View class="flex-row items-center justify-between gap-2">
+                  <View class="flex-row items-center gap-1.5">
+                    <UiBadge label={ev.event ?? "message"} tone="primary" />
+                    {Boolean(ev.id) && (
+                      <Text class="text-[10.5px] text-[#5C5C62] dark:text-[#98989D]">#{ev.id}</Text>
+                    )}
+                  </View>
+                  <Text class="text-[10.5px] text-[#5C5C62] dark:text-[#98989D]" style={TABULAR_NUMS_STYLE}>
+                    {formatClock(ev.timestampMs)}
+                  </Text>
+                </View>
+                <Text class="text-[11.5px] font-mono text-[#1D1D1F] dark:text-[#E5E5EA]">
+                  {ev.data}
+                </Text>
+              </View>
+            ))
+          )}
+        </>
+      )}
+
+      {d().wsFrames.length === 0 && d().sseEvents.length === 0 && (
+        <Text class="text-[12px] text-[#5C5C62] dark:text-[#98989D] py-4 text-center">
+          {t("captureNoMessagesYet")}
+        </Text>
+      )}
+    </Scroll>
+  );
+}
+
+function FlowInspectorPane(props: { detail: CaptureFlowDetail }) {
+  const splitSubView = signal<SplitMetaTab>("io");
+  const inspectorTab = signal<InspectorTab>("response");
+  const dark = () => isDark();
 
   const d = () => props.detail;
   const s = () => d().summary;
-  const hasMessages = () => d().wsFrames.length > 0 || d().sseEvents.length > 0 || s().protocol === "WS" || s().protocol === "SSE";
+  const hasMessages = () =>
+    d().wsFrames.length > 0 ||
+    d().sseEvents.length > 0 ||
+    s().protocol === "WS" ||
+    s().protocol === "SSE";
 
-  const tabOptions = () => {
+  const tabOptions = (): Array<{ value: InspectorTab; label: string }> => {
     const base: Array<{ value: InspectorTab; label: string }> = [
       { value: "overview", label: t("captureTabOverview") },
       { value: "request", label: t("captureTabRequest") },
@@ -259,261 +795,354 @@ function FlowInspectorPane(props: { detail: CaptureFlowDetail }) {
   };
 
   return (
-    <View class={`w-[430px] max-w-[49%] shrink-0 rounded-[12px] ${cardSurfaceClass()} flex-col min-h-0 overflow-hidden`}>
-      {/* Header */}
-      <View class="px-3 py-2.5 border-b border-black/[0.06] dark:border-white/[0.07] flex-col gap-1.5 shrink-0">
+    <View class={`flex-1 min-w-0 min-h-0 rounded-[12px] ${cardSurfaceClass()} flex-col overflow-hidden`}>
+      {/* Compact Inspector Header + Action Strip */}
+      <View class="px-3 py-2 border-b border-black/[0.06] dark:border-white/[0.07] flex-col gap-1.5 shrink-0">
+        {/* Row 1: Badges + Action Buttons (single line, no overlap) */}
         <View class="flex-row items-center justify-between gap-2">
-          <View class="flex-row items-center gap-1.5 min-w-0 flex-1 flex-wrap">
-            <UiBadge label={s().method} tone="neutral" />
-            <UiBadge label={s().status > 0 ? String(s().status) : s().state} tone={statusTone(s().status, s().state)} />
+          <View class="flex-row items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+            <UiBadge label={`#${s().id}`} tone="neutral" />
+            <Text class="text-[12px] font-bold shrink-0" style={{ color: methodColor(s().method, dark()) }}>
+              {s().method}
+            </Text>
+            <UiBadge
+              label={s().status > 0 ? String(s().status) : s().state}
+              tone={statusTone(s().status, s().state)}
+            />
             <UiBadge label={s().protocol} tone={protocolTone(s().protocol)} />
-            {Boolean(s().processName) && <UiBadge label={s().processName} tone="neutral" />}
           </View>
-          <View
-            role="button"
-            accessible
-            accessibilityLabel="关闭详情"
-            onPress={() => selectCaptureFlowAction(null)}
-            class="p-1 rounded-[7px] hover:bg-black/[0.06] dark:hover:bg-white/[0.08] shrink-0"
-          >
-            <Icon name="x" size={13} color={dark() ? "#98989D" : "#5C5C62"} />
+
+          <View class="flex-row items-center gap-1 shrink-0">
+            <UiButton
+              size="sm"
+              variant="primary"
+              icon="rotateCcw"
+              disabled={replayBusy()}
+              label={t("captureActionRepeat")}
+              onPress={() => void repeatFlowAction(s().id)}
+            />
+            <UiButton
+              size="sm"
+              variant="secondary"
+              icon="edit"
+              label={t("captureActionEditShort")}
+              accessibilityLabel={t("captureActionEditRepeat")}
+              onPress={() => openEditRepeatDialog(d())}
+            />
+            <UiButton
+              size="sm"
+              variant="ghost"
+              icon="copy"
+              label="cURL"
+              onPress={() => void copyCaptureCurlAction(s().id)}
+            />
+            <UiMenu
+              align="end"
+              trigger={
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel="更多抓包操作"
+                  class="h-[26px] w-[26px] rounded-[7px] items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.09]"
+                >
+                  <Icon name="moreHorizontal" size={14} color={dark() ? "#AEAEB2" : "#515156"} />
+                </View>
+              }
+            >
+              <UiMenuItem
+                label={t("captureActionCopyUrl")}
+                icon="copy"
+                onSelect={async () => {
+                  await Clipboard.writeText(s().url);
+                  pushToast({ title: t("captureActionCopyUrl"), description: s().url, tone: "info" });
+                }}
+              />
+              <UiMenuSeparator />
+              {Boolean(s().processName) && (
+                <UiMenuItem
+                  label={t("captureActionShapeProcess")}
+                  icon="zap"
+                  onSelect={() => shapeProcessFromCapture(s().processName, s().processPath)}
+                />
+              )}
+              {Boolean(s().host) && (
+                <UiMenuItem
+                  label={t("captureActionShapeHost")}
+                  icon="filter"
+                  onSelect={() => shapeHostFromCapture(s().host)}
+                />
+              )}
+              {Boolean(s().host) && (
+                <UiMenuItem
+                  label={t("captureActionBypassHost")}
+                  icon="shield"
+                  onSelect={() => addBypassHostFromCapture(s().host)}
+                />
+              )}
+            </UiMenu>
+
+            <View
+              role="button"
+              accessible
+              accessibilityLabel="关闭详情"
+              onPress={() => selectCaptureFlowAction(null)}
+              class="p-1 rounded-[7px] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
+            >
+              <Icon name="x" size={13} color={dark() ? "#98989D" : "#5C5C62"} />
+            </View>
           </View>
         </View>
 
-        <Text class="text-[12px] font-mono font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
-          {s().url}
+        {/* Row 2: Full-width URL Bar + quick copy */}
+        <View class="flex-row items-center gap-1.5 px-2 py-1 rounded-[7px] bg-black/[0.03] dark:bg-white/[0.045]">
+          <Text class="text-[11.5px] font-mono text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
+            {s().url}
+          </Text>
+          <View
+            role="button"
+            accessible
+            accessibilityLabel={t("captureActionCopyUrl")}
+            onPress={async () => {
+              await Clipboard.writeText(s().url);
+              pushToast({ title: t("captureActionCopyUrl"), description: s().url, tone: "info" });
+            }}
+            class="p-0.5 rounded-[5px] hover:bg-black/[0.06] dark:hover:bg-white/[0.10] shrink-0"
+          >
+            <Icon name="copy" size={11.5} color={dark() ? "#98989D" : "#5C5C62"} />
+          </View>
+        </View>
+
+        {/* Row 3: Mode toggles & source process chip */}
+        <View class="flex-row items-center justify-between gap-2">
+          <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+            {captureInspectorMode() === "split" && (
+              <AppleSegmented<SplitMetaTab>
+                size="sm"
+                class={hasMessages() ? "w-[238px]" : "w-[172px]"}
+                value={
+                  splitSubView() === "messages" && !hasMessages() ? "io" : splitSubView()
+                }
+                options={
+                  hasMessages()
+                    ? [
+                        { value: "io", label: t("captureInspectorSplitReqResp") },
+                        { value: "overview", label: t("captureInspectorOverviewTiming") },
+                        { value: "messages", label: `WS/SSE (${d().wsFrames.length + d().sseEvents.length})` },
+                      ]
+                    : [
+                        { value: "io", label: t("captureInspectorSplitReqResp") },
+                        { value: "overview", label: t("captureInspectorOverviewTiming") },
+                      ]
+                }
+                onChange={(v) => splitSubView.set(v)}
+              />
+            )}
+            {Boolean(s().processName) && (
+              <Text class="text-[11px] text-[#5C5C62] dark:text-[#8E8E93] truncate">
+                {s().processName}
+              </Text>
+            )}
+          </View>
+          <AppleSegmented<CaptureInspectorMode>
+            size="sm"
+            class="w-[92px] shrink-0"
+            value={captureInspectorMode()}
+            options={[
+              { value: "split", label: t("captureInspectorSplit") },
+              { value: "tabs", label: t("captureInspectorTabs") },
+            ]}
+            onChange={(m) => updateCaptureUiPrefs({ inspectorMode: m })}
+          />
+        </View>
+      </View>
+
+      {/* Main Inspector Body */}
+      {captureInspectorMode() === "split" ? (
+        splitSubView() === "overview" ? (
+          <OverviewAndTimingPane detail={d()} />
+        ) : splitSubView() === "messages" && hasMessages() ? (
+          <MessagesStreamPane detail={d()} />
+        ) : (
+          <UiSplitPaneGroup
+            axis={captureSplitAxis() === "horizontal" ? "vertical" : "horizontal"}
+            class="flex-1 min-h-0"
+          >
+            <UiSplitPane size={148} minSize={100}>
+              <RequestSubPane detail={d()} />
+            </UiSplitPane>
+            <UiSplitPane minSize={220}>
+              <ResponseSubPane detail={d()} />
+            </UiSplitPane>
+          </UiSplitPaneGroup>
+        )
+      ) : (
+        <View class="flex-1 min-h-0 flex-col">
+          <View class="px-3 py-1.5 border-b border-black/[0.05] dark:border-white/[0.06] shrink-0">
+            <AppleSegmented<InspectorTab>
+              size="sm"
+              class="w-full"
+              value={
+                inspectorTab() === "messages" && !hasMessages()
+                  ? "overview"
+                  : inspectorTab()
+              }
+              options={tabOptions()}
+              onChange={(tab) => inspectorTab.set(tab)}
+            />
+          </View>
+          {inspectorTab() === "overview" && <OverviewAndTimingPane detail={d()} />}
+          {inspectorTab() === "request" && <RequestSubPane detail={d()} />}
+          {inspectorTab() === "response" && <ResponseSubPane detail={d()} />}
+          {inspectorTab() === "messages" && <MessagesStreamPane detail={d()} />}
+          {inspectorTab() === "timing" && <OverviewAndTimingPane detail={d()} />}
+        </View>
+      )}
+    </View>
+  );
+}
+
+function EditRepeatDialog() {
+  const draft = () => replayDraft();
+  const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+
+  return (
+    <UiDialog
+      open={replayDialogOpen()}
+      onOpenChange={(o) => replayDialogOpen.set(o)}
+      title={t("captureReplayTitle")}
+      widthClass="w-[680px] max-w-[95%]"
+    >
+      <View class="flex-col gap-3">
+        <View class="flex-row items-center gap-2 flex-wrap">
+          <AppleSegmented<string>
+            size="sm"
+            class="w-[310px] shrink-0"
+            value={METHODS.includes(draft().method) ? draft().method : "GET"}
+            options={METHODS.map((m) => ({ value: m, label: m }))}
+            onChange={(m) => replayDraft.update((prev) => ({ ...prev, method: m }))}
+          />
+          <UiInput
+            class="flex-1 min-w-[240px]"
+            code
+            value={draft().url}
+            placeholder="https://api.example.com/v1/..."
+            onChange={(v) => replayDraft.update((prev) => ({ ...prev, url: v }))}
+          />
+        </View>
+
+        <View class="flex-col gap-1">
+          <Text class="text-[11.5px] font-semibold text-[#515156] dark:text-[#AEAEB2]">
+            {t("captureReplayHeadersLabel")}
+          </Text>
+          <View class="h-[110px] flex-col">
+            <AppleCodeEditor
+              value={draft().headersText}
+              lineNumbers
+              softWrap
+              onChange={({ value }) => replayDraft.update((prev) => ({ ...prev, headersText: value }))}
+              accessibilityLabel={t("captureReplayHeadersLabel")}
+            />
+          </View>
+        </View>
+
+        <View class="flex-col gap-1">
+          <Text class="text-[11.5px] font-semibold text-[#515156] dark:text-[#AEAEB2]">
+            {t("captureReplayBodyLabel")}
+          </Text>
+          <View class="h-[170px] flex-col">
+            <AppleCodeEditor
+              value={draft().body}
+              language="json"
+              lineNumbers
+              softWrap
+              onChange={({ value }) => replayDraft.update((prev) => ({ ...prev, body: value }))}
+              accessibilityLabel={t("captureReplayBodyLabel")}
+            />
+          </View>
+        </View>
+
+        <View class="flex-row items-center justify-end gap-2 pt-1">
+          <UiButton
+            size="sm"
+            variant="ghost"
+            label={t("commonCancel")}
+            onPress={() => replayDialogOpen.set(false)}
+          />
+          <UiButton
+            size="sm"
+            variant="primary"
+            icon="send"
+            disabled={replayBusy()}
+            label={t("captureReplaySendBtn")}
+            onPress={() => void sendEditedReplayAction()}
+          />
+        </View>
+      </View>
+    </UiDialog>
+  );
+}
+
+function HarImportDialog() {
+  const harText = signal<string>("");
+
+  return (
+    <UiDialog
+      open={harImportDialogOpen()}
+      onOpenChange={(o) => harImportDialogOpen.set(o)}
+      title={t("captureImportHarTitle")}
+      widthClass="w-[620px] max-w-[95%]"
+    >
+      <View class="flex-col gap-3">
+        <Text class="text-[12px] leading-[17px] text-[#5C5C62] dark:text-[#98989D]">
+          {t("captureImportHarHint")}
         </Text>
 
-        {/* Cross-module Quick Linkage Bar */}
-        <View class="flex-row items-center gap-1.5 flex-wrap pt-0.5">
+        <View class="h-[210px] flex-col">
+          <AppleCodeEditor
+            value={harText()}
+            language="json"
+            lineNumbers
+            softWrap
+            placeholder='{"log":{"version":"1.2","entries":[...]}}'
+            onChange={({ value }) => harText.set(value)}
+            accessibilityLabel={t("captureImportHarTitle")}
+          />
+        </View>
+
+        <View class="flex-row items-center justify-between gap-2">
           <UiButton
             size="sm"
             variant="secondary"
             icon="copy"
-            label={t("captureActionCopyCurl")}
-            onPress={() => void copyCaptureCurlAction(s().id)}
+            label={t("captureImportHarPasteBtn")}
+            onPress={async () => {
+              const clip = await Clipboard.readText();
+              if (clip) harText.set(clip);
+            }}
           />
-          {Boolean(s().processName) && (
-            <UiButton
-              size="sm"
-              variant="secondary"
-              icon="zap"
-              label={t("captureActionShapeProcess")}
-              onPress={() => shapeProcessFromCapture(s().processName, s().processPath)}
-            />
-          )}
-          {Boolean(s().host) && (
-            <UiButton
-              size="sm"
-              variant="secondary"
-              icon="filter"
-              label={t("captureActionShapeHost")}
-              onPress={() => shapeHostFromCapture(s().host)}
-            />
-          )}
-          {Boolean(s().host) && (
+          <View class="flex-row items-center gap-2">
             <UiButton
               size="sm"
               variant="ghost"
-              icon="shield"
-              label={t("captureActionBypassHost")}
-              onPress={() => addBypassHostFromCapture(s().host)}
+              label={t("commonCancel")}
+              onPress={() => harImportDialogOpen.set(false)}
             />
-          )}
+            <UiButton
+              size="sm"
+              variant="primary"
+              icon="upload"
+              disabled={!harText().trim()}
+              label={t("captureImportHarSubmit")}
+              onPress={() => {
+                if (importCaptureHarAction(harText())) {
+                  harText.set("");
+                }
+              }}
+            />
+          </View>
         </View>
       </View>
-
-      {/* Segmented Inspector Tabs */}
-      <View class="px-3 py-2 border-b border-black/[0.05] dark:border-white/[0.06] shrink-0">
-        <AppleSegmented<InspectorTab>
-          size="sm"
-          class="w-full"
-          value={
-            inspectorTab() === "messages" && !hasMessages()
-              ? "overview"
-              : inspectorTab()
-          }
-          options={tabOptions()}
-          onChange={(tab) => inspectorTab.set(tab)}
-        />
-      </View>
-
-      {/* Scrollable Inspector Body */}
-      <Scroll class="flex-1 min-h-0" contentClass="p-3 flex-col gap-2.5">
-        {inspectorTab() === "overview" && (
-          <View class="flex-col gap-2">
-            {[
-              ["URL", s().url],
-              ["Method / Status", `${s().method} · ${s().status || "--"} (${s().state})`],
-              ["Protocol", s().protocol],
-              ["Content-Type", s().contentType || "--"],
-              [
-                t("captureProcessLabel"),
-                s().processName
-                  ? `${s().processName}${s().processPid ? ` (PID ${s().processPid})` : ""}`
-                  : t("captureUnknownProcess"),
-              ],
-              ["Payload", `↑ ${formatBytesCompact(s().reqBytes)} · ↓ ${formatBytesCompact(s().respBytes)}`],
-              ["Duration", `${s().durationMs} ms`],
-            ].map(([k, v]) => (
-              <View class="flex-row items-start justify-between gap-3 py-1 border-b border-black/[0.04] dark:border-white/[0.05]">
-                <Text class="text-[11.5px] font-medium text-[#5C5C62] dark:text-[#98989D] shrink-0">
-                  {k}
-                </Text>
-                <Text class="text-[11.5px] font-mono text-[#1D1D1F] dark:text-[#F5F5F7] text-right flex-1 min-w-0">
-                  {v}
-                </Text>
-              </View>
-            ))}
-
-            {s().protocol === "TUNNEL" && (
-              <View class="mt-1 p-2.5 rounded-[9px] bg-[#FF9500]/10 border border-[#FF9500]/25">
-                <Text class="text-[11.5px] text-[#B25A00] dark:text-[#FF9F0A]">
-                  {t("captureTunnelNotice")}
-                </Text>
-              </View>
-            )}
-
-            {Boolean(s().error) && (
-              <View class="mt-1 p-2.5 rounded-[9px] bg-[#FF3B30]/10 border border-[#FF3B30]/25">
-                <Text class="text-[11.5px] text-[#C92A22] dark:text-[#FF6961]">
-                  {s().error}
-                </Text>
-              </View>
-            )}
-          </View>
-        )}
-
-        {inspectorTab() === "request" && (
-          <FlowBodyViewer
-            headers={d().requestHeaders}
-            body={d().requestBody}
-            mode={bodyMode()}
-            onModeChange={(m) => bodyMode.set(m)}
-          />
-        )}
-
-        {inspectorTab() === "response" && (
-          <FlowBodyViewer
-            headers={d().responseHeaders}
-            body={d().responseBody}
-            mode={bodyMode()}
-            onModeChange={(m) => bodyMode.set(m)}
-          />
-        )}
-
-        {inspectorTab() === "messages" && (
-          <View class="flex-col gap-2">
-            {d().wsFrames.length > 0 && (
-              <>
-                <Text class="text-[12px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
-                  WebSocket Frames ({d().wsFrames.length})
-                </Text>
-                {d().wsFrames.map((f) => (
-                  <View class="p-2 rounded-[9px] border border-black/[0.06] dark:border-white/[0.08] flex-col gap-1">
-                    <View class="flex-row items-center justify-between gap-2">
-                      <View class="flex-row items-center gap-1.5">
-                        <UiBadge
-                          label={f.direction === "send" ? "↑ SEND" : "↓ RECV"}
-                          tone={f.direction === "send" ? "success" : "primary"}
-                        />
-                        <UiBadge label={f.opcode} tone="neutral" />
-                        <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D]" style={TABULAR_NUMS_STYLE}>
-                          {formatBytesCompact(f.length)}
-                        </Text>
-                      </View>
-                      <Text class="text-[10.5px] text-[#5C5C62] dark:text-[#98989D]" style={TABULAR_NUMS_STYLE}>
-                        {formatClock(f.timestampMs)}
-                      </Text>
-                    </View>
-                    <Text class="text-[11.5px] font-mono text-[#1D1D1F] dark:text-[#E5E5EA]">
-                      {f.preview || "(empty)"}
-                    </Text>
-                  </View>
-                ))}
-              </>
-            )}
-
-            {d().sseEvents.length > 0 && (
-              <>
-                <View class="flex-row items-center justify-between gap-2">
-                  <Text class="text-[12px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
-                    SSE Events ({d().sseEvents.length})
-                  </Text>
-                  <UiButton
-                    size="sm"
-                    variant={sseAggregated() ? "primary" : "secondary"}
-                    label={sseAggregated() ? t("captureSseRawEvents") : t("captureSseAggregate")}
-                    onPress={() => sseAggregated.update((v) => !v)}
-                  />
-                </View>
-                {sseAggregated() ? (
-                  <View class="p-2.5 rounded-[9px] bg-[#F7F7F9] dark:bg-[#18181A] border border-black/[0.06] dark:border-white/[0.08]">
-                    <Text class="text-[12px] leading-[18px] text-[#1D1D1F] dark:text-[#E5E5EA]">
-                      {aggregateSseText(d()) || "(empty)"}
-                    </Text>
-                  </View>
-                ) : (
-                  d().sseEvents.map((ev) => (
-                    <View class="p-2 rounded-[9px] border border-black/[0.06] dark:border-white/[0.08] flex-col gap-1">
-                      <View class="flex-row items-center justify-between gap-2">
-                        <View class="flex-row items-center gap-1.5">
-                          <UiBadge label={ev.event ?? "message"} tone="primary" />
-                          {Boolean(ev.id) && <Text class="text-[10.5px] text-[#5C5C62] dark:text-[#98989D]">#{ev.id}</Text>}
-                        </View>
-                        <Text class="text-[10.5px] text-[#5C5C62] dark:text-[#98989D]" style={TABULAR_NUMS_STYLE}>
-                          {formatClock(ev.timestampMs)}
-                        </Text>
-                      </View>
-                      <Text class="text-[11.5px] font-mono text-[#1D1D1F] dark:text-[#E5E5EA]">
-                        {ev.data}
-                      </Text>
-                    </View>
-                  ))
-                )}
-              </>
-            )}
-
-            {d().wsFrames.length === 0 && d().sseEvents.length === 0 && (
-              <Text class="text-[12px] text-[#5C5C62] dark:text-[#98989D] py-4 text-center">
-                {t("captureNoMessagesYet")}
-              </Text>
-            )}
-          </View>
-        )}
-
-        {inspectorTab() === "timing" && (
-          <View class="flex-col gap-2.5">
-            {[
-              ["DNS / TCP Connect", d().timing.dnsTcpMs, "#007AFF"],
-              ["TLS Handshake", d().timing.tlsMs, "#AF52DE"],
-              ["TTFB (Wait)", d().timing.ttfbMs, "#FF9500"],
-              ["Body Download", d().timing.downloadMs, "#34C759"],
-              ["Total Duration", d().timing.totalMs, accent().solid],
-            ].map(([label, val, color]) => {
-              const total = Math.max(1, d().timing.totalMs);
-              const pct = Math.min(100, Math.max(4, Math.round(((val as number) / total) * 100)));
-              return (
-                <View class="flex-col gap-1">
-                  <View class="flex-row items-center justify-between">
-                    <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D]">{label as string}</Text>
-                    <Text class="text-[11.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]" style={TABULAR_NUMS_STYLE}>
-                      {val as number} ms
-                    </Text>
-                  </View>
-                  <View class="h-[6px] rounded-full bg-black/[0.06] dark:bg-white/[0.08] overflow-hidden">
-                    <View
-                      class="h-full rounded-full"
-                      style={{ width: `${pct}%`, backgroundColor: color as string }}
-                    />
-                  </View>
-                </View>
-              );
-            })}
-          </View>
-        )}
-      </Scroll>
-    </View>
+    </UiDialog>
   );
 }
 
@@ -536,7 +1165,10 @@ function CaCertDialog() {
               {st().caTrusted ? t("captureCaTrustedDesc") : t("captureCaUntrustedDesc")}
             </Text>
           </View>
-          <UiBadge label={st().caTrusted ? t("captureCaTrusted") : t("captureCaUntrusted")} tone={st().caTrusted ? "success" : "warning"} />
+          <UiBadge
+            label={st().caTrusted ? t("captureCaTrusted") : t("captureCaUntrusted")}
+            tone={st().caTrusted ? "success" : "warning"}
+          />
         </View>
 
         <View class="flex-col gap-1">
@@ -757,55 +1389,420 @@ function UpstreamProxyDialog() {
 export function CapturePage() {
   const st = () => captureStatus();
   const cfg = () => captureConfig();
-  const flows = () => captureFlows();
   const detail = () => selectedFlowDetail();
   const dark = () => isDark();
+  const accent = () => useAccentPalette();
+  const expandedHosts = signal<string[]>([]);
+  let flowTableRef: DataTableRef | null = null;
+
+  const sortedFlows = computed<CaptureFlowSummary[]>(() => {
+    const sort = captureSort();
+    const dir = sort.direction === "ascending" ? 1 : -1;
+    const list = [...captureFlows()];
+    list.sort((a, b) => {
+      let cmp = 0;
+      switch (sort.key) {
+        case "status":
+          cmp = a.status - b.status;
+          break;
+        case "method":
+          cmp = a.method.localeCompare(b.method);
+          break;
+        case "proto":
+          cmp = a.protocol.localeCompare(b.protocol);
+          break;
+        case "url":
+          cmp = `${a.host}${a.path}`.localeCompare(`${b.host}${b.path}`);
+          break;
+        case "type":
+          cmp = shortContentType(a.contentType).localeCompare(shortContentType(b.contentType));
+          break;
+        case "size":
+          cmp = a.reqBytes + a.respBytes - (b.reqBytes + b.respBytes);
+          break;
+        case "time":
+          cmp = a.durationMs - b.durationMs;
+          break;
+        case "process":
+          cmp = a.processName.localeCompare(b.processName);
+          break;
+        default:
+          cmp = a.id - b.id;
+          break;
+      }
+      if (cmp !== 0) return cmp * dir;
+      return b.id - a.id;
+    });
+    return list;
+  });
+
+  const flowColumns = computed<DataTableColumn[]>(() => {
+    const compact = Boolean(detail());
+    return [
+      { key: "status", title: t("captureColStatus"), width: 56, minWidth: 52, sortable: true, align: "center" },
+      { key: "method", title: t("captureColMethod"), width: 58, minWidth: 54, sortable: true, align: "start" },
+      {
+        key: "url",
+        title: t("captureColUrl"),
+        width: compact ? 168 : 240,
+        minWidth: 110,
+        grow: compact ? null : 1,
+        sortable: true,
+        align: "start",
+      },
+      { key: "size", title: t("captureColSize"), width: 54, minWidth: 48, sortable: true, align: "end" },
+      {
+        key: "time",
+        title: t("captureColTime"),
+        width: 58,
+        minWidth: 52,
+        sortable: true,
+        align: "end",
+      },
+      { key: "proto", title: t("captureColProto"), width: 64, minWidth: 58, sortable: true, align: "center", hidden: compact },
+      { key: "type", title: t("captureColType"), width: 56, minWidth: 50, sortable: true, align: "start", hidden: compact },
+      { key: "process", title: t("captureColProcess"), width: 80, minWidth: 68, sortable: true, align: "start", hidden: compact },
+    ];
+  });
+
+  const flowTableRows = computed<FlowTableRowData[]>(() =>
+    sortedFlows().map((f) => ({
+      id: String(f.id),
+      status: f.status > 0 ? String(f.status) : "...",
+      method: f.method,
+      url: `${f.host}${f.path}`,
+      proto: f.protocol,
+      type: shortContentType(f.contentType),
+      size: formatBytesCompact(f.respBytes || f.reqBytes),
+      time: f.state === "active" ? "..." : `${f.durationMs}ms`,
+      process: f.processName || "--",
+    })),
+  );
+
+  const selectedRowIndex = computed<number | null>(() => {
+    const sel = selectedFlowId();
+    if (sel === null) return null;
+    const idx = sortedFlows().findIndex((f) => f.id === sel);
+    return idx >= 0 ? idx : null;
+  });
+
+  const treeData = computed(() => {
+    const groups = new Map<
+      string,
+      { key: string; origin: string; host: string; flows: CaptureFlowSummary[] }
+    >();
+    const flowById = new Map<string, CaptureFlowSummary>();
+
+    for (const f of sortedFlows()) {
+      const origin = `${f.scheme || "http"}://${f.host || "unknown"}`;
+      const key = `host:${origin}`;
+      let g = groups.get(key);
+      if (!g) {
+        g = { key, origin, host: f.host || "unknown", flows: [] };
+        groups.set(key, g);
+      }
+      g.flows.push(f);
+      flowById.set(`flow:${f.id}`, f);
+    }
+
+    const items: TreeItem[] = Array.from(groups.values()).map((g) => ({
+      id: g.key,
+      label: g.origin,
+      children: g.flows.map((f) => ({
+        id: `flow:${f.id}`,
+        label: `${f.method} ${f.path}`,
+      })),
+    }));
+
+    return { items, groups, flowById };
+  });
+
+  const seenHosts = new Set<string>();
+  effect(() => {
+    const items = treeData().items;
+    const toExpand: string[] = [];
+    for (const item of items) {
+      if (!seenHosts.has(item.id)) {
+        seenHosts.add(item.id);
+        if (seenHosts.size <= 6) {
+          toExpand.push(item.id);
+        }
+      }
+    }
+    if (toExpand.length > 0) {
+      expandedHosts.update((prev) => Array.from(new Set([...prev, ...toExpand])));
+    }
+  });
+
+  const renderTreeItem = (entry: TreeEntry) => {
+    if (entry.folder) {
+      const grp = treeData().groups.get(entry.id);
+      const expanded = () => expandedHosts().includes(entry.id);
+      return (
+        <View class="flex-row items-center justify-between gap-2 w-full min-w-0">
+          <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+            <Icon
+              name={expanded() ? "chevronDown" : "chevronRight"}
+              size={11}
+              color={dark() ? "#8E8E93" : "#5C5C62"}
+            />
+            <Icon name="globe" size={12.5} color={accent().icon} />
+            <Text class="text-[12px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+              {grp?.origin ?? entry.label}
+            </Text>
+          </View>
+          <UiBadge label={String(grp?.flows.length ?? 0)} tone="neutral" />
+        </View>
+      );
+    }
+
+    const f = treeData().flowById.get(entry.id);
+    if (!f) {
+      return <Text class="text-[12px] truncate">{entry.label}</Text>;
+    }
+    return (
+      <View class="flex-row items-center justify-between gap-2 w-full min-w-0 pl-4">
+        <View class="flex-row items-center gap-2 min-w-0 flex-1">
+          <Text
+            class="w-[46px] text-[11px] font-bold shrink-0"
+            style={{ color: methodColor(f.method, dark()) }}
+          >
+            {f.method}
+          </Text>
+          <Text class="text-[12px] font-mono text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
+            {f.path}
+          </Text>
+        </View>
+        <View class="flex-row items-center gap-1.5 shrink-0">
+          <UiBadge
+            label={f.status > 0 ? String(f.status) : "..."}
+            tone={statusTone(f.status, f.state)}
+          />
+          <Text class="w-[50px] text-right text-[11px] text-[#8E8E93]" style={TABULAR_NUMS_STYLE}>
+            {f.state === "active" ? "..." : `${f.durationMs}ms`}
+          </Text>
+        </View>
+      </View>
+    );
+  };
+
+  const renderFlowCell = (cell: DataTableCell) => {
+    const f = sortedFlows()[cell.row];
+    if (!f) {
+      return <Text class="text-[12px] truncate">{cell.text}</Text>;
+    }
+
+    switch (cell.key) {
+      case "id":
+        return (
+          <Text style={TABULAR_NUMS_STYLE} class="text-[11.5px] text-[#8E8E93]">
+            {f.id}
+          </Text>
+        );
+      case "status":
+        return (
+          <View class="flex-row items-center justify-center w-full">
+            <UiBadge
+              label={f.status > 0 ? String(f.status) : "..."}
+              tone={statusTone(f.status, f.state)}
+            />
+          </View>
+        );
+      case "method":
+        return (
+          <Text class="text-[11.5px] font-bold truncate" style={{ color: methodColor(f.method, dark()) }}>
+            {f.method}
+          </Text>
+        );
+      case "proto":
+        return (
+          <View class="flex-row items-center justify-center w-full">
+            <UiBadge label={f.protocol} tone={protocolTone(f.protocol)} />
+          </View>
+        );
+      case "url":
+        return (
+          <Text class="text-[12px] truncate w-full">
+            <Text class="font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">{f.host}</Text>
+            <Text class="font-mono text-[#5C5C62] dark:text-[#98989D]">{f.path}</Text>
+          </Text>
+        );
+      case "type":
+        return (
+          <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D] truncate">
+            {shortContentType(f.contentType)}
+          </Text>
+        );
+      case "size":
+        return (
+          <Text style={TABULAR_NUMS_STYLE} class="text-[11.5px] text-[#5C5C62] dark:text-[#AEAEB2]">
+            {formatBytesCompact(f.respBytes || f.reqBytes)}
+          </Text>
+        );
+      case "time":
+        return (
+          <Text style={TABULAR_NUMS_STYLE} class="text-[11.5px] text-[#5C5C62] dark:text-[#AEAEB2]">
+            {f.state === "active" ? "..." : `${f.durationMs}ms`}
+          </Text>
+        );
+      case "process":
+        return (
+          <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D] truncate">
+            {f.processName || "--"}
+          </Text>
+        );
+      default:
+        return <Text class="text-[12px] truncate">{cell.text}</Text>;
+    }
+  };
+
+  const handleFlowContextMenu = (ev: DataTableContextMenu) => {
+    if (!desktopAvailable || ev.row === null || ev.row === undefined) {
+      flowTableRef?.clearMenuTarget();
+      return;
+    }
+    const f = sortedFlows()[ev.row];
+    if (!f) {
+      flowTableRef?.clearMenuTarget();
+      return;
+    }
+    selectCaptureFlowAction(f.id);
+    const items: (MenuItem | false | null | undefined)[] = [
+      {
+        label: t("captureActionRepeat"),
+        onSelect: () => void repeatFlowAction(f.id),
+      },
+      {
+        label: t("captureActionEditRepeat"),
+        onSelect: () => {
+          const d = selectedFlowDetail();
+          if (d && d.summary.id === f.id) openEditRepeatDialog(d);
+        },
+      },
+      { type: "separator" },
+      {
+        label: t("captureActionCopyUrl"),
+        onSelect: () => {
+          void Clipboard.writeText(f.url);
+          pushToast({ title: t("captureActionCopyUrl"), description: f.url, tone: "info" });
+        },
+      },
+      {
+        label: t("captureActionCopyCurl"),
+        onSelect: () => void copyCaptureCurlAction(f.id),
+      },
+      { type: "separator" },
+      Boolean(f.host) && {
+        label: `${t("captureActionFilterHost")} (${f.host})`,
+        onSelect: () => captureHostFilter.set(f.host),
+      },
+      Boolean(f.processName) && {
+        label: `${t("captureActionFilterProc")} (${f.processName})`,
+        onSelect: () => captureProcessFilter.set(f.processName),
+      },
+      Boolean(f.processName) && {
+        label: t("captureActionShapeProcess"),
+        onSelect: () => shapeProcessFromCapture(f.processName, f.processPath),
+      },
+      Boolean(f.host) && {
+        label: t("captureActionShapeHost"),
+        onSelect: () => shapeHostFromCapture(f.host),
+      },
+      Boolean(f.host) && {
+        label: t("captureActionBypassHost"),
+        onSelect: () => addBypassHostFromCapture(f.host),
+      },
+    ];
+
+    void Menu.popup(items, { x: ev.x, y: ev.y }).finally(() => {
+      flowTableRef?.clearMenuTarget();
+    });
+  };
+
+  const CATEGORY_OPTIONS: Array<{ value: CaptureCategory; label: string }> = [
+    { value: "all", label: t("captureCatAll") },
+    { value: "json", label: "JSON" },
+    { value: "text", label: t("captureCatText") },
+    { value: "media", label: t("captureCatMedia") },
+    { value: "ws", label: "WS" },
+    { value: "sse", label: "SSE" },
+    { value: "error", label: t("captureCatError") },
+  ];
 
   return (
-    <View class="flex-1 min-h-0 px-4 pt-1.5 pb-4 flex-col gap-2.5">
-      {/* Compact Top Control Bar */}
-      <AppleCard class="px-3 py-2 flex-row items-center justify-between gap-2 flex-wrap shrink-0">
-        <View class="flex-row items-center gap-1.5 flex-wrap">
+    <View class="flex-1 min-h-0 px-3 pt-1 pb-2.5 flex-col gap-1.5">
+      {/* Row 1: Single-Row Compact DevTools Toolbar */}
+      <View class={`px-2.5 py-1.5 rounded-[12px] ${cardSurfaceClass()} flex-row items-center justify-between gap-2 shrink-0`}>
+        <View class="flex-row items-center gap-1.5 shrink-0">
           <UiButton
             size="sm"
             variant={st().running ? "secondary" : "primary"}
             icon={st().running ? "pause" : "play"}
             disabled={captureBusy()}
             label={st().running ? t("captureStopBtn") : t("captureStartBtn")}
-            accessibilityLabel={st().running ? "停止抓包代理" : "开启抓包代理"}
             onPress={() => void toggleCaptureProxyAction()}
           />
           <UiButton
             size="sm"
-            variant="ghost"
+            variant={st().recording ? "outline" : "tinted"}
             icon={st().recording ? "pause" : "play"}
-            label={st().recording ? t("capturePauseRecBtn") : t("captureResumeRecBtn")}
+            accessibilityLabel={st().recording ? t("capturePauseRecBtn") : t("captureResumeRecBtn")}
             onPress={toggleCaptureRecordingAction}
           />
           <UiButton
             size="sm"
-            variant="ghost"
+            variant="outline"
             icon="trash"
             disabled={captureTotalCount() === 0}
-            label={t("captureClearBtn")}
+            accessibilityLabel={t("captureClearBtn")}
             onPress={clearCaptureFlowsAction}
           />
-          <UiButton
+          <View class="w-[1px] h-4 bg-black/[0.08] dark:bg-white/[0.10] mx-0.5" />
+          <AppleSegmented<CaptureViewMode>
             size="sm"
-            variant="ghost"
-            icon="copy"
-            disabled={captureTotalCount() === 0}
-            label={t("captureExportHarBtn")}
-            onPress={() => void exportCaptureHarAction()}
+            class="w-[128px]"
+            value={captureViewMode()}
+            options={[
+              { value: "sequence", label: t("captureViewSequence") },
+              { value: "tree", label: t("captureViewTree") },
+            ]}
+            onChange={(m) => updateCaptureUiPrefs({ viewMode: m })}
           />
         </View>
 
-        <View class="flex-row items-center gap-1.5 flex-wrap">
+        <View class="flex-1 min-w-[120px] flex-row items-center gap-1">
+          <UiInput
+            class="flex-1 min-w-[90px] h-[28px]"
+            icon="search"
+            code
+            value={captureSearch()}
+            placeholder={t("captureSearchPlaceholder")}
+            onChange={(v) => captureSearch.set(v)}
+          />
           <UiButton
             size="sm"
-            variant={cfg().systemProxy ? "tinted" : "outline"}
-            label={cfg().systemProxy ? t("captureSysProxyOn") : t("captureSysProxyOff")}
-            onPress={() => updateCaptureConfigAction({ systemProxy: !cfg().systemProxy })}
+            variant={captureSearchBody() ? "tinted" : "outline"}
+            icon="file"
+            label={t("captureSearchBodyToggle")}
+            onPress={() => updateCaptureUiPrefs({ searchBody: !captureSearchBody() })}
+          />
+        </View>
+
+        <View class="flex-row items-center gap-1.5 shrink-0">
+          <UiButton
+            size="sm"
+            variant="outline"
+            icon={captureSplitAxis() === "horizontal" ? "columns" : "rows"}
+            accessibilityLabel={
+              captureSplitAxis() === "horizontal"
+                ? t("captureLayoutHorizontal")
+                : t("captureLayoutVertical")
+            }
+            onPress={() =>
+              updateCaptureUiPrefs({
+                splitAxis: captureSplitAxis() === "horizontal" ? "vertical" : "horizontal",
+              })
+            }
           />
           <UiButton
             size="sm"
@@ -833,31 +1830,45 @@ export function CapturePage() {
               upstreamDialogOpen.set(true);
             }}
           />
+          <UiMenu
+            align="end"
+            trigger={
+              <View
+                role="button"
+                accessible
+                accessibilityLabel="HAR 导入导出"
+                class="h-[28px] px-2 rounded-[8px] border border-black/[0.08] dark:border-white/[0.11] bg-black/[0.03] dark:bg-white/[0.06] flex-row items-center gap-1 hover:bg-black/[0.06] dark:hover:bg-white/[0.10]"
+              >
+                <Icon name="download" size={12.5} color={dark() ? "#E5E5EA" : "#1D1D1F"} />
+                <Text class="text-[11.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">HAR</Text>
+              </View>
+            }
+          >
+            <UiMenuItem
+              label={t("captureImportHarBtn")}
+              icon="upload"
+              onSelect={() => harImportDialogOpen.set(true)}
+            />
+            <UiMenuItem
+              label={t("captureExportHarBtn")}
+              icon="download"
+              disabled={captureTotalCount() === 0}
+              onSelect={() => void exportCaptureHarAction()}
+            />
+          </UiMenu>
         </View>
-      </AppleCard>
+      </View>
 
-      {/* Search & Category Bar */}
-      <View class="flex-row items-center gap-2 flex-wrap shrink-0">
-        <UiInput
-          class="flex-1 min-w-[200px]"
-          icon="search"
-          value={captureSearch()}
-          placeholder={t("captureSearchPlaceholder")}
-          onChange={(v) => captureSearch.set(v)}
-        />
-        <AppleSegmented<CaptureCategory>
-          size="sm"
-          class="w-[290px] shrink-0"
-          value={captureCategory()}
-          options={[
-            { value: "all", label: t("captureCatAll") },
-            { value: "json", label: "JSON" },
-            { value: "ws", label: "WS" },
-            { value: "sse", label: "SSE" },
-            { value: "error", label: t("captureCatError") },
-          ]}
-          onChange={(c) => captureCategory.set(c)}
-        />
+      {/* Row 2: Single-Row Compact Category Chips + Active Filters */}
+      <View class="flex-row items-center gap-1 shrink-0">
+        {CATEGORY_OPTIONS.map((opt) => (
+          <UiButton
+            size="sm"
+            variant={captureCategory() === opt.value ? "tinted" : "ghost"}
+            label={opt.label}
+            onPress={() => captureCategory.set(opt.value)}
+          />
+        ))}
         {Boolean(captureHostFilter()) && (
           <UiButton
             size="sm"
@@ -878,123 +1889,138 @@ export function CapturePage() {
         )}
       </View>
 
-      {/* Main 2-Pane Split: Flows Table + Inspector */}
-      <View class="flex-1 min-h-0 flex-row gap-2.5">
-        <View class={`flex-1 min-w-0 min-h-0 rounded-[12px] ${cardSurfaceClass()} flex-col overflow-hidden`}>
-          {/* Table Header */}
-          <View class="px-3 py-2 border-b border-black/[0.06] dark:border-white/[0.08] flex-row items-center gap-2 shrink-0 bg-black/[0.02] dark:bg-white/[0.03]">
-            <Text class="w-[54px] text-[11px] font-semibold text-[#5C5C62] dark:text-[#98989D]">Method</Text>
-            <Text class="w-[46px] text-[11px] font-semibold text-[#5C5C62] dark:text-[#98989D]">Status</Text>
-            <Text class="w-[58px] text-[11px] font-semibold text-[#5C5C62] dark:text-[#98989D]">Proto</Text>
-            <Text class="flex-1 min-w-0 text-[11px] font-semibold text-[#5C5C62] dark:text-[#98989D]">URL</Text>
-            <Text class="w-[86px] text-[11px] font-semibold text-[#5C5C62] dark:text-[#98989D]">Process</Text>
-            <Text class="w-[64px] text-right text-[11px] font-semibold text-[#5C5C62] dark:text-[#98989D]">Time</Text>
-          </View>
-
-          {flows().length === 0 ? (
-            <View class="flex-1 items-center justify-center p-4">
-              <UiEmpty
-                icon="activity"
-                title={st().running ? t("captureWaitingFlowsTitle", { port: st().port }) : t("captureEmptyTitle")}
-                description={st().running ? t("captureWaitingFlowsDesc") : t("captureEmptyDesc")}
-                actionLabel={st().running ? undefined : t("captureStartBtn")}
-                onAction={st().running ? undefined : () => void toggleCaptureProxyAction()}
+      {/* Row 3: Native Resizable 2-Pane Split Workbench */}
+      <UiSplitPaneGroup axis={captureSplitAxis()} class="flex-1 min-h-0">
+        <UiSplitPane minSize={300}>
+          <View class={`flex-1 min-w-0 min-h-0 rounded-[12px] ${cardSurfaceClass()} flex-col overflow-hidden`}>
+            {sortedFlows().length === 0 ? (
+              <View class="flex-1 items-center justify-center p-4">
+                <UiEmpty
+                  icon="activity"
+                  title={st().running ? t("captureWaitingFlowsTitle", { port: st().port }) : t("captureEmptyTitle")}
+                  description={st().running ? t("captureWaitingFlowsDesc") : t("captureEmptyDesc")}
+                  actionLabel={st().running ? t("captureImportHarBtn") : t("captureStartBtn")}
+                  onAction={
+                    st().running
+                      ? () => harImportDialogOpen.set(true)
+                      : () => void toggleCaptureProxyAction()
+                  }
+                />
+              </View>
+            ) : captureViewMode() === "sequence" ? (
+              <AppleDataTable<FlowTableRowData>
+                testID="capture-flows-table"
+                ref={(r) => {
+                  flowTableRef = r;
+                }}
+                rowHeight={30}
+                headerHeight={28}
+                fontSize={12}
+                accessibilityLabel={t("captureFlows")}
+                columns={flowColumns()}
+                data={flowTableRows()}
+                sort={captureSort()}
+                selection={selectedRowIndex() !== null ? { row: selectedRowIndex() } : null}
+                classes={{
+                  root: "flex-1 min-h-0 border-0 rounded-none bg-transparent shadow-none",
+                  headerCell:
+                    "px-1 text-[11px] font-semibold text-[#515156] dark:text-[#98989D] hover:text-[#1D1D1F] dark:hover:text-[#F5F5F7] hover:bg-black/[0.045] dark:hover:bg-white/[0.065] transition-colors",
+                  cell: "px-1 text-[12px] text-[#1D1D1F] dark:text-[#F5F5F7]",
+                  rowOdd: "bg-black/[0.028] dark:bg-white/[0.032]",
+                }}
+                onSelectionChange={({ selection }) => {
+                  const row = selection?.row;
+                  if (row !== null && row !== undefined) {
+                    const f = sortedFlows()[row];
+                    if (f && selectedFlowId() !== f.id) selectCaptureFlowAction(f.id);
+                  }
+                }}
+                onSortChange={({ sort }) => {
+                  captureSort.set(sort ?? { key: "id", direction: "descending" });
+                }}
+                onColumnPress={({ column }) => {
+                  const col = flowColumns()[column];
+                  if (col?.sortable) captureSort.set(toggleColumnSort(captureSort(), col));
+                }}
+                onRowPress={({ row }) => {
+                  const f = sortedFlows()[row];
+                  if (f) selectCaptureFlowAction(f.id);
+                }}
+                onRowActivate={({ row }) => {
+                  const f = sortedFlows()[row];
+                  if (f) selectCaptureFlowAction(f.id);
+                }}
+                onContextMenu={handleFlowContextMenu}
+                renderCell={renderFlowCell}
               />
-            </View>
-          ) : (
-            <Scroll class="flex-1 min-h-0" contentClass="flex-col">
-              {flows().map((row: CaptureFlowSummary) => {
-                const selected = () => selectedFlowId() === row.id;
-                return (
-                  <UiContextMenu
-                    trigger={
-                      <View
-                        role="button"
-                        accessible
-                        accessibilityLabel={`${row.method} ${row.host}${row.path}`}
-                        onPress={() => selectCaptureFlowAction(row.id)}
-                        class={`px-3 py-2 border-b border-black/[0.04] dark:border-white/[0.05] flex-row items-center gap-2 transition-colors ${
-                          selected()
-                            ? "bg-[#007AFF]/12 dark:bg-[#0A84FF]/18"
-                            : "hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
-                        }`}
-                      >
-                        <Text
-                          class="w-[54px] text-[11.5px] font-bold truncate"
-                          style={{ color: methodColor(row.method, dark()) }}
-                        >
-                          {row.method}
-                        </Text>
-                        <View class="w-[46px] shrink-0">
-                          <UiBadge
-                            label={row.status > 0 ? String(row.status) : "..."}
-                            tone={statusTone(row.status, row.state)}
-                          />
-                        </View>
-                        <View class="w-[58px] shrink-0">
-                          <UiBadge label={row.protocol} tone={protocolTone(row.protocol)} />
-                        </View>
-                        <View class="flex-1 min-w-0 flex-col">
-                          <Text class="text-[12px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
-                            {row.host}
-                            <Text class="font-normal text-[#5C5C62] dark:text-[#98989D]">
-                              {row.path}
-                            </Text>
-                          </Text>
-                        </View>
-                        <Text class="w-[86px] text-[11px] text-[#5C5C62] dark:text-[#98989D] truncate">
-                          {row.processName || "--"}
-                        </Text>
-                        <Text
-                          class="w-[64px] text-[11px] text-right text-[#5C5C62] dark:text-[#98989D] shrink-0"
-                          style={TABULAR_NUMS_STYLE}
-                        >
-                          {row.state === "active"
-                            ? formatBytesCompact(row.respBytes)
-                            : `${row.durationMs}ms`}
-                        </Text>
-                      </View>
-                    }
-                  >
-                    <UiMenuItem
-                      label={t("captureActionCopyCurl")}
-                      icon="copy"
-                      onSelect={() => void copyCaptureCurlAction(row.id)}
-                    />
-                    <UiMenuSeparator />
-                    {Boolean(row.processName) && (
-                      <UiMenuItem
-                        label={t("captureActionShapeProcess")}
-                        icon="zap"
-                        onSelect={() => shapeProcessFromCapture(row.processName, row.processPath)}
-                      />
-                    )}
-                    {Boolean(row.host) && (
-                      <UiMenuItem
-                        label={t("captureActionShapeHost")}
-                        icon="filter"
-                        onSelect={() => shapeHostFromCapture(row.host)}
-                      />
-                    )}
-                    {Boolean(row.host) && (
-                      <UiMenuItem
-                        label={t("captureActionBypassHost")}
-                        icon="shield"
-                        onSelect={() => addBypassHostFromCapture(row.host)}
-                      />
-                    )}
-                  </UiContextMenu>
-                );
-              })}
-            </Scroll>
-          )}
-        </View>
+            ) : (
+              <UiTree
+                class="flex-1 min-h-0"
+                items={treeData().items}
+                expanded={expandedHosts()}
+                onExpandedChange={({ expanded }) => expandedHosts.set(expanded)}
+                selected={selectedFlowId() !== null ? `flow:${selectedFlowId()}` : null}
+                onSelectedChange={({ selected }) => {
+                  if (selected.startsWith("flow:")) {
+                    const id = Number(selected.slice(5));
+                    if (Number.isFinite(id)) selectCaptureFlowAction(id);
+                  }
+                }}
+                onAction={({ id }) => {
+                  if (id.startsWith("flow:")) {
+                    const fid = Number(id.slice(5));
+                    if (Number.isFinite(fid)) selectCaptureFlowAction(fid);
+                  }
+                }}
+                renderItem={renderTreeItem}
+                accessibilityLabel={t("captureViewTree")}
+              />
+            )}
+          </View>
+        </UiSplitPane>
 
-        {detail() && <FlowInspectorPane detail={detail()!} />}
+        <UiSplitPane
+          visible={Boolean(detail())}
+          fixed
+          size={captureInspectorSize()}
+          minSize={340}
+          maxSize={920}
+          onResize={({ size }) => updateCaptureUiPrefs({ inspectorSize: size })}
+        >
+          {detail() && <FlowInspectorPane detail={detail()!} />}
+        </UiSplitPane>
+      </UiSplitPaneGroup>
+
+      {/* Row 4: Sleek DevTools Bottom Status Bar */}
+      <View class="h-[24px] px-2.5 rounded-[8px] bg-black/[0.03] dark:bg-white/[0.04] border border-black/[0.05] dark:border-white/[0.06] flex-row items-center justify-between gap-3 shrink-0">
+        <View class="flex-row items-center gap-2.5 min-w-0">
+          <View class="flex-row items-center gap-1.5">
+            <UiStatusDot tone={st().running ? "success" : "muted"} />
+            <Text class="text-[11px] font-medium text-[#1D1D1F] dark:text-[#E5E5EA]" style={TABULAR_NUMS_STYLE}>
+              {st().running ? t("captureStatusListening", { port: st().port }) : t("captureStatusIdle")}
+            </Text>
+          </View>
+          <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D]">
+            {st().systemProxyActive ? t("captureSysProxyOn") : t("captureSysProxyOff")}
+          </Text>
+          <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D]">
+            {cfg().upstreamMode === "direct"
+              ? t("captureUpstreamDirectBtn")
+              : `${cfg().upstreamMode.toUpperCase()} ${cfg().upstreamHost}:${cfg().upstreamPort}`}
+          </Text>
+        </View>
+        <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D]" style={TABULAR_NUMS_STYLE}>
+          {t("captureStatusShowing", {
+            shown: sortedFlows().length,
+            total: captureTotalCount(),
+          })}
+        </Text>
       </View>
 
       <CaCertDialog />
       <UpstreamProxyDialog />
+      <EditRepeatDialog />
+      <HarImportDialog />
     </View>
   );
 }

@@ -4,9 +4,11 @@ import {
   type CaptureFacetCount,
   type CaptureFlowDetail,
   type CaptureFlowSummary,
+  type CaptureHeaderEntry,
   type CaptureStatus,
   type DetectedUpstreamProxy,
 } from "miowire-native";
+import type { DataTableSort } from "../ui";
 import {
   activeTab,
   addCustomAppPath,
@@ -21,7 +23,33 @@ import {
   uiActive,
 } from "./miowireStore";
 
-export type CaptureCategory = "all" | "json" | "ws" | "sse" | "error";
+export type CaptureCategory =
+  | "all"
+  | "http"
+  | "json"
+  | "text"
+  | "media"
+  | "ws"
+  | "sse"
+  | "error";
+export type CaptureSplitAxis = "horizontal" | "vertical";
+export type CaptureViewMode = "sequence" | "tree";
+export type CaptureInspectorMode = "split" | "tabs";
+
+export interface CaptureReplayDraft {
+  method: string;
+  url: string;
+  headersText: string;
+  body: string;
+}
+
+export interface CaptureUiPrefs {
+  splitAxis: CaptureSplitAxis;
+  viewMode: CaptureViewMode;
+  inspectorMode: CaptureInspectorMode;
+  searchBody: boolean;
+  inspectorSize: number;
+}
 
 export interface CaptureClientConfig {
   port: number;
@@ -39,6 +67,7 @@ export interface CaptureClientConfig {
 }
 
 export const CAPTURE_STORAGE_KEY = "miowire.capture.v1";
+export const CAPTURE_UI_STORAGE_KEY = "miowire.capture.ui.v1";
 
 export const DEFAULT_CAPTURE_CONFIG: CaptureClientConfig = {
   port: 9080,
@@ -86,13 +115,29 @@ export const selectedFlowId = signal<number | null>(null);
 export const selectedFlowDetail = signal<CaptureFlowDetail | null>(null);
 
 export const captureSearch = signal<string>("");
+export const captureSearchBody = signal<boolean>(false);
 export const captureCategory = signal<CaptureCategory>("all");
 export const captureHostFilter = signal<string>("");
 export const captureProcessFilter = signal<string>("");
 
+export const captureSplitAxis = signal<CaptureSplitAxis>("horizontal");
+export const captureViewMode = signal<CaptureViewMode>("sequence");
+export const captureInspectorMode = signal<CaptureInspectorMode>("split");
+export const captureInspectorSize = signal<number>(440);
+export const captureSort = signal<DataTableSort>({ key: "id", direction: "descending" });
+
 export const detectedUpstreams = signal<DetectedUpstreamProxy[]>([]);
 export const caDialogOpen = signal<boolean>(false);
 export const upstreamDialogOpen = signal<boolean>(false);
+export const harImportDialogOpen = signal<boolean>(false);
+export const replayDialogOpen = signal<boolean>(false);
+export const replayBusy = signal<boolean>(false);
+export const replayDraft = signal<CaptureReplayDraft>({
+  method: "GET",
+  url: "",
+  headersText: "",
+  body: "",
+});
 
 let lastFlowRevision = -1;
 let lastQuerySig = "";
@@ -140,11 +185,56 @@ function sanitizeConfig(raw: Partial<CaptureClientConfig> | null | undefined): C
   };
 }
 
+function persistCaptureUiPrefsNow(): void {
+  try {
+    const payload: CaptureUiPrefs = {
+      splitAxis: captureSplitAxis(),
+      viewMode: captureViewMode(),
+      inspectorMode: captureInspectorMode(),
+      searchBody: captureSearchBody(),
+      inspectorSize: captureInspectorSize(),
+    };
+    void Storage.setItem(CAPTURE_UI_STORAGE_KEY, JSON.stringify(payload)).catch(() => undefined);
+  } catch {
+    // Ignore in restricted hosts
+  }
+}
+
+export function updateCaptureUiPrefs(patch: Partial<CaptureUiPrefs>): void {
+  if (patch.splitAxis !== undefined) captureSplitAxis.set(patch.splitAxis);
+  if (patch.viewMode !== undefined) captureViewMode.set(patch.viewMode);
+  if (patch.inspectorMode !== undefined) captureInspectorMode.set(patch.inspectorMode);
+  if (patch.searchBody !== undefined) captureSearchBody.set(patch.searchBody);
+  if (patch.inspectorSize !== undefined) {
+    captureInspectorSize.set(Math.max(280, Math.min(1200, Math.round(patch.inspectorSize))));
+  }
+  persistCaptureUiPrefsNow();
+}
+
 export async function hydrateCaptureConfig(): Promise<void> {
   try {
     const raw = await Storage.getItem(CAPTURE_STORAGE_KEY);
     if (raw && !captureConfigDirtyBeforeHydration) {
       captureConfig.set(sanitizeConfig(JSON.parse(raw) as Partial<CaptureClientConfig>));
+    }
+    const uiRaw = await Storage.getItem(CAPTURE_UI_STORAGE_KEY);
+    if (uiRaw) {
+      const ui = JSON.parse(uiRaw) as Partial<CaptureUiPrefs>;
+      if (ui.splitAxis === "horizontal" || ui.splitAxis === "vertical") {
+        captureSplitAxis.set(ui.splitAxis);
+      }
+      if (ui.viewMode === "sequence" || ui.viewMode === "tree") {
+        captureViewMode.set(ui.viewMode);
+      }
+      if (ui.inspectorMode === "split" || ui.inspectorMode === "tabs") {
+        captureInspectorMode.set(ui.inspectorMode);
+      }
+      if (typeof ui.searchBody === "boolean") {
+        captureSearchBody.set(ui.searchBody);
+      }
+      if (typeof ui.inspectorSize === "number" && ui.inspectorSize >= 280 && ui.inspectorSize <= 1200) {
+        captureInspectorSize.set(Math.round(ui.inspectorSize));
+      }
     }
   } catch {
     // Keep defaults
@@ -180,10 +270,11 @@ export function refreshCaptureFlowsNow(force = false): void {
 
     const queryObj = {
       search: captureSearch(),
+      searchBody: captureSearchBody(),
       category: captureCategory(),
       host: captureHostFilter(),
       process: captureProcessFilter(),
-      limit: 500,
+      limit: 1000,
     };
     const querySig = JSON.stringify(queryObj);
     if (!force && st.revision === lastFlowRevision && querySig === lastQuerySig) {
@@ -412,6 +503,132 @@ export async function exportCaptureHarAction(): Promise<void> {
   }
 }
 
+export async function repeatFlowAction(flowId: number): Promise<void> {
+  if (replayBusy()) return;
+  replayBusy.set(true);
+  try {
+    const res = await CaptureProxy.repeatFlow(flowId);
+    refreshCaptureFlowsNow(true);
+    if (res.ok && res.flowId !== null && res.flowId !== undefined) {
+      selectCaptureFlowAction(res.flowId);
+    }
+    pushToast({
+      title: res.ok ? "请求已重发" : "重发请求失败",
+      description: res.message,
+      tone: res.ok ? "success" : "destructive",
+    });
+  } catch (err) {
+    pushToast({
+      title: "重发请求失败",
+      description: err instanceof Error ? err.message : String(err),
+      tone: "destructive",
+    });
+  } finally {
+    replayBusy.set(false);
+  }
+}
+
+export function openEditRepeatDialog(detail: CaptureFlowDetail): void {
+  const skipNames = new Set([
+    "host",
+    "content-length",
+    "content-encoding",
+    "proxy-connection",
+    "connection",
+    "keep-alive",
+  ]);
+  const headerLines = detail.requestHeaders
+    .filter((h) => !skipNames.has(h.name.toLowerCase()) && !h.name.startsWith(":"))
+    .map((h) => `${h.name}: ${h.value}`)
+    .join("\n");
+  replayDraft.set({
+    method: detail.summary.method.toUpperCase() || "GET",
+    url: detail.summary.url,
+    headersText: headerLines,
+    body: detail.requestBody.prettyJson ?? detail.requestBody.text ?? "",
+  });
+  replayDialogOpen.set(true);
+}
+
+function parseHeadersText(text: string): CaptureHeaderEntry[] {
+  const out: CaptureHeaderEntry[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const colon = line.indexOf(":");
+    if (colon <= 0) continue;
+    const name = line.slice(0, colon).trim();
+    const value = line.slice(colon + 1).trim();
+    if (name) out.push({ name, value });
+  }
+  return out;
+}
+
+export async function sendEditedReplayAction(): Promise<void> {
+  if (replayBusy()) return;
+  const draft = replayDraft();
+  const url = draft.url.trim();
+  if (!url) {
+    pushToast({ title: "请输入请求 URL", tone: "warning" });
+    return;
+  }
+  replayBusy.set(true);
+  try {
+    const res = await CaptureProxy.replayRequest(
+      JSON.stringify({
+        method: draft.method.trim().toUpperCase() || "GET",
+        url,
+        headers: parseHeadersText(draft.headersText),
+        body: draft.body,
+      }),
+    );
+    refreshCaptureFlowsNow(true);
+    if (res.ok && res.flowId !== null && res.flowId !== undefined) {
+      selectCaptureFlowAction(res.flowId);
+      replayDialogOpen.set(false);
+    }
+    pushToast({
+      title: res.ok ? "请求已发送" : "发送请求失败",
+      description: res.message,
+      tone: res.ok ? "success" : "destructive",
+    });
+  } catch (err) {
+    pushToast({
+      title: "发送请求失败",
+      description: err instanceof Error ? err.message : String(err),
+      tone: "destructive",
+    });
+  } finally {
+    replayBusy.set(false);
+  }
+}
+
+export function importCaptureHarAction(harText: string): boolean {
+  try {
+    const res = CaptureProxy.importHar(harText);
+    captureStatus.set(res.status);
+    refreshCaptureFlowsNow(true);
+    if (res.ok) {
+      harImportDialogOpen.set(false);
+      const first = captureFlows()[0];
+      if (first) selectCaptureFlowAction(first.id);
+    }
+    pushToast({
+      title: res.ok ? "HAR 导入成功" : "HAR 导入失败",
+      description: res.message,
+      tone: res.ok ? "success" : "destructive",
+    });
+    return res.ok;
+  } catch (err) {
+    pushToast({
+      title: "HAR 导入失败",
+      description: err instanceof Error ? err.message : String(err),
+      tone: "destructive",
+    });
+    return false;
+  }
+}
+
 export function shapeProcessFromCapture(processName: string, processPath: string): void {
   const cleanName = processName.trim() || "unknown.exe";
   navBackStack.update((list) => [
@@ -497,6 +714,7 @@ export function startCapturePolling(): void {
 
   effect(() => {
     void captureSearch();
+    void captureSearchBody();
     void captureCategory();
     void captureHostFilter();
     void captureProcessFilter();

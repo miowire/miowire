@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use miowire_proxy::{
     CaptureConfig, DetectedUpstream, FlowDetail, FlowQuery, PlatformCertStore, PlatformProxyConfig,
-    ProxyController, current_platform, default_spool_dir,
+    ProxyController, ReplayRequest, current_platform, default_spool_dir,
 };
 use nsh_core::prelude::*;
 
@@ -94,9 +94,13 @@ pub struct CaptureBodyView {
     pub truncated: bool,
     pub is_binary: bool,
     pub content_encoding: String,
+    pub content_type: String,
     pub text: String,
     pub pretty_json: Option<String>,
     pub hex_preview: String,
+    pub image_data_uri: Option<String>,
+    pub image_width: Option<u32>,
+    pub image_height: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -134,11 +138,21 @@ pub struct CaptureFlowDetail {
     pub summary: CaptureFlowSummary,
     pub request_headers: Vec<CaptureHeaderEntry>,
     pub response_headers: Vec<CaptureHeaderEntry>,
+    pub query_params: Vec<CaptureHeaderEntry>,
+    pub request_cookies: Vec<CaptureHeaderEntry>,
+    pub response_cookies: Vec<CaptureHeaderEntry>,
     pub request_body: CaptureBodyView,
     pub response_body: CaptureBodyView,
     pub ws_frames: Vec<CaptureWsFrame>,
     pub sse_events: Vec<CaptureSseEvent>,
     pub timing: CaptureFlowTiming,
+}
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct CaptureReplayResult {
+    pub ok: bool,
+    pub message: String,
+    pub flow_id: Option<f64>,
 }
 
 static CA_TRUSTED_CACHE: AtomicBool = AtomicBool::new(false);
@@ -255,43 +269,41 @@ fn map_summary(s: miowire_proxy::FlowSummary) -> CaptureFlowSummary {
     }
 }
 
+fn map_headers(list: Vec<miowire_proxy::HeaderEntry>) -> Vec<CaptureHeaderEntry> {
+    list.into_iter()
+        .map(|h| CaptureHeaderEntry {
+            name: h.name,
+            value: h.value,
+        })
+        .collect()
+}
+
+fn map_body_view(b: miowire_proxy::BodyPayloadView) -> CaptureBodyView {
+    CaptureBodyView {
+        size_bytes: b.size_bytes as f64,
+        truncated: b.truncated,
+        is_binary: b.is_binary,
+        content_encoding: b.content_encoding,
+        content_type: b.content_type,
+        text: b.text,
+        pretty_json: b.pretty_json,
+        hex_preview: b.hex_preview,
+        image_data_uri: b.image_data_uri,
+        image_width: b.image_width,
+        image_height: b.image_height,
+    }
+}
+
 fn map_detail(d: FlowDetail) -> CaptureFlowDetail {
     CaptureFlowDetail {
         summary: map_summary(d.summary),
-        request_headers: d
-            .request_headers
-            .into_iter()
-            .map(|h| CaptureHeaderEntry {
-                name: h.name,
-                value: h.value,
-            })
-            .collect(),
-        response_headers: d
-            .response_headers
-            .into_iter()
-            .map(|h| CaptureHeaderEntry {
-                name: h.name,
-                value: h.value,
-            })
-            .collect(),
-        request_body: CaptureBodyView {
-            size_bytes: d.request_body.size_bytes as f64,
-            truncated: d.request_body.truncated,
-            is_binary: d.request_body.is_binary,
-            content_encoding: d.request_body.content_encoding,
-            text: d.request_body.text,
-            pretty_json: d.request_body.pretty_json,
-            hex_preview: d.request_body.hex_preview,
-        },
-        response_body: CaptureBodyView {
-            size_bytes: d.response_body.size_bytes as f64,
-            truncated: d.response_body.truncated,
-            is_binary: d.response_body.is_binary,
-            content_encoding: d.response_body.content_encoding,
-            text: d.response_body.text,
-            pretty_json: d.response_body.pretty_json,
-            hex_preview: d.response_body.hex_preview,
-        },
+        request_headers: map_headers(d.request_headers),
+        response_headers: map_headers(d.response_headers),
+        query_params: map_headers(d.query_params),
+        request_cookies: map_headers(d.request_cookies),
+        response_cookies: map_headers(d.response_cookies),
+        request_body: map_body_view(d.request_body),
+        response_body: map_body_view(d.response_body),
         ws_frames: d
             .ws_frames
             .into_iter()
@@ -642,5 +654,114 @@ impl CaptureProxy {
     pub fn export_curl(flow_id: f64) -> Option<String> {
         let id = if flow_id >= 0.0 { flow_id as u64 } else { return None };
         controller().ok()?.store().build_curl(id)
+    }
+
+    /// Re-sends a captured flow immediately and records the new exchange into the flow store.
+    pub async fn repeat_flow(flow_id: f64) -> CaptureReplayResult {
+        if flow_id < 0.0 {
+            return CaptureReplayResult {
+                ok: false,
+                message: "无效的请求 ID".to_owned(),
+                flow_id: None,
+            };
+        }
+        let id = flow_id as u64;
+        blocking(move || {
+            let ctrl = match controller() {
+                Ok(c) => c,
+                Err(e) => {
+                    return CaptureReplayResult {
+                        ok: false,
+                        message: e,
+                        flow_id: None,
+                    };
+                }
+            };
+            match ctrl.repeat_flow(id) {
+                Ok(new_id) => CaptureReplayResult {
+                    ok: true,
+                    message: format!("已重发请求（新记录 #{new_id}）"),
+                    flow_id: Some(new_id as f64),
+                },
+                Err(e) => CaptureReplayResult {
+                    ok: false,
+                    message: e,
+                    flow_id: None,
+                },
+            }
+        })
+        .await
+        .unwrap_or_else(|e| CaptureReplayResult {
+            ok: false,
+            message: format!("重发任务失败: {e}"),
+            flow_id: None,
+        })
+    }
+
+    /// Sends a custom edited HTTP/HTTPS request through MioWire and records it into the flow store.
+    pub async fn replay_request(req_json: String) -> CaptureReplayResult {
+        blocking(move || {
+            let parsed: ReplayRequest = match serde_json::from_str(&req_json) {
+                Ok(r) => r,
+                Err(e) => {
+                    return CaptureReplayResult {
+                        ok: false,
+                        message: format!("重发请求参数解析失败: {e}"),
+                        flow_id: None,
+                    };
+                }
+            };
+            let ctrl = match controller() {
+                Ok(c) => c,
+                Err(e) => {
+                    return CaptureReplayResult {
+                        ok: false,
+                        message: e,
+                        flow_id: None,
+                    };
+                }
+            };
+            match ctrl.replay_request(parsed) {
+                Ok(new_id) => CaptureReplayResult {
+                    ok: true,
+                    message: format!("请求已发送（记录 #{new_id}）"),
+                    flow_id: Some(new_id as f64),
+                },
+                Err(e) => CaptureReplayResult {
+                    ok: false,
+                    message: e,
+                    flow_id: None,
+                },
+            }
+        })
+        .await
+        .unwrap_or_else(|e| CaptureReplayResult {
+            ok: false,
+            message: format!("发送请求任务失败: {e}"),
+            flow_id: None,
+        })
+    }
+
+    /// Imports entries from a HAR 1.2 JSON string into the live capture store.
+    pub fn import_har(har_json: String) -> CaptureActionResult {
+        match controller() {
+            Ok(ctrl) => match ctrl.store().import_har(&har_json) {
+                Ok(count) => CaptureActionResult {
+                    ok: true,
+                    message: format!("已导入 {count} 条 HAR 请求记录"),
+                    status: collect_status(false),
+                },
+                Err(e) => CaptureActionResult {
+                    ok: false,
+                    message: e,
+                    status: collect_status(false),
+                },
+            },
+            Err(e) => CaptureActionResult {
+                ok: false,
+                message: e,
+                status: collect_status(false),
+            },
+        }
     }
 }
