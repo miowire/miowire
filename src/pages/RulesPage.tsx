@@ -38,9 +38,9 @@ import {
   searchQuery,
   selectedRuleId,
   updateFilterRule,
-} from "../store/miopipeStore";
+} from "../store/miowireStore";
 import { t } from "../i18n";
-import type { RuleConflictMode } from "../types/miopipe";
+import type { RuleConflictMode } from "../types/miowire";
 
 type RuleCategory = "all" | "visual" | "expression";
 

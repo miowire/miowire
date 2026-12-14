@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::policy::{EnginePolicySnapshot, EngineRuntimeStatus};
 use crate::windivert_ffi::locate_windivert_dir;
 
-pub const DAEMON_EXE_NAME: &str = "miopipe-daemon.exe";
+pub const DAEMON_EXE_NAME: &str = "miowire-daemon.exe";
 pub const DAEMON_REQUEST_ARG: &str = "--request-file";
-pub const DAEMON_TOKEN_HEADER: &str = "X-MioPipe-Token";
-const TASK_NAME_PREFIX: &str = "MioPipe-ElevatedDaemon";
+pub const DAEMON_TOKEN_HEADER: &str = "X-MioWire-Token";
+const TASK_NAME_PREFIX: &str = "MioWire-ElevatedDaemon";
 const REQUEST_FILE_NAME: &str = "windows-elevated-daemon-request.json";
 const TASK_DEF_FILE_NAME: &str = "windows-elevated-daemon-task.xml";
 
@@ -139,25 +139,25 @@ pub fn current_user_sid_string() -> Option<String> {
     None
 }
 
-pub fn miopipe_data_dir() -> PathBuf {
+pub fn miowire_data_dir() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         if !local.trim().is_empty() {
-            return PathBuf::from(local).join("MioPipe");
+            return PathBuf::from(local).join("MioWire");
         }
     }
-    std::env::temp_dir().join("MioPipe")
+    std::env::temp_dir().join("MioWire")
 }
 
 pub fn request_file_path() -> PathBuf {
-    miopipe_data_dir().join("cache").join(REQUEST_FILE_NAME)
+    miowire_data_dir().join("cache").join(REQUEST_FILE_NAME)
 }
 
 fn task_def_file_path() -> PathBuf {
-    miopipe_data_dir().join("cache").join(TASK_DEF_FILE_NAME)
+    miowire_data_dir().join("cache").join(TASK_DEF_FILE_NAME)
 }
 
 pub fn resolve_daemon_exe_path() -> Option<PathBuf> {
-    if let Ok(env_p) = std::env::var("MIOPIPE_DAEMON_PATH") {
+    if let Ok(env_p) = std::env::var("MIOWIRE_DAEMON_PATH").or_else(|_| std::env::var("MIOPIPE_DAEMON_PATH")) {
         let p = PathBuf::from(env_p.trim());
         if p.is_file() {
             return Some(p);
@@ -743,15 +743,15 @@ mod tests {
 
     #[test]
     fn scheduled_task_xml_round_trip_matches_paths_and_escapes_xml() {
-        let exe = PathBuf::from(r"D:\Program Files\MioPipe & Net\bin\miopipe-daemon.exe");
-        let req = PathBuf::from(r"C:\Users\Alice\AppData\Local\MioPipe\cache\windows-elevated-daemon-request.json");
+        let exe = PathBuf::from(r"D:\Program Files\MioWire & Net\bin\miowire-daemon.exe");
+        let req = PathBuf::from(r"C:\Users\Alice\AppData\Local\MioWire\cache\windows-elevated-daemon-request.json");
         let xml = build_task_definition_xml(&exe, &req);
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
-        assert!(xml.contains("MioPipe &amp; Net"));
+        assert!(xml.contains("MioWire &amp; Net"));
         assert!(xml_matches_registration(&xml, &exe, &req));
         assert!(!xml_matches_registration(
             &xml,
-            Path::new(r"C:\Other\miopipe-daemon.exe"),
+            Path::new(r"C:\Other\miowire-daemon.exe"),
             &req
         ));
     }

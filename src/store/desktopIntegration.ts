@@ -24,12 +24,12 @@ import {
   updatePipeGroup,
   windowMinimized,
   windowVisible,
-} from "./miopipeStore";
+} from "./miowireStore";
 import { t } from "../i18n";
 
 let desktopWired = false;
 
-/** Brings the main MioPipe window back from tray or minimized state. */
+/** Brings the main MioWire window back from tray or minimized state. */
 export function showMainWindow(): void {
   windowVisible.set(true);
   windowMinimized.set(false);
@@ -113,7 +113,7 @@ export function setupDesktopIntegration(): () => void {
 
       const trayMenu: (MenuItem | false | null | undefined)[] = [
         {
-          label: `MioPipe — ${statusText}`,
+          label: `MioWire — ${statusText}`,
           disabled: true,
         },
         {
@@ -180,7 +180,7 @@ export function setupDesktopIntegration(): () => void {
           onClick: showMainWindow,
         });
       } catch (err) {
-        console.warn("[miopipe] Tray.set failed:", err);
+        console.warn("[miowire] Tray.set failed:", err);
       }
     };
 

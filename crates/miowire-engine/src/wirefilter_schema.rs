@@ -1,4 +1,4 @@
-//! Shared Cloudflare `wirefilter-engine` `Scheme` and IP list helpers for MioPipe.
+//! Shared Cloudflare `wirefilter-engine` `Scheme` and IP list helpers for MioWire.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
@@ -41,27 +41,27 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
 }
 
 #[derive(Debug, Default)]
-pub struct MioPipeIpListDef;
+pub struct MioWireIpListDef;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct MioPipeIpListMatcher;
+pub struct MioWireIpListMatcher;
 
-impl ListDefinition for MioPipeIpListDef {
+impl ListDefinition for MioWireIpListDef {
     fn deserialize_matcher<'de>(
         &self,
         _: Type,
         deserializer: &mut dyn erased_serde::Deserializer<'de>,
     ) -> Result<Box<dyn ListMatcher>, erased_serde::Error> {
         let _ = erased_serde::deserialize::<serde::de::IgnoredAny>(deserializer)?;
-        Ok(Box::new(MioPipeIpListMatcher))
+        Ok(Box::new(MioWireIpListMatcher))
     }
 
     fn new_matcher(&self) -> Box<dyn ListMatcher> {
-        Box::new(MioPipeIpListMatcher)
+        Box::new(MioWireIpListMatcher)
     }
 }
 
-impl ListMatcher for MioPipeIpListMatcher {
+impl ListMatcher for MioWireIpListMatcher {
     fn match_value(&self, list_name: &str, val: &LhsValue<'_>) -> bool {
         let LhsValue::Ip(ip) = val else {
             return false;
@@ -290,7 +290,7 @@ pub fn get_scheme() -> &'static Scheme {
             b.add_field(n, Type::Bool).unwrap();
         }
 
-        b.add_list(Type::Ip, MioPipeIpListDef).unwrap();
+        b.add_list(Type::Ip, MioWireIpListDef).unwrap();
 
         b.add_function(
             "lower",

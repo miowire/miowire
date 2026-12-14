@@ -1,3 +1,5 @@
+export type AppMode = "shaping" | "capture";
+export type CaptureSubTab = "flows";
 export type NavTab = "overview" | "pipes" | "apps" | "rules" | "connections" | "settings";
 
 export type PipeAction = "allow" | "block";

@@ -4,7 +4,7 @@ import {
   type AgentApiActionResult,
   type AgentApiStatus,
   type ApiHistoryEntry,
-} from "miopipe-native";
+} from "miowire-native";
 import {
   activeTab,
   addAppFromProcess,
@@ -40,7 +40,7 @@ import {
   updateFilterRule,
   updatePipeGroup,
   updatePreferences,
-} from "./miopipeStore";
+} from "./miowireStore";
 import {
   buildExpressionFromVisual,
   cloneDirectionalPipe,
@@ -68,7 +68,7 @@ import type {
   PipeColorRole,
   PipeGroup,
   RuleConflictMode,
-} from "../types/miopipe";
+} from "../types/miowire";
 
 class CapabilityError extends Error {
   readonly statusCode: number;
@@ -180,7 +180,7 @@ export async function installAgentSkillToCustomDir(): Promise<AgentApiActionResu
   const res = AgentApi.installSkillToCustomDir(picked);
   syncStatus(res.status);
   pushToast({
-    title: res.ok ? "已安装 MioPipe Skill 到自定义目录" : "安装到自定义目录失败",
+    title: res.ok ? "已安装 MioWire Skill 到自定义目录" : "安装到自定义目录失败",
     description: res.message,
     tone: res.ok ? "success" : "destructive",
   });
@@ -1309,9 +1309,9 @@ function preflightCapability(tool: string, args: JsonObj) {
         warnings.push(`maxQueueMb=${queueMb} 超出推荐范围 16..512，执行时将被钳制`);
       }
       if (args.bypassLoopback === false || args.bypass_loopback === false) {
-        warnings.push("关闭本机回环豁免后，127.0.0.1 / ::1 流量将受规则管控（MioPipe 自身通信始终受保护）");
+        warnings.push("关闭本机回环豁免后，127.0.0.1 / ::1 流量将受规则管控（MioWire 自身通信始终受保护）");
       }
-      wouldChange.push("更新 MioPipe 全局偏好设置");
+      wouldChange.push("更新 MioWire 全局偏好设置");
       break;
     }
 

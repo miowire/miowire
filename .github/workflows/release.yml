@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (without leading v, e.g. 0.0.1)"
+        description: "Release version (without leading v, e.g. 0.1.0)"
         required: false
-        default: "0.0.1"
+        default: "0.1.0"
 
 permissions:
   contents: write
@@ -37,7 +37,7 @@ jobs:
             "$env:INPUT_VERSION"
           }
           $clean = $raw.Trim().TrimStart("v", "V")
-          if (-not $clean) { $clean = "0.0.1" }
+          if (-not $clean) { $clean = "0.1.0" }
           $tag = if ($raw.Trim() -match '^[vV]') { $raw.Trim() } else { "v$clean" }
           "version=$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -50,9 +50,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            crates/miopipe-engine
-            crates/miopipe-daemon
-            ext/miopipe-native
+            crates/miowire-engine
+            crates/miowire-daemon
+            ext/miowire-native
 
       - name: Install NSH v0.9.0
         run: |
@@ -67,49 +67,49 @@ jobs:
 
       - name: Run Rust unit tests & NSH type check
         run: |
-          cargo test --manifest-path crates/miopipe-engine/Cargo.toml
+          cargo test --manifest-path crates/miowire-engine/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --manifest-path crates/miopipe-daemon/Cargo.toml
+          cargo test --manifest-path crates/miowire-daemon/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --manifest-path ext/miopipe-native/Cargo.toml
+          cargo test --manifest-path ext/miowire-native/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           nsh check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build elevated WinDivert daemon (release)
         run: |
-          cargo build --release --manifest-path crates/miopipe-daemon/Cargo.toml
+          cargo build --release --manifest-path crates/miowire-daemon/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $built = @("crates\miopipe-daemon\target\release\miopipe-daemon.exe", "target\release\miopipe-daemon.exe") |
+          $built = @("crates\miowire-daemon\target\release\miowire-daemon.exe", "target\release\miowire-daemon.exe") |
             Where-Object { Test-Path $_ } |
             Select-Object -First 1
-          if (-not $built) { throw "miopipe-daemon.exe release binary not found" }
-          Copy-Item -Force $built "bin\miopipe-daemon.exe"
+          if (-not $built) { throw "miowire-daemon.exe release binary not found" }
+          Copy-Item -Force $built "bin\miowire-daemon.exe"
 
       - name: Package Windows app bundle with NSH
         run: |
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist
           nsh package --target windows --app-version "${{ steps.meta.outputs.version }}" -o dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $binDir = "dist\MioPipe\bin"
+          $binDir = "dist\MioWire\bin"
           New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-          Copy-Item -Force "bin\WinDivert.dll", "bin\WinDivert64.sys", "bin\miopipe-daemon.exe" -Destination $binDir
-          $rootExes = @(Get-ChildItem -File "dist\MioPipe\*.exe" | Select-Object -ExpandProperty Name)
-          if ($rootExes.Count -ne 1 -or $rootExes[0] -ne "MioPipe.exe") {
-            throw "Expected only MioPipe.exe at bundle root, found: $($rootExes -join ', ')"
+          Copy-Item -Force "bin\WinDivert.dll", "bin\WinDivert64.sys", "bin\miowire-daemon.exe" -Destination $binDir
+          $rootExes = @(Get-ChildItem -File "dist\MioWire\*.exe" | Select-Object -ExpandProperty Name)
+          if ($rootExes.Count -ne 1 -or $rootExes[0] -ne "MioWire.exe") {
+            throw "Expected only MioWire.exe at bundle root, found: $($rootExes -join ', ')"
           }
-          foreach ($req in @("dist\MioPipe\MioPipe.exe", "dist\MioPipe\bin\miopipe-daemon.exe", "dist\MioPipe\bin\WinDivert.dll", "dist\MioPipe\bin\WinDivert64.sys", "dist\MioPipe\nsh\icon.ico")) {
+          foreach ($req in @("dist\MioWire\MioWire.exe", "dist\MioWire\bin\miowire-daemon.exe", "dist\MioWire\bin\WinDivert.dll", "dist\MioWire\bin\WinDivert64.sys", "dist\MioWire\nsh\icon.ico")) {
             if (-not (Test-Path $req)) { throw "Missing required runtime asset: $req" }
           }
-          $sig = (Get-AuthenticodeSignature "dist\MioPipe\bin\WinDivert64.sys").Status
+          $sig = (Get-AuthenticodeSignature "dist\MioWire\bin\WinDivert64.sys").Status
           if ($sig -ne "Valid") { throw "Unexpected WinDivert64.sys signature status: $sig" }
 
-      - name: Create Portable ZIP & Updater Archive (uses global AppData / ~/.miopipe)
+      - name: Create Portable ZIP & Updater Archive (uses global AppData / ~/.miowire)
         run: |
           $ver = "${{ steps.meta.outputs.version }}"
           New-Item -ItemType Directory -Force -Path "release" | Out-Null
-          $zipPath = "release\MioPipe-$ver-windows-x86_64.zip"
-          Compress-Archive -Path "dist\MioPipe" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          $zipPath = "release\MioWire-$ver-windows-x86_64.zip"
+          Compress-Archive -Path "dist\MioWire" -DestinationPath $zipPath -CompressionLevel Optimal -Force
           Get-Item $zipPath | Format-List FullName, Length
 
       - name: Generate signed NSH updater manifest (latest.json + latest.json.sig)
@@ -121,12 +121,12 @@ jobs:
           if (-not $keyRaw -or -not $keyRaw.Trim()) {
             throw "Missing repository secret NSH_UPDATER_PRIVATE_KEY"
           }
-          $keyFile = Join-Path $env:RUNNER_TEMP "miopipe-updater.secret"
+          $keyFile = Join-Path $env:RUNNER_TEMP "miowire-updater.secret"
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
           try {
             $keyRaw.Trim() | Out-File -FilePath $keyFile -Encoding ascii -NoNewline
-            "MioPipe v$ver (Windows x64)" | Out-File -FilePath $notesFile -Encoding utf8
-            nsh update-manifest "release\MioPipe-$ver-windows-x86_64.zip" --entry . --key $keyFile --notes $notesFile -o release
+            "MioWire v$ver (Windows x64)" | Out-File -FilePath $notesFile -Encoding utf8
+            nsh update-manifest "release\MioWire-$ver-windows-x86_64.zip" --entry . --key $keyFile --notes $notesFile -o release
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $keyFile, $notesFile
@@ -157,11 +157,11 @@ jobs:
             ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found after setup" }
-          & $iscc "/DAppVersion=$ver" "/DSourceDir=$PWD\dist\MioPipe" "/DOutputDir=$PWD\release" "installer\MioPipe.iss"
+          & $iscc "/DAppVersion=$ver" "/DSourceDir=$PWD\dist\MioWire" "/DOutputDir=$PWD\release" "installer\MioWire.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $setup = Get-Item "release\MioPipe-$ver-windows-x64-setup.exe"
-          $zip = Get-Item "release\MioPipe-$ver-windows-x86_64.zip"
+          $setup = Get-Item "release\MioWire-$ver-windows-x64-setup.exe"
+          $zip = Get-Item "release\MioWire-$ver-windows-x86_64.zip"
           @($setup, $zip) | ForEach-Object {
             $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"
@@ -173,11 +173,11 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: MioPipe ${{ steps.meta.outputs.tag }}
+          name: MioWire ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           files: |
-            release/MioPipe-*-windows-x64-setup.exe
-            release/MioPipe-*-windows-x86_64.zip
+            release/MioWire-*-windows-x64-setup.exe
+            release/MioWire-*-windows-x86_64.zip
             release/latest.json
             release/latest.json.sig
             release/SHA256SUMS.txt

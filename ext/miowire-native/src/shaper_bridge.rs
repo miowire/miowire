@@ -2,14 +2,14 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use miopipe_engine::ShaperRuntime;
-use miopipe_engine::helper::{
+use miowire_engine::ShaperRuntime;
+use miowire_engine::helper::{
     active_daemon_session, cached_helper_registered, install_helper_task, is_daemon_available,
     is_elevated, is_helper_task_registered, launch_daemon, query_daemon_status,
     query_daemon_telemetry, set_daemon_session, stop_daemon, sync_daemon_policy,
     uninstall_helper_task,
 };
-use miopipe_engine::policy::{EnginePolicySnapshot, EngineRuntimeStatus, EngineTrafficSnapshot};
+use miowire_engine::policy::{EnginePolicySnapshot, EngineRuntimeStatus, EngineTrafficSnapshot};
 use nsh_core::prelude::*;
 
 /// Live WinDivert 2.2 driver, privilege helper, and packet shaping counters exposed to TSX.
@@ -23,7 +23,7 @@ pub struct DriverStatus {
     pub is_elevated: bool,
     /// Whether the Windows UAC-free Scheduled Task helper is registered for this user.
     pub helper_registered: bool,
-    /// Whether `miopipe-daemon.exe` binary was located.
+    /// Whether `miowire-daemon.exe` binary was located.
     pub daemon_available: bool,
     /// Running elevated daemon PID when active in `"daemon"` mode.
     pub daemon_pid: Option<u32>,

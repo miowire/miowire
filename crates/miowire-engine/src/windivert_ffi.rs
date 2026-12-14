@@ -131,7 +131,7 @@ pub struct DriverInspection {
 }
 
 pub fn locate_windivert_dir() -> PathBuf {
-    if let Ok(env_dir) = std::env::var("MIOPIPE_WINDIVERT_DIR") {
+    if let Ok(env_dir) = std::env::var("MIOWIRE_WINDIVERT_DIR").or_else(|_| std::env::var("MIOPIPE_WINDIVERT_DIR")) {
         let p = PathBuf::from(env_dir.trim());
         if p.join("WinDivert.dll").is_file() && p.join("WinDivert64.sys").is_file() {
             return p;
@@ -169,7 +169,7 @@ pub fn locate_windivert_dir() -> PathBuf {
     }
 
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let bin = Path::new(&local_app).join("MioPipe").join("bin");
+        let bin = Path::new(&local_app).join("MioWire").join("bin");
         if bin.join("WinDivert.dll").is_file() && bin.join("WinDivert64.sys").is_file() {
             return bin;
         }

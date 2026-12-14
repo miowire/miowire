@@ -242,7 +242,7 @@ export function Icon(props: IconProps) {
 }
 
 /** Apple-style squircle brand mark with soft depth matching MioBox app icon proportions. */
-export function MioPipeEmblem(props: { size?: number }) {
+export function MioWireEmblem(props: { size?: number }) {
   const size = () => props.size ?? 56;
   return (
     <Canvas

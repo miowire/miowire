@@ -252,16 +252,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "miopipe-daemon"
+name = "miowire-daemon"
 version = "0.1.0"
 dependencies = [
- "miopipe-engine",
+ "miowire-engine",
  "serde_json",
  "windows-sys",
 ]
 
 [[package]]
-name = "miopipe-engine"
+name = "miowire-engine"
 version = "0.1.0"
 dependencies = [
  "base64",

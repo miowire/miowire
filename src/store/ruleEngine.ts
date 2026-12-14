@@ -1,4 +1,4 @@
-import { ExprEngine, type EvalConnectionInput } from "miopipe-native";
+import { ExprEngine, type EvalConnectionInput } from "miowire-native";
 import type {
   AppPreferences,
   AppRule,
@@ -17,7 +17,7 @@ import type {
   VisualFieldId,
   VisualFilterDraft,
   VisualOperator,
-} from "../types/miopipe";
+} from "../types/miowire";
 
 export function isLoopbackAddr(addr: string): boolean {
   const low = addr.trim().toLowerCase();

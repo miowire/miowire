@@ -1,14 +1,14 @@
-//! Localhost HTTP API + Thin Discovery Skill + Request History for MioPipe (no MCP).
+//! Localhost HTTP API + Thin Discovery Skill + Request History for MioWire (no MCP).
 //!
 //! Modeled after `gt_dev_manger`:
 //! - Loopback-only HTTP/1.1 binding across dynamic port range `47320..=47329`
-//!   (or fixed `MIOPIPE_AI_API_PORT` env override), protected against DNS rebinding
+//!   (or fixed `MIOWIRE_AI_API_PORT` env override), protected against DNS rebinding
 //!   & browser CSRF via strict loopback `Host` and `Origin` checks + `instance_id`.
 //! - Capability discovery (`/api/ai/health`, `/api/ai/scope`, `/api/ai/capabilities`,
 //!   `/api/ai/capabilities/recommend?intent=...`, `/api/ai/capabilities/{name}`, `/api/ai/dsl`)
 //!   plus two-phase `/api/ai/invoke?mode=dryRun` & `/api/ai/invoke`.
-//! - Ultra-thin static `SKILL.md` + managed `.miopipe-skill` marker in
-//!   `%USERPROFILE%\.agents\skills\miopipe\` (atomic write, 4 states: `current`,
+//! - Ultra-thin static `SKILL.md` + managed `.miowire-skill` marker in
+//!   `%USERPROFILE%\.agents\skills\miowire\` (atomic write, 4 states: `current`,
 //!   `outdated`, `not_installed`, `unmanaged`).
 //! - 100-entry redacted HTTP call history ring buffer (`ApiHistoryEntry`).
 
@@ -28,9 +28,10 @@ use serde_json::{Value, json};
 
 const PORT_RANGE_START: u16 = 47320;
 const PORT_RANGE_END: u16 = 47329;
-const ENV_PORT_VAR: &str = "MIOPIPE_AI_API_PORT";
-const SKILL_MARKER: &str = "miopipe managed AI skill v1";
-const SKILL_MARKER_FILE: &str = ".miopipe-skill";
+const ENV_PORT_VAR: &str = "MIOWIRE_AI_API_PORT";
+const LEGACY_ENV_PORT_VAR: &str = "MIOPIPE_AI_API_PORT";
+const SKILL_MARKER: &str = "miowire managed AI skill v1";
+const SKILL_MARKER_FILE: &str = ".miowire-skill";
 const HISTORY_CAPACITY: usize = 100;
 const MAX_HISTORY_DETAIL_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
@@ -307,7 +308,9 @@ fn candidate_ports_from_override(env_val: Option<&str>) -> Vec<u16> {
 }
 
 fn candidate_ports() -> Vec<u16> {
-    let env_val = std::env::var(ENV_PORT_VAR).ok();
+    let env_val = std::env::var(ENV_PORT_VAR)
+        .ok()
+        .or_else(|| std::env::var(LEGACY_ENV_PORT_VAR).ok());
     candidate_ports_from_override(env_val.as_deref())
 }
 
@@ -323,15 +326,29 @@ fn active_port_range_label() -> String {
 fn config_file_path() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         if !appdata.trim().is_empty() {
-            return PathBuf::from(appdata).join("MioPipe").join("agent_api.json");
+            return PathBuf::from(appdata).join("MioWire").join("agent_api.json");
         }
     }
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         if !home.trim().is_empty() {
-            return PathBuf::from(home).join(".miopipe").join("agent_api.json");
+            return PathBuf::from(home).join(".miowire").join("agent_api.json");
         }
     }
     PathBuf::from("agent_api.json")
+}
+
+fn legacy_config_file_path() -> Option<PathBuf> {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return Some(PathBuf::from(appdata).join("MioPipe").join("agent_api.json"));
+        }
+    }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        if !home.trim().is_empty() {
+            return Some(PathBuf::from(home).join(".miopipe").join("agent_api.json"));
+        }
+    }
+    None
 }
 
 fn home_dir_path() -> Option<PathBuf> {
@@ -359,48 +376,48 @@ fn skill_target_specs() -> &'static [SkillTargetSpec] {
             label: "Universal Agents (~/.agents)",
             recommended: true,
             detect_rel: &[".agents"],
-            skill_rel: &[".agents", "skills", "miopipe"],
-            display_path: "~/.agents/skills/miopipe",
+            skill_rel: &[".agents", "skills", "miowire"],
+            display_path: "~/.agents/skills/miowire",
         },
         SkillTargetSpec {
             id: "claude",
             label: "Claude Code",
             recommended: false,
             detect_rel: &[".claude"],
-            skill_rel: &[".claude", "skills", "miopipe"],
-            display_path: "~/.claude/skills/miopipe",
+            skill_rel: &[".claude", "skills", "miowire"],
+            display_path: "~/.claude/skills/miowire",
         },
         SkillTargetSpec {
             id: "codex",
             label: "OpenAI Codex",
             recommended: false,
             detect_rel: &[".codex"],
-            skill_rel: &[".codex", "skills", "miopipe"],
-            display_path: "~/.codex/skills/miopipe",
+            skill_rel: &[".codex", "skills", "miowire"],
+            display_path: "~/.codex/skills/miowire",
         },
         SkillTargetSpec {
             id: "cursor",
             label: "Cursor",
             recommended: false,
             detect_rel: &[".cursor"],
-            skill_rel: &[".cursor", "skills", "miopipe"],
-            display_path: "~/.cursor/skills/miopipe",
+            skill_rel: &[".cursor", "skills", "miowire"],
+            display_path: "~/.cursor/skills/miowire",
         },
         SkillTargetSpec {
             id: "windsurf",
             label: "Windsurf",
             recommended: false,
             detect_rel: &[".codeium", "windsurf"],
-            skill_rel: &[".codeium", "windsurf", "skills", "miopipe"],
-            display_path: "~/.codeium/windsurf/skills/miopipe",
+            skill_rel: &[".codeium", "windsurf", "skills", "miowire"],
+            display_path: "~/.codeium/windsurf/skills/miowire",
         },
         SkillTargetSpec {
             id: "gemini",
             label: "Gemini CLI / Antigravity",
             recommended: false,
             detect_rel: &[".gemini"],
-            skill_rel: &[".gemini", "skills", "miopipe"],
-            display_path: "~/.gemini/skills/miopipe",
+            skill_rel: &[".gemini", "skills", "miowire"],
+            display_path: "~/.gemini/skills/miowire",
         },
     ]
 }
@@ -463,12 +480,12 @@ fn resolve_custom_skill_dir(base_dir: &str) -> Result<PathBuf, String> {
         return Err("自定义安装目录不能为空".to_owned());
     }
     let raw = PathBuf::from(trimmed);
-    let already_miopipe = raw
+    let already_miowire = raw
         .file_name()
         .and_then(|s| s.to_str())
-        .map(|name| name.eq_ignore_ascii_case("miopipe"))
+        .map(|name| name.eq_ignore_ascii_case("miowire"))
         .unwrap_or(false);
-    Ok(if already_miopipe { raw } else { raw.join("miopipe") })
+    Ok(if already_miowire { raw } else { raw.join("miowire") })
 }
 
 fn load_persisted_config() -> PersistedConfig {
@@ -476,6 +493,14 @@ fn load_persisted_config() -> PersistedConfig {
     if let Ok(raw) = fs::read_to_string(&path) {
         if let Ok(cfg) = serde_json::from_str::<PersistedConfig>(&raw) {
             return cfg;
+        }
+    }
+    if let Some(legacy) = legacy_config_file_path() {
+        if let Ok(raw) = fs::read_to_string(&legacy) {
+            if let Ok(cfg) = serde_json::from_str::<PersistedConfig>(&raw) {
+                let _ = save_persisted_config(&cfg);
+                return cfg;
+            }
         }
     }
     PersistedConfig { enabled: false }
@@ -561,7 +586,7 @@ fn inspect_skill_at(dir: &Path) -> SkillInspection {
     } else {
         (
             "unmanaged",
-            "检测到同名 Skill 但并非由 MioPipe 管理（未覆盖）".to_owned(),
+            "检测到同名 Skill 但并非由 MioWire 管理（未覆盖）".to_owned(),
         )
     };
 
@@ -596,7 +621,7 @@ fn install_skill_at(dir: &Path) -> Result<SkillInspection, String> {
     let state = inspect_skill_at(dir);
     if state.installed && !state.managed && !state.current {
         return Err(
-            "同名 Skill 已存在且内容不同、未由 MioPipe 管理；请先备份或移走该目录。".to_owned(),
+            "同名 Skill 已存在且内容不同、未由 MioWire 管理；请先备份或移走该目录。".to_owned(),
         );
     }
     fs::create_dir_all(dir).map_err(|e| format!("创建 Skill 目录失败: {e}"))?;
@@ -610,7 +635,7 @@ fn uninstall_skill_at(dir: &Path) -> Result<SkillInspection, String> {
     check_skill_target_safe(dir)?;
     let state = inspect_skill_at(dir);
     if state.installed && !state.managed && !state.current {
-        return Err("同名 Skill 未由 MioPipe 管理，已拒绝删除。".to_owned());
+        return Err("同名 Skill 未由 MioWire 管理，已拒绝删除。".to_owned());
     }
     let file = dir.join("SKILL.md");
     if file.exists() {
@@ -850,7 +875,7 @@ fn start_server_on_candidates(ports: &[u16]) -> Result<ServerHandle, String> {
     let stop_clone = Arc::clone(&stop_flag);
 
     let join = thread::Builder::new()
-        .name("miopipe-agent-api".to_owned())
+        .name("miowire-agent-api".to_owned())
         .spawn(move || {
             for stream in listener.incoming() {
                 if stop_clone.load(Ordering::SeqCst) {
@@ -976,7 +1001,7 @@ fn uninstall_skill_target_internal(target_id: &str) -> AgentApiActionResult {
     }) {
         Ok(label) => AgentApiActionResult {
             ok: true,
-            message: format!("已从 {label} 卸载 MioPipe Skill"),
+            message: format!("已从 {label} 卸载 MioWire Skill"),
             status: current_status(),
         },
         Err(e) => AgentApiActionResult {
@@ -1111,7 +1136,7 @@ fn enqueue_and_wait(tool: String, mode: String, args_json: String) -> DispatchRe
                 ok: false,
                 status_code: 503,
                 error_code: "ui_unavailable".to_owned(),
-                payload_json: "MioPipe UI 调度器响应超时（15s）".to_owned(),
+                payload_json: "MioWire UI 调度器响应超时（15s）".to_owned(),
             }
         }
     }
@@ -1442,7 +1467,7 @@ fn handle_client(mut stream: TcpStream, bound_port: u16) {
                             "ok": true,
                             "request_id": request_id,
                             "data": {
-                                "service": "miopipe",
+                                "service": "miowire",
                                 "api_version": "1",
                                 "port_range": format!("{PORT_RANGE_START}-{PORT_RANGE_END}"),
                                 "health": "/api/ai/health",
@@ -1464,7 +1489,7 @@ fn handle_client(mut stream: TcpStream, bound_port: u16) {
                             "ok": true,
                             "request_id": request_id,
                             "data": {
-                                "service": "miopipe",
+                                "service": "miowire",
                                 "api_version": "1",
                                 "app_version": env!("CARGO_PKG_VERSION"),
                                 "status": "ready",
@@ -1953,7 +1978,7 @@ fn capabilities() -> &'static [CapDef] {
         CapDef {
             name: "update_preferences",
             category: "settings",
-            summary: "更新 MioPipe 外观、桌面材质、LAN/DNS 绕过或安全阀配置。",
+            summary: "更新 MioWire 外观、桌面材质、LAN/DNS 绕过或安全阀配置。",
             mutating: true,
             dangerous: false,
             tags: &["settings", "preferences"],
@@ -2275,7 +2300,7 @@ fn capabilities() -> &'static [CapDef] {
         CapDef {
             name: "export_config",
             category: "settings",
-            summary: "导出 MioPipe 完整 JSON 配置快照（管道、应用、规则、偏好设置）。",
+            summary: "导出 MioWire 完整 JSON 配置快照（管道、应用、规则、偏好设置）。",
             mutating: false,
             dangerous: false,
             tags: &["export", "backup"],
@@ -2420,13 +2445,13 @@ fn build_dsl_reference_json() -> Value {
 
 pub fn render_skill_markdown() -> String {
     r##"---
-name: miopipe
-description: 通过 MioPipe 本地 HTTP API 发现并操作当前电脑上的网络控流管道、应用限速、Wirefilter 规则、全局策略及连接诊断。能力目录与参数规范由 API 动态发现，不在本 skill 中硬编码端口或全量参数清单。
+name: miowire
+description: 通过 MioWire 本地 HTTP API 发现并操作当前电脑上的网络控流管道、应用限速、Wirefilter 规则、全局策略及连接诊断。能力目录与参数规范由 API 动态发现，不在本 skill 中硬编码端口或全量参数清单。
 ---
 
-# MioPipe AI API
+# MioWire AI API
 
-先确认 MioPipe 的本地 AI HTTP API 已在“设置 → AI 代理访问 (Local API + Skill)”开启。默认在本机回环地址 `127.0.0.1` 的 `47320–47329` 端口范围内自动挑选可用端口（设置页显示实际端口），也可用环境变量 `MIOPIPE_AI_API_PORT` 指定固定端口。**不要硬编码端口，必须先探测 `/api/ai/health`。**
+先确认 MioWire 的本地 AI HTTP API 已在“设置 → AI 代理访问 (Local API + Skill)”开启。默认在本机回环地址 `127.0.0.1` 的 `47320–47329` 端口范围内自动挑选可用端口（设置页显示实际端口），也可用环境变量 `MIOWIRE_AI_API_PORT` 指定固定端口。**不要硬编码端口，必须先探测 `/api/ai/health`。**
 
 ## 能力范围概览
 
@@ -2439,14 +2464,14 @@ description: 通过 MioPipe 本地 HTTP API 发现并操作当前电脑上的网
 
 ## 服务发现（先确定地址与实例，再调用）
 
-1. 若用户或设置页已给出当前地址，先校验该地址；若设置了 `MIOPIPE_AI_API_PORT`，优先请求该端口。否则探测 `http://127.0.0.1:47320/api/ai/health` 到 `http://127.0.0.1:47329/api/ai/health`。每次请求超时不超过 1 秒。
-2. 仅接受 HTTP 200 且响应满足 `ok == true`、`data.service == "miopipe"`、`data.api_version == "1"` 并包含非空 `data.instance_id` 的端口；连接被拒绝、非 JSON 或其他程序占用直接跳过。
-3. 整个范围扫描后仍无可用实例时，请提示用户在 MioPipe「设置 → AI 代理访问」中开启本地 AI HTTP API。后续执行均须锁定同一个 `instance_id` 并复用该地址；若连接中断需重新发现，不盲目重放写操作。
+1. 若用户或设置页已给出当前地址，先校验该地址；若设置了 `MIOWIRE_AI_API_PORT`，优先请求该端口。否则探测 `http://127.0.0.1:47320/api/ai/health` 到 `http://127.0.0.1:47329/api/ai/health`。每次请求超时不超过 1 秒。
+2. 仅接受 HTTP 200 且响应满足 `ok == true`、`data.service == "miowire"`、`data.api_version == "1"` 并包含非空 `data.instance_id` 的端口；连接被拒绝、非 JSON 或其他程序占用直接跳过。
+3. 整个范围扫描后仍无可用实例时，请提示用户在 MioWire「设置 → AI 代理访问」中开启本地 AI HTTP API。后续执行均须锁定同一个 `instance_id` 并复用该地址；若连接中断需重新发现，不盲目重放写操作。
 
 ## 固定调用流程
 
 1. `GET /api/ai/health`：确认服务健康与 `instance_id`。
-2. `GET /api/ai/scope`：读取当前 MioPipe 活跃页面、引擎状态及现有管道/应用/规则摘要。
+2. `GET /api/ai/scope`：读取当前 MioWire 活跃页面、引擎状态及现有管道/应用/规则摘要。
 3. `GET /api/ai/capabilities/recommend?intent=<关键词>`（或 `GET /api/ai/capabilities`）：按意图发现候选能力名称，不凭印象猜测能力名。
 4. `GET /api/ai/capabilities/{name}`：读取参数 schema、默认值与示例；涉及表达式时同时查阅返回的 `dsl_reference` 或 `GET /api/ai/dsl`。
 5. `POST /api/ai/invoke?mode=dryRun`：对写操作先做参数与前置条件预检（校验目标是否存在、表达式语法及 `dangerous` / `would_change` 影响）。
@@ -2485,7 +2510,7 @@ mod tests {
     use super::*;
 
     fn temp_test_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("miopipe_{tag}_{}", random_hex(6)));
+        let dir = std::env::temp_dir().join(format!("miowire_{tag}_{}", random_hex(6)));
         let _ = fs::create_dir_all(&dir);
         dir
     }
@@ -2535,7 +2560,7 @@ mod tests {
         let health_v: Value = serde_json::from_str(&health_raw).unwrap();
         assert_eq!(health_v["status"], 200);
         assert_eq!(health_v["body"]["ok"], true);
-        assert_eq!(health_v["body"]["data"]["service"], "miopipe");
+        assert_eq!(health_v["body"]["data"]["service"], "miowire");
         assert_eq!(health_v["body"]["data"]["api_version"], "1");
         assert_eq!(health_v["body"]["data"]["instance_id"], inst);
 
@@ -2736,22 +2761,22 @@ mod tests {
         assert_eq!(targets_after[0].state, "current");
         assert!(targets_after[0].installed && targets_after[0].managed);
 
-        // Custom folder appends /miopipe unless folder itself is named miopipe
+        // Custom folder appends /miowire unless folder itself is named miowire
         let custom_root = temp_test_dir("custom-skill-root");
         let custom_sub = install_skill_to_custom_dir_at(&custom_root.to_string_lossy()).unwrap();
-        assert_eq!(custom_sub.dir, custom_root.join("miopipe"));
+        assert_eq!(custom_sub.dir, custom_root.join("miowire"));
         assert!(custom_sub.dir.join("SKILL.md").exists());
 
-        let direct_miopipe = custom_root.join("direct").join("miopipe");
-        fs::create_dir_all(&direct_miopipe).unwrap();
+        let direct_miowire = custom_root.join("direct").join("miowire");
+        fs::create_dir_all(&direct_miowire).unwrap();
         let custom_direct =
-            install_skill_to_custom_dir_at(&direct_miopipe.to_string_lossy()).unwrap();
-        assert_eq!(custom_direct.dir, direct_miopipe);
-        assert!(direct_miopipe.join("SKILL.md").exists());
+            install_skill_to_custom_dir_at(&direct_miowire.to_string_lossy()).unwrap();
+        assert_eq!(custom_direct.dir, direct_miowire);
+        assert!(direct_miowire.join("SKILL.md").exists());
 
         // Unmanaged custom SKILL.md conflict must be preserved untouched
         let conflict_dir = temp_test_dir("custom-skill-conflict");
-        let conflict_target = conflict_dir.join("miopipe");
+        let conflict_target = conflict_dir.join("miowire");
         fs::create_dir_all(&conflict_target).unwrap();
         fs::write(conflict_target.join("SKILL.md"), "# custom unmanaged").unwrap();
         assert!(install_skill_to_custom_dir_at(&conflict_dir.to_string_lossy()).is_err());

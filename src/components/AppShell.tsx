@@ -12,7 +12,7 @@ import { isAvailable as desktopAvailable, titleBar } from "nsh/desktop";
 import {
   Icon,
   MOTION_SPRING,
-  MioPipeEmblem,
+  MioWireEmblem,
   TABULAR_NUMS_STYLE,
   UiButton,
   UiMenu,
@@ -37,7 +37,9 @@ import {
 } from "../store/updaterStore";
 import {
   activeTab,
+  appMode,
   apps,
+  captureSubTab,
   connections,
   dismissToast,
   driverStatus,
@@ -58,20 +60,22 @@ import {
   selectedRuleId,
   setGlobalCountdown,
   settingsActiveSection,
+  switchAppMode,
   systemLiveDownBps,
   systemLiveUpBps,
   toasts,
   toggleEngine,
   toggleGlobalBypass,
-} from "../store/miopipeStore";
+} from "../store/miowireStore";
 import { AppsPage } from "../pages/AppsPage";
+import { CapturePage } from "../pages/CapturePage";
 import { ConnectionsPage } from "../pages/ConnectionsPage";
 import { OverviewPage } from "../pages/OverviewPage";
 import { PipesPage } from "../pages/PipesPage";
 import { RulesPage } from "../pages/RulesPage";
 import { SettingsPage } from "../pages/SettingsPage";
 import { t, type TranslationKey } from "../i18n";
-import type { NavTab } from "../types/miopipe";
+import type { NavTab } from "../types/miowire";
 
 interface NavDef {
   id: NavTab;
@@ -86,7 +90,6 @@ const NAV_ITEMS: NavDef[] = [
   { id: "apps", labelKey: "navApps", ariaZh: "应用", icon: "appWindow" },
   { id: "rules", labelKey: "navRules", ariaZh: "规则", icon: "filter" },
   { id: "connections", labelKey: "navConnections", ariaZh: "连接", icon: "activity" },
-  { id: "settings", labelKey: "navSettings", ariaZh: "设置", icon: "settings" },
 ];
 
 const NAV_ITEM_HEIGHT = 35;
@@ -131,13 +134,10 @@ export function AppShell() {
   });
 
   keymap.bind({
-    "mod+1": () => navigateTab("overview"),
-    "mod+2": () => navigateTab("pipes"),
-    "mod+3": () => navigateTab("apps"),
-    "mod+4": () => navigateTab("rules"),
-    "mod+5": () => navigateTab("connections"),
-    "mod+6": () => navigateTab("settings"),
+    "mod+1": () => switchAppMode("shaping"),
+    "mod+2": () => switchAppMode("capture"),
     "mod+,": () => navigateTab("settings"),
+    "alt+left": () => popNavBack(),
     "mod+shift+p": () => toggleGlobalBypass(),
   });
 
@@ -229,7 +229,7 @@ export function AppShell() {
       return {
         backLabel: topBack.label,
         backAccessibilityLabel: topBack.label,
-        title: navItem ? t(navItem.labelKey) : "MioPipe",
+        title: navItem ? t(navItem.labelKey) : "MioWire",
         onBack: popNavBack,
       };
     }
@@ -239,12 +239,16 @@ export function AppShell() {
   const pageTitle = () => {
     const sec = secondaryContext();
     if (sec) return sec.title;
+    if (activeTab() === "settings") return t("navSettings");
+    if (appMode() === "capture") return t("modeCapture");
     const navItem = NAV_ITEMS.find((n) => n.id === activeTab());
-    return navItem ? t(navItem.labelKey) : "MioPipe";
+    return navItem ? t(navItem.labelKey) : "MioWire";
   };
 
   const transitionKey = () => {
     const tab = activeTab();
+    if (tab === "settings") return "settings";
+    if (appMode() === "capture") return `capture:${captureSubTab()}`;
     if (tab === "pipes") return `pipes:${selectedPipeId() ?? "list"}`;
     if (tab === "apps") return `apps:${selectedAppId() ?? "list"}`;
     if (tab === "rules") return `rules:${selectedRuleId() ?? "list"}`;
@@ -252,6 +256,12 @@ export function AppShell() {
   };
 
   const renderPage = () => {
+    if (activeTab() === "settings") {
+      return <SettingsPage />;
+    }
+    if (appMode() === "capture") {
+      return <CapturePage />;
+    }
     switch (activeTab()) {
       case "pipes":
         return <PipesPage />;
@@ -261,8 +271,6 @@ export function AppShell() {
         return <RulesPage />;
       case "connections":
         return <ConnectionsPage />;
-      case "settings":
-        return <SettingsPage />;
       default:
         return <OverviewPage />;
     }
@@ -283,7 +291,7 @@ export function AppShell() {
             : "bg-transparent"
       }`}
     >
-      {/* Left Borderless Apple Sidebar tailored for MioPipe (Network Shaper & Firewall) */}
+      {/* Left Borderless Apple Sidebar tailored for MioWire */}
       <View class="w-[210px] shrink-0 flex-col bg-transparent">
         <View
           desktop={{ windowDrag: true }}
@@ -293,76 +301,183 @@ export function AppShell() {
           }}
         />
 
-        <View class="flex-1 flex-col px-3 pb-3.5 min-h-0">
+        <View class="flex-1 flex-col px-3 pb-3 min-h-0">
           {/* Compact Brand Lockup */}
-          <View desktop={{ windowDrag: true }} class="flex-row items-center gap-2.5 px-2 pb-3 shrink-0">
+          <View desktop={{ windowDrag: true }} class="flex-row items-center gap-2.5 px-2 pb-2.5 shrink-0">
             <View class="w-[30px] h-[30px] rounded-[9px] overflow-hidden shadow-[0_2px_6px_rgba(0,0,0,0.16)] shrink-0">
-              <MioPipeEmblem size={30} />
+              <MioWireEmblem size={30} />
             </View>
             <View class="flex-col min-w-0 justify-center">
               <Text class="text-[14.5px] font-bold tracking-[-0.02em] text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
-                MioPipe
+                MioWire
               </Text>
             </View>
           </View>
 
-          <View class="mb-2.5 mx-1 h-[1px] bg-black/[0.06] dark:bg-white/[0.08]" />
-
-          {/* 6 Primary Navigation Items with Single Spring Indicator Pill */}
-          <View class="relative flex-1 flex-col gap-1 min-h-0">
+          {/* Compact 2-Mode Switcher (Shaping | Capture) */}
+          <View class="mb-2.5 p-0.5 rounded-[10px] bg-black/[0.05] dark:bg-white/[0.075] border border-black/[0.04] dark:border-white/[0.06] flex-row items-center gap-1 shrink-0">
             <View
-              class="pointer-events-none absolute left-0 right-0 h-[35px] rounded-[9px] flex-row items-center bg-black/[0.08] dark:bg-white/[0.13] border border-black/[0.03] dark:border-white/[0.05]"
-              style={{ transform: [{ translateY: pillY }] }}
+              role="tab"
+              accessible
+              accessibilityLabel="流控模式"
+              onPress={() => switchAppMode("shaping")}
+              class={`flex-1 h-[28px] px-2 rounded-[8px] flex-row items-center justify-center gap-1.5 transition-all duration-150 ${
+                appMode() === "shaping"
+                  ? "bg-white/95 dark:bg-white/[0.15] shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
+                  : "hover:bg-black/[0.035] dark:hover:bg-white/[0.05]"
+              }`}
             >
               <View
-                class="w-[3px] h-[16px] rounded-full ml-1"
-                style={{ backgroundColor: accent().solid }}
+                class={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  !engineRunning()
+                    ? "bg-[#AEAEB2]"
+                    : globalBypass()
+                      ? "bg-[#FF9500]"
+                      : "bg-[#34C759] dark:bg-[#30D158]"
+                }`}
               />
+              <Text
+                class={`text-[12px] truncate ${
+                  appMode() === "shaping"
+                    ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                    : "font-medium text-[#515156] dark:text-[#AEAEB2]"
+                }`}
+              >
+                {t("modeShaping")}
+              </Text>
             </View>
 
-            {NAV_ITEMS.map((item) => {
-              const selected = () => activeTab() === item.id;
-              const badge = () => navBadgeCount(item.id);
-              const iconColor = () =>
-                selected() ? accent().icon : dark() ? "#AEAEB2" : "#515156";
+            <View
+              role="tab"
+              accessible
+              accessibilityLabel="抓包模式"
+              onPress={() => switchAppMode("capture")}
+              class={`flex-1 h-[28px] px-2 rounded-[8px] flex-row items-center justify-center gap-1.5 transition-all duration-150 ${
+                appMode() === "capture"
+                  ? "bg-white/95 dark:bg-white/[0.15] shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
+                  : "hover:bg-black/[0.035] dark:hover:bg-white/[0.05]"
+              }`}
+            >
+              <Icon
+                name="layers"
+                size={12}
+                color={appMode() === "capture" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
+              />
+              <Text
+                class={`text-[12px] truncate ${
+                  appMode() === "capture"
+                    ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                    : "font-medium text-[#515156] dark:text-[#AEAEB2]"
+                }`}
+              >
+                {t("modeCapture")}
+              </Text>
+            </View>
+          </View>
 
-              return (
+          <View class="mb-2 mx-1 h-[1px] bg-black/[0.06] dark:bg-white/[0.08]" />
+
+          {/* Mode-Specific Sidebar Navigation */}
+          {appMode() === "shaping" ? (
+            <View class="relative flex-1 flex-col gap-1 min-h-0">
+              {activeTab() !== "settings" && (
                 <View
-                  role="tab"
-                  accessible
-                  accessibilityLabel={item.ariaZh}
-                  onPress={() => navigateTab(item.id)}
-                  class={`relative h-[35px] px-3 rounded-[9px] flex-row items-center justify-between transition-all duration-150 active:scale-[0.985] motion-reduce:active:scale-100 motion-reduce:transition-none ${
-                    selected() ? "" : "hover:bg-black/[0.045] dark:hover:bg-white/[0.065]"
-                  }`}
+                  class="pointer-events-none absolute left-0 right-0 h-[35px] rounded-[9px] flex-row items-center bg-black/[0.08] dark:bg-white/[0.13] border border-black/[0.03] dark:border-white/[0.05]"
+                  style={{ transform: [{ translateY: pillY }] }}
                 >
-                  <View class="flex-row items-center gap-2.5 min-w-0">
-                    <Icon name={item.icon} size={16} color={iconColor()} />
-                    <Text
-                      class={`text-[13px] truncate ${
-                        selected()
-                          ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
-                          : "font-medium text-[#3A3A3C] dark:text-[#E5E5EA]"
-                      }`}
-                    >
-                      {t(item.labelKey)}
-                    </Text>
-                  </View>
+                  <View
+                    class="w-[3px] h-[16px] rounded-full ml-1"
+                    style={{ backgroundColor: accent().solid }}
+                  />
+                </View>
+              )}
 
-                  {badge() !== null && (
-                    <View class="px-1.5 py-0.5 rounded-full bg-black/[0.07] dark:bg-white/[0.13]">
+              {NAV_ITEMS.map((item) => {
+                const selected = () => activeTab() === item.id;
+                const badge = () => navBadgeCount(item.id);
+                const iconColor = () =>
+                  selected() ? accent().icon : dark() ? "#AEAEB2" : "#515156";
+
+                return (
+                  <View
+                    role="tab"
+                    accessible
+                    accessibilityLabel={item.ariaZh}
+                    onPress={() => navigateTab(item.id)}
+                    class={`relative h-[35px] px-3 rounded-[9px] flex-row items-center justify-between transition-all duration-150 active:scale-[0.985] motion-reduce:active:scale-100 motion-reduce:transition-none ${
+                      selected() ? "" : "hover:bg-black/[0.045] dark:hover:bg-white/[0.065]"
+                    }`}
+                  >
+                    <View class="flex-row items-center gap-2.5 min-w-0">
+                      <Icon name={item.icon} size={16} color={iconColor()} />
                       <Text
-                        class="text-[10.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
-                        style={TABULAR_NUMS_STYLE}
+                        class={`text-[13px] truncate ${
+                          selected()
+                            ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                            : "font-medium text-[#3A3A3C] dark:text-[#E5E5EA]"
+                        }`}
                       >
-                        {badge()}
+                        {t(item.labelKey)}
                       </Text>
                     </View>
-                  )}
+
+                    {badge() !== null && (
+                      <View class="px-1.5 py-0.5 rounded-full bg-black/[0.07] dark:bg-white/[0.13]">
+                        <Text
+                          class="text-[10.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                          style={TABULAR_NUMS_STYLE}
+                        >
+                          {badge()}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+                );
+              })}
+            </View>
+          ) : (
+            <View class="flex-1 flex-col gap-1.5 min-h-0">
+              <View
+                role="tab"
+                accessible
+                accessibilityLabel={t("captureFlows")}
+                onPress={() => {
+                  captureSubTab.set("flows");
+                  if (activeTab() === "settings") {
+                    switchAppMode("capture");
+                  }
+                }}
+                class={`h-[35px] px-3 rounded-[9px] flex-row items-center justify-between transition-all duration-150 ${
+                  activeTab() !== "settings"
+                    ? "bg-black/[0.08] dark:bg-white/[0.13] border border-black/[0.03] dark:border-white/[0.05]"
+                    : "hover:bg-black/[0.045] dark:hover:bg-white/[0.065]"
+                }`}
+              >
+                <View class="flex-row items-center gap-2.5 min-w-0">
+                  <Icon
+                    name="activity"
+                    size={16}
+                    color={activeTab() !== "settings" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
+                  />
+                  <Text
+                    class={`text-[13px] truncate ${
+                      activeTab() !== "settings"
+                        ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                        : "font-medium text-[#3A3A3C] dark:text-[#E5E5EA]"
+                    }`}
+                  >
+                    {t("captureFlows")}
+                  </Text>
                 </View>
-              );
-            })}
-          </View>
+              </View>
+
+              <View class="mt-1 px-2.5 py-2 rounded-[9px] bg-black/[0.025] dark:bg-white/[0.035] border border-black/[0.04] dark:border-white/[0.05]">
+                <Text class="text-[11px] leading-[16px] text-[#5C5C62] dark:text-[#98989D]">
+                  {t("captureScopeHint")}
+                </Text>
+              </View>
+            </View>
+          )}
 
           {/* Bottom Pinned Live Throughput + Unified Bypass Control Card */}
           {(updatePhase() === "available" || updatePhase() === "ready") && availableUpdate() && (
@@ -501,6 +616,40 @@ export function AppShell() {
                 />
               </UiMenu>
             </View>
+          </View>
+
+          {/* Bottom-Left Persistent Global Settings Row (Option A) */}
+          <View
+            role="tab"
+            accessible
+            accessibilityLabel="设置"
+            onPress={() => navigateTab("settings")}
+            class={`mt-1.5 h-[34px] px-3 rounded-[9px] flex-row items-center justify-between shrink-0 transition-all duration-150 active:scale-[0.985] ${
+              activeTab() === "settings"
+                ? "bg-black/[0.08] dark:bg-white/[0.13] border border-black/[0.03] dark:border-white/[0.05]"
+                : "hover:bg-black/[0.045] dark:hover:bg-white/[0.065]"
+            }`}
+          >
+            <View class="flex-row items-center gap-2.5 min-w-0">
+              <Icon
+                name="settings"
+                size={15.5}
+                color={activeTab() === "settings" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
+              />
+              <Text
+                class={`text-[13px] truncate ${
+                  activeTab() === "settings"
+                    ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                    : "font-medium text-[#3A3A3C] dark:text-[#E5E5EA]"
+                }`}
+              >
+                {t("navSettings")}
+              </Text>
+            </View>
+
+            {(updatePhase() === "available" || updatePhase() === "ready") && (
+              <View class="w-2 h-2 rounded-full bg-[#007AFF] dark:bg-[#0A84FF] shrink-0" />
+            )}
           </View>
         </View>
       </View>

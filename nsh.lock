@@ -2,10 +2,10 @@
   "version": 2,
   "packages": [
     {
-      "name": "miopipe-native",
+      "name": "miowire-native",
       "version": "0.1.0",
-      "path": "ext/miopipe-native",
-      "module": "miopipe-native"
+      "path": "ext/miowire-native",
+      "module": "miowire-native"
     }
   ]
 }

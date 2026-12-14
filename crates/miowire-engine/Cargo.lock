@@ -252,7 +252,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "miopipe-engine"
+name = "miowire-engine"
 version = "0.1.0"
 dependencies = [
  "base64",

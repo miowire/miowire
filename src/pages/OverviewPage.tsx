@@ -49,7 +49,7 @@ import {
   updatePipeGroup,
   updatePreferences,
   uploadHistory,
-} from "../store/miopipeStore";
+} from "../store/miowireStore";
 import { t } from "../i18n";
 
 export function OverviewPage() {

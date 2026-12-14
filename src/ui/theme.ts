@@ -1,7 +1,7 @@
 import { colorScheme, setTheme, type TextStyle, type Theme } from "nsh";
 import themeJson from "../../theme.json";
-import { preferences } from "../store/miopipeStore";
-import type { AccentPresetId } from "../types/miopipe";
+import { preferences } from "../store/miowireStore";
+import type { AccentPresetId } from "../types/miowire";
 
 export interface AccentPreset {
   id: AccentPresetId;

@@ -1,5 +1,5 @@
 import { Clipboard, Scroll, Text, View, effect, signal } from "nsh";
-import type { ApiHistoryEntry } from "miopipe-native";
+import type { ApiHistoryEntry } from "miowire-native";
 import {
   AppleSegmented,
   TABULAR_NUMS_STYLE,
@@ -9,7 +9,7 @@ import {
   confirmDestructiveAction,
   useAccentPalette,
 } from "../ui";
-import { pushToast } from "../store/miopipeStore";
+import { pushToast } from "../store/miowireStore";
 import {
   agentApiHistory,
   clearAgentApiHistory,

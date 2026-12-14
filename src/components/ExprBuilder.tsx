@@ -30,7 +30,7 @@ import {
   pushToast,
   refreshRunningProcesses,
   runningProcesses,
-} from "../store/miopipeStore";
+} from "../store/miowireStore";
 import type {
   LiveConnection,
   VisualCombinator,
@@ -39,7 +39,7 @@ import type {
   VisualFieldId,
   VisualFilterDraft,
   VisualOperator,
-} from "../types/miopipe";
+} from "../types/miowire";
 
 const FIELD_SELECT_ITEMS = VISUAL_FIELD_DEFS.map((f) => ({
   value: f.id,

@@ -1,15 +1,15 @@
 {
-  "name": "MioPipe",
-  "id": "com.miopipe.app",
-  "version": "0.0.2",
-  "build": 2,
+  "name": "MioWire",
+  "id": "com.miowire.app",
+  "version": "0.1.0",
+  "build": 1,
   "icon": "assets/icon.png",
   "theme": "theme.json",
   "appearance": "system",
   "singleInstance": true,
   "dependencies": {
-    "miopipe-native": {
-      "path": "ext/miopipe-native"
+    "miowire-native": {
+      "path": "ext/miowire-native"
     }
   },
   "capabilities": {
@@ -27,7 +27,7 @@
   },
   "updater": {
     "source": "runtime",
-    "url": "https://github.com/821869798/miopipe/releases/latest/download/latest.json",
+    "url": "https://github.com/821869798/miowire/releases/latest/download/latest.json",
     "publicKey": "+h/VsvFrOWJUBmrlufpJEZzrR6eL7g26UKDkiXxeTY0="
   }
 }

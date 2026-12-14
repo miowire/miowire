@@ -1,4 +1,4 @@
-//! Standalone elevated WinDivert 2.2 daemon for MioPipe (`miopipe-daemon.exe`).
+//! Standalone elevated WinDivert 2.2 daemon for MioWire (`miowire-daemon.exe`).
 //!
 //! Invoked via Windows Scheduled Task (UAC-free once installed) or temporary `runas`.
 //! Monitors GUI parent PID every 500ms and tears down all WinDivert handles immediately on exit.
@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use miopipe_engine::helper::{DAEMON_TOKEN_HEADER, DaemonLaunchRequest, is_elevated};
-use miopipe_engine::policy::EnginePolicySnapshot;
-use miopipe_engine::ShaperRuntime;
+use miowire_engine::helper::{DAEMON_TOKEN_HEADER, DaemonLaunchRequest, is_elevated};
+use miowire_engine::policy::EnginePolicySnapshot;
+use miowire_engine::ShaperRuntime;
 
 static GLOBAL_RUNTIME: OnceLock<Arc<ShaperRuntime>> = OnceLock::new();
 static GLOBAL_SHUTDOWN: OnceLock<Arc<AtomicBool>> = OnceLock::new();
@@ -279,9 +279,9 @@ pub fn run_control_server(
 
 fn main() {
     if std::env::args().skip(1).any(|arg| arg == "--uninstall-helper") {
-        if miopipe_engine::helper::helper_task_exists_for_current_user() {
-            if let Err(err) = miopipe_engine::helper::uninstall_helper_task() {
-                eprintln!("miopipe-daemon: uninstall helper failed: {err}");
+        if miowire_engine::helper::helper_task_exists_for_current_user() {
+            if let Err(err) = miowire_engine::helper::uninstall_helper_task() {
+                eprintln!("miowire-daemon: uninstall helper failed: {err}");
                 std::process::exit(1);
             }
         }
@@ -291,7 +291,7 @@ fn main() {
     let cfg = match parse_cli_args() {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("miopipe-daemon: {err}");
+            eprintln!("miowire-daemon: {err}");
             std::process::exit(2);
         }
     };
@@ -314,7 +314,7 @@ fn main() {
     let listener = match TcpListener::bind(("127.0.0.1", cfg.port)) {
         Ok(l) => l,
         Err(err) => {
-            eprintln!("miopipe-daemon: bind 127.0.0.1:{} failed: {err}", cfg.port);
+            eprintln!("miowire-daemon: bind 127.0.0.1:{} failed: {err}", cfg.port);
             std::process::exit(3);
         }
     };
@@ -324,7 +324,7 @@ fn main() {
         let stop = shutdown_flag.clone();
         let rt_wd = runtime.clone();
         let _ = std::thread::Builder::new()
-            .name("miopipe-parent-watchdog".to_owned())
+            .name("miowire-parent-watchdog".to_owned())
             .spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(500));
@@ -343,8 +343,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use miopipe_engine::helper::{DaemonSession, http_daemon_request, sync_daemon_policy};
-    use miopipe_engine::policy::EngineRuntimeStatus;
+    use miowire_engine::helper::{DaemonSession, http_daemon_request, sync_daemon_policy};
+    use miowire_engine::policy::EngineRuntimeStatus;
 
     #[test]
     fn daemon_http_control_server_auth_policy_and_shutdown() {

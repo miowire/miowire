@@ -45,8 +45,8 @@ import {
 } from "./motion";
 import { TABULAR_NUMS_STYLE, isDarkAppearance, useAccentPalette } from "./theme";
 import { formatSpeed } from "../store/ruleEngine";
-import { preferences } from "../store/miopipeStore";
-import type { ToastNotice } from "../types/miopipe";
+import { preferences } from "../store/miowireStore";
+import type { ToastNotice } from "../types/miowire";
 
 export function isDark(): boolean {
   return isDarkAppearance();

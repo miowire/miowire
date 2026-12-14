@@ -985,7 +985,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "miopipe-engine"
+name = "miowire-engine"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
@@ -998,13 +998,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "miopipe-native"
+name = "miowire-native"
 version = "0.1.0"
 dependencies = [
  "erased-serde",
  "getrandom",
  "ipnet",
- "miopipe-engine",
+ "miowire-engine",
  "nsh-base",
  "nsh-core",
  "serde",

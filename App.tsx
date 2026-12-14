@@ -7,8 +7,8 @@ import {
   startSimulationLoop,
   windowMinimized,
   windowVisible,
-} from "./src/store/miopipeStore";
-import type { WindowBackdrop } from "./src/types/miopipe";
+} from "./src/store/miowireStore";
+import type { WindowBackdrop } from "./src/types/miowire";
 
 function resolveWindowBackdrop(pref: WindowBackdrop): Backdrop {
   if (pref === "none") return "none";
@@ -16,14 +16,14 @@ function resolveWindowBackdrop(pref: WindowBackdrop): Backdrop {
   return "window";
 }
 
-export function MioPipeApp() {
+export function MioWireApp() {
   startSimulationLoop();
   setupDesktopIntegration();
 
   return (
     <Window
       id="main"
-      title="MioPipe"
+      title="MioWire"
       open={windowVisible()}
       titleBar={{ style: "hidden", height: 42 }}
       defaultSize={{ width: 1080, height: 730 }}
@@ -47,4 +47,4 @@ export function MioPipeApp() {
   );
 }
 
-mount(MioPipeApp);
+mount(MioWireApp);

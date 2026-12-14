@@ -34,9 +34,9 @@ import {
   searchQuery,
   selectedAppId,
   updateAppRule,
-} from "../store/miopipeStore";
+} from "../store/miowireStore";
 import { t } from "../i18n";
-import type { ChildBucketMode } from "../types/miopipe";
+import type { ChildBucketMode } from "../types/miowire";
 
 type AppFilter = "all" | "running" | "shaped" | "blocked";
 

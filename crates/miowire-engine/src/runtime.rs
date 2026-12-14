@@ -591,7 +591,7 @@ impl ShaperRuntime {
             let stop = self.stop_flag.clone();
             let procs = self.proc_table.clone();
             if let Ok(jh) = std::thread::Builder::new()
-                .name("miopipe-proc-tree".to_owned())
+                .name("miowire-proc-tree".to_owned())
                 .spawn(move || {
                     while !stop.load(AtomicOrd::Relaxed) {
                         std::thread::sleep(Duration::from_millis(750));
@@ -611,7 +611,7 @@ impl ShaperRuntime {
             let stop = self.stop_flag.clone();
             let flows = self.flow_table.clone();
             if let Ok(jh) = std::thread::Builder::new()
-                .name("miopipe-flow-track".to_owned())
+                .name("miowire-flow-track".to_owned())
                 .spawn(move || {
                     let mut addr = WinDivertAddress::default();
                     let mut dummy = [0u8; 64];
@@ -657,7 +657,7 @@ impl ShaperRuntime {
             let q = delay_q.clone();
             let counters = self.counters.clone();
             if let Ok(jh) = std::thread::Builder::new()
-                .name("miopipe-packet-tx".to_owned())
+                .name("miowire-packet-tx".to_owned())
                 .spawn(move || {
                     run_tx_scheduler(stop, net_tx, q, counters);
                 })
@@ -680,7 +680,7 @@ impl ShaperRuntime {
             let exempt_ports = self.exempt_loopback_ports.clone();
             let counters = self.counters.clone();
             if let Ok(jh) = std::thread::Builder::new()
-                .name("miopipe-packet-rx".to_owned())
+                .name("miowire-packet-rx".to_owned())
                 .spawn(move || {
                     run_packet_rx_loop(
                         self_pid,
@@ -844,10 +844,10 @@ fn run_tx_scheduler(
     }
 }
 
-fn is_miopipe_process(meta: Option<&ProcessMeta>) -> bool {
+fn is_miowire_process(meta: Option<&ProcessMeta>) -> bool {
     matches!(
         meta.map(|m| m.name_lower.as_str()),
-        Some("miopipe.exe" | "miopipe-daemon.exe")
+        Some("miowire.exe" | "miowire-daemon.exe")
     )
 }
 
@@ -919,7 +919,7 @@ fn run_packet_rx_loop(
             parsed.is_loopback = true;
         }
 
-        // Unconditional protection for MioPipe Daemon IPC and Local AI API ports
+        // Unconditional protection for MioWire Daemon IPC and Local AI API ports
         if parsed.is_loopback && is_exempt_loopback_port(&exempt_ports, parsed.src_port, parsed.dst_port) {
             counters.packets_passed.fetch_add(1, AtomicOrd::Relaxed);
             let _ = net_rx.send(raw, &addr);
@@ -964,11 +964,11 @@ fn run_packet_rx_loop(
         let peer_proc_meta =
             peer_pid_opt.and_then(|pid| procs.read().ok().and_then(|t| t.get(pid)));
 
-        // Mandatory self/MioPipe exemption so GUI <-> Daemon or AI API loopback is never touched
+        // Mandatory self/MioWire exemption so GUI <-> Daemon or AI API loopback is never touched
         if pid_opt == Some(self_pid)
             || peer_pid_opt == Some(self_pid)
-            || is_miopipe_process(proc_meta.as_ref())
-            || is_miopipe_process(peer_proc_meta.as_ref())
+            || is_miowire_process(proc_meta.as_ref())
+            || is_miowire_process(peer_proc_meta.as_ref())
         {
             counters.packets_passed.fetch_add(1, AtomicOrd::Relaxed);
             let _ = net_rx.send(raw, &addr);

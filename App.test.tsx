@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
-import { AgentApi, SystemProbe, TrafficEngine } from "miopipe-native";
+import { AgentApi, SystemProbe, TrafficEngine } from "miowire-native";
 
-test("MioPipe preserves scroll position on edits and supports bandwidth toggle + numeric presets", async () => {
+test("MioWire preserves scroll position on edits and supports bandwidth toggle + numeric presets", async () => {
   const app = await open("./App.tsx", {
     width: 1080,
     height: 730,
@@ -194,7 +194,7 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
   await app.waitFor("启用本地 AI HTTP API 服务");
   await app.waitFor("查看请求历史");
   await app.waitFor("复制地址");
-  await app.waitFor("MioPipe AI Skill（薄 Skill · 动态发现）");
+  await app.waitFor("MioWire AI Skill（薄 Skill · 动态发现）");
   await app.waitFor("通用 Agent (~/.agents)");
   await app.waitFor("首选");
   await app.waitFor("自定义目录");
@@ -243,8 +243,8 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
 
   // Verify local Storage persistence snapshot (headless or supported hosts)
   try {
-    await app.waitUntil(() => Boolean(app.storage()["miopipe.state.v1"]), { timeout: 2500 });
-    const persisted = JSON.parse(app.storage()["miopipe.state.v1"]!) as {
+    await app.waitUntil(() => Boolean(app.storage()["miowire.state.v1"]), { timeout: 2500 });
+    const persisted = JSON.parse(app.storage()["miowire.state.v1"]!) as {
       version: number;
       preferences: { language: string };
       pipes: Array<{ name: string }>;
@@ -301,7 +301,7 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
       const health = await apiCall("GET", "/api/ai/health");
       expect(health.status).toBe(200);
       expect(health.body.ok).toBe(true);
-      expect(health.body.data.service).toBe("miopipe");
+      expect(health.body.data.service).toBe("miowire");
       expect(health.body.data.instance_id).toBe(instanceId);
 
       const scope = await apiCall("GET", "/api/ai/scope");
@@ -451,5 +451,14 @@ test("MioPipe preserves scroll position on edits and supports bandwidth toggle +
   await app.press("label:应用");
   await app.waitFor("demo.exe");
   await app.press("label:连接");
+  await app.waitFor("按应用汇总");
+
+  // Verify 2-mode shell switcher (Shaping <-> Capture) + bottom-left persistent Settings
+  await app.press("label:抓包模式");
+  await app.waitFor("网络抓包工作台");
+  await app.waitFor("抓包引擎即将接入");
+  await app.press("label:设置");
+  await app.waitFor("通用与外观");
+  await app.press("label:流控模式");
   await app.waitFor("按应用汇总");
 }, 90_000);

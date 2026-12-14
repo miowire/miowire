@@ -1,4 +1,4 @@
-//! Official Cloudflare `wirefilter-engine` integration for MioPipe.
+//! Official Cloudflare `wirefilter-engine` integration for MioWire.
 //!
 //! Provides a typed network & process filter `Scheme` with Wireshark field aliases,
 //! `$lan`/`$public`/`$private`/`$loopback`/`$linklocal`/`$multicast` IP lists,
@@ -156,27 +156,27 @@ fn is_public_ip(ip: IpAddr) -> bool {
 }
 
 #[derive(Debug, Default)]
-struct MioPipeIpListDef;
+struct MioWireIpListDef;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-struct MioPipeIpListMatcher;
+struct MioWireIpListMatcher;
 
-impl ListDefinition for MioPipeIpListDef {
+impl ListDefinition for MioWireIpListDef {
     fn deserialize_matcher<'de>(
         &self,
         _: Type,
         deserializer: &mut dyn erased_serde::Deserializer<'de>,
     ) -> Result<Box<dyn ListMatcher>, erased_serde::Error> {
         let _ = erased_serde::deserialize::<serde::de::IgnoredAny>(deserializer)?;
-        Ok(Box::new(MioPipeIpListMatcher))
+        Ok(Box::new(MioWireIpListMatcher))
     }
 
     fn new_matcher(&self) -> Box<dyn ListMatcher> {
-        Box::new(MioPipeIpListMatcher)
+        Box::new(MioWireIpListMatcher)
     }
 }
 
-impl ListMatcher for MioPipeIpListMatcher {
+impl ListMatcher for MioWireIpListMatcher {
     fn match_value(&self, list_name: &str, val: &LhsValue<'_>) -> bool {
         let LhsValue::Ip(ip) = val else {
             return false;
@@ -493,7 +493,7 @@ pub fn get_scheme() -> &'static Scheme {
         }
 
         // Official Cloudflare IP List definition ($lan, $public, $private, ...)
-        b.add_list(Type::Ip, MioPipeIpListDef).unwrap();
+        b.add_list(Type::Ip, MioWireIpListDef).unwrap();
 
         // Standard helper functions
         b.add_function(

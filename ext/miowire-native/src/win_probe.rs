@@ -691,7 +691,7 @@ mod platform {
 
     fn run_etw_network_loop() {
         let pid = unsafe { GetCurrentProcessId() };
-        let session_name: Vec<u16> = format!("MioPipeNetTrace_{pid}\0").encode_utf16().collect();
+        let session_name: Vec<u16> = format!("MioWireNetTrace_{pid}\0").encode_utf16().collect();
         let props_size = size_of::<EVENT_TRACE_PROPERTIES>() + (session_name.len() * 2) + 64;
         let mut props_buf = vec![0u8; props_size];
 
@@ -825,7 +825,7 @@ mod platform {
     fn ensure_etw_collector_started() {
         ETW_INIT.get_or_init(|| {
             let _ = std::thread::Builder::new()
-                .name("miopipe-etw-net".to_owned())
+                .name("miowire-etw-net".to_owned())
                 .spawn(run_etw_network_loop);
         });
     }

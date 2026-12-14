@@ -27,8 +27,8 @@ import {
   pipes,
   preferences,
   rules,
-} from "../store/miopipeStore";
-import type { LiveConnection, TraceStepStatus } from "../types/miopipe";
+} from "../store/miowireStore";
+import type { LiveConnection, TraceStepStatus } from "../types/miowire";
 
 function stepBadge(status: TraceStepStatus): {
   label: string;

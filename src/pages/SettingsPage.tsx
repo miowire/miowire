@@ -33,7 +33,7 @@ import {
   toggleEngine,
   uninstallHelperTaskAction,
   updatePreferences,
-} from "../store/miopipeStore";
+} from "../store/miowireStore";
 import {
   agentApiStatus,
   copyAgentBaseUrl,
@@ -61,14 +61,14 @@ import {
 } from "../store/updaterStore";
 import { ApiHistoryDialog } from "../components/ApiHistoryDialog";
 import { t } from "../i18n";
-import type { SkillTargetStatus } from "miopipe-native";
+import type { SkillTargetStatus } from "miowire-native";
 import type {
   LanguageCode,
   RuleConflictMode,
   ThemeAppearance,
   UpdateMirrorId,
   WindowBackdrop,
-} from "../types/miopipe";
+} from "../types/miowire";
 
 type SettingsCategory = "general" | "engine" | "ai" | "data";
 
@@ -127,7 +127,7 @@ export function SettingsPage() {
         managed: st.skillManaged,
         state: st.skillState,
         message: st.skillMessage,
-        displayPath: "~/.agents/skills/miopipe",
+        displayPath: "~/.agents/skills/miowire",
         dir: st.skillDir,
         file: st.skillPath,
       }
@@ -1032,7 +1032,7 @@ export function SettingsPage() {
             class="text-[11.5px] text-[#5C5C62] dark:text-[#8E8E93]"
             style={TABULAR_NUMS_STYLE}
           >
-            MioPipe v1.0.0 · NSH 0.9.0
+            MioWire v0.1.0 · NSH 0.9.0
           </Text>
         </View>
       </AppleCard>

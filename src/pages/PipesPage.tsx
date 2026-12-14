@@ -40,9 +40,9 @@ import {
   updateAppRule,
   updatePipeGroup,
   type PipeTemplateKind,
-} from "../store/miopipeStore";
+} from "../store/miowireStore";
 import { t } from "../i18n";
-import type { GroupBandwidthMode, PipeColorRole } from "../types/miopipe";
+import type { GroupBandwidthMode, PipeColorRole } from "../types/miowire";
 
 const PIPE_COLOR_OPTIONS: Array<{ value: PipeColorRole; label: string; hex: string }> = [
   { value: "primary", label: "蓝色", hex: "#007AFF" },

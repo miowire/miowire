@@ -1,9 +1,11 @@
 import { Storage, batch, computed, effect, setColorScheme, signal } from "nsh";
-import { SystemProbe, TrafficEngine, type DriverStatus, type RawProcessNode } from "miopipe-native";
+import { SystemProbe, TrafficEngine, type DriverStatus, type RawProcessNode } from "miowire-native";
 import type {
+  AppMode,
   AppPreferences,
   AppRule,
   AppTrafficSnapshot,
+  CaptureSubTab,
   ChildProcessNode,
   DirectionalPipe,
   FilterRule,
@@ -19,7 +21,7 @@ import type {
   ToastNotice,
   TrafficSample,
   VisualFilterDraft,
-} from "../types/miopipe";
+} from "../types/miowire";
 import {
   buildExpressionFromVisual,
   cloneDirectionalPipe,
@@ -146,6 +148,9 @@ function buildInitialHistory(): TrafficSample[] {
   return out;
 }
 
+export const appMode = signal<AppMode>("shaping");
+export const captureSubTab = signal<CaptureSubTab>("flows");
+export const lastShapingTab = signal<Exclude<NavTab, "settings">>("overview");
 export const activeTab = signal<NavTab>("overview");
 export const engineRunning = signal<boolean>(true);
 export const globalBypass = signal<boolean>(false);
@@ -396,7 +401,8 @@ export const uploadHistory = computed<number[]>(() =>
   trafficHistory().map((s) => Math.round((s.upMbps * 1_000_000) / 8)),
 );
 
-export const STORAGE_KEY = "miopipe.state.v1";
+export const STORAGE_KEY = "miowire.state.v1";
+const LEGACY_STORAGE_KEY = "miopipe.state.v1";
 
 export const DEFAULT_PREFERENCES: AppPreferences = {
   language: "zh-CN",
@@ -566,10 +572,18 @@ function applyImportedSnapshot(rawObj: unknown): { ok: boolean; message: string 
 
 async function hydratePersistedState(): Promise<void> {
   try {
-    const raw = await Storage.getItem(STORAGE_KEY);
+    let raw = await Storage.getItem(STORAGE_KEY);
+    let migratedFromLegacy = false;
+    if (!raw) {
+      raw = await Storage.getItem(LEGACY_STORAGE_KEY);
+      migratedFromLegacy = Boolean(raw);
+    }
     if (raw && !mutatedBeforeHydration) {
       const parsed = JSON.parse(raw) as unknown;
       applyImportedSnapshot(parsed);
+      if (migratedFromLegacy) {
+        persistStateNow();
+      }
     }
   } catch {
     // Fall back to default built-in state on corrupt or unavailable Storage
@@ -758,6 +772,10 @@ function currentNavReturnEntry(): NavBackEntry {
 
 export function navigateTab(tab: NavTab): void {
   navBackStack.set([]);
+  if (tab !== "settings") {
+    lastShapingTab.set(tab);
+    appMode.set("shaping");
+  }
   activeTab.set(tab);
   selectedPipeId.set(null);
   selectedAppId.set(null);
@@ -765,6 +783,23 @@ export function navigateTab(tab: NavTab): void {
   inspectedConnectionId.set(null);
   if (uiActive() && (tab === "connections" || tab === "apps" || tab === "overview")) {
     void telemetryPollFn?.();
+  }
+}
+
+export function switchAppMode(mode: AppMode): void {
+  navBackStack.set([]);
+  appMode.set(mode);
+  if (mode === "shaping") {
+    activeTab.set(lastShapingTab());
+  } else if (activeTab() === "settings") {
+    activeTab.set(lastShapingTab());
+  }
+  inspectedConnectionId.set(null);
+  if (mode === "shaping" && uiActive()) {
+    const tab = activeTab();
+    if (tab === "connections" || tab === "apps" || tab === "overview") {
+      void telemetryPollFn?.();
+    }
   }
 }
 

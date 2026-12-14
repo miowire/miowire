@@ -7,9 +7,9 @@ import {
   shellInfo,
   type AppUpdate,
 } from "nsh/updater";
-import { TrafficEngine } from "miopipe-native";
-import { preferences, pushToast } from "./miopipeStore";
-import type { UpdateMirrorId } from "../types/miopipe";
+import { TrafficEngine } from "miowire-native";
+import { preferences, pushToast } from "./miowireStore";
+import type { UpdateMirrorId } from "../types/miowire";
 
 export type UpdatePhase =
   | "idle"
@@ -28,10 +28,10 @@ export interface UpdateDownloadProgress {
 }
 
 const OFFICIAL_MANIFEST_URL =
-  "https://github.com/821869798/miopipe/releases/latest/download/latest.json";
+  "https://github.com/821869798/miowire/releases/latest/download/latest.json";
 const GHPROXY_COM_PREFIX = "https://gh-proxy.com/";
 const GHPROXY_ORG_PREFIX = "https://gh-proxy.org/";
-const RELEASES_PAGE_URL = "https://github.com/821869798/miopipe/releases";
+const RELEASES_PAGE_URL = "https://github.com/821869798/miowire/releases";
 
 interface ManifestCandidate {
   label: string;
@@ -72,9 +72,9 @@ let startupScheduled = false;
 
 export function getCurrentAppVersion(): string {
   try {
-    return shellInfo().version || "0.0.2";
+    return shellInfo().version || "0.1.0";
   } catch {
-    return "0.0.2";
+    return "0.1.0";
   }
 }
 
@@ -255,7 +255,7 @@ export async function installOnQuitUpdateAction(): Promise<void> {
     await installOnQuit();
     pushToast({
       title: "已设为退出时自动更新",
-      description: "下次退出 MioPipe 时将自动完成替换，新版本启动即生效",
+      description: "下次退出 MioWire 时将自动完成替换，新版本启动即生效",
       tone: "success",
     });
   } catch (err) {
@@ -274,7 +274,7 @@ export async function openManualUpdateUrlAction(): Promise<void> {
   const upd = availableUpdate();
   const ver = upd?.version?.trim();
   const setupOfficial = ver
-    ? `https://github.com/821869798/miopipe/releases/download/v${ver}/MioPipe-${ver}-windows-x64-setup.exe`
+    ? `https://github.com/821869798/miowire/releases/download/v${ver}/MioWire-${ver}-windows-x64-setup.exe`
     : upd?.url ?? RELEASES_PAGE_URL;
   const prefix =
     (preferences().updateMirror ?? "ghproxy") === "ghproxy"

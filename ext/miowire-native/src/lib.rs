@@ -1,6 +1,6 @@
 //! The app's Rust, an nshm of its own (`nsh.json` `"dependencies"`): what
-//! `App.tsx` imports from `miopipe-native`. Their TypeScript declarations are
-//! generated from these types into `.nsh/types/miopipe-native.d.ts`.
+//! `App.tsx` imports from `miowire-native`. Their TypeScript declarations are
+//! generated from these types into `.nsh/types/miowire-native.d.ts`.
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -14,8 +14,8 @@ use expr_engine::ExprEngine;
 use shaper_bridge::TrafficEngine;
 use win_probe::SystemProbe;
 
-/// What the nshm exports to TSX, imported from `miopipe-native`.
-#[native_module("miopipe-native")]
+/// What the nshm exports to TSX, imported from `miowire-native`.
+#[native_module("miowire-native")]
 fn native(registry: &mut Registry) {
     registry
         .register::<Badge>()

@@ -2,4 +2,4 @@
 target/
 dist/
 release/
-bin/miopipe-daemon.exe
+bin/miowire-daemon.exe

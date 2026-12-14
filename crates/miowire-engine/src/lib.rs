@@ -1,4 +1,4 @@
-//! MioPipe real WinDivert 2.2 packet shaping engine, Wirefilter policy evaluator,
+//! MioWire real WinDivert 2.2 packet shaping engine, Wirefilter policy evaluator,
 //! elevated daemon IPC, and Windows UAC-free Scheduled Task helper.
 
 pub mod helper;

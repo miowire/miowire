@@ -51,14 +51,14 @@ import {
   rules,
   searchQuery,
   updateAppRule,
-} from "../store/miopipeStore";
+} from "../store/miowireStore";
 import { t } from "../i18n";
 import type {
   AppRule,
   AppTrafficSnapshot,
   LiveConnection,
   RuleEvaluationResult,
-} from "../types/miopipe";
+} from "../types/miowire";
 
 const FALLBACK_TRACE_RESULT: RuleEvaluationResult = {
   blocked: false,

@@ -21,7 +21,7 @@ import type {
   DirectionalPipe,
   ImpairmentDirection,
   PipeChannelSpec,
-} from "../types/miopipe";
+} from "../types/miowire";
 
 const SPEED_PRESETS: Array<{ label: string; bps: number; unit: BandwidthUnit }> = [
   { label: "256 KB/s", bps: 256 * 1024, unit: "kbps" },

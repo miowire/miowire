@@ -22,8 +22,8 @@ import {
   processesLoading,
   refreshRunningProcesses,
   runningProcesses,
-} from "../store/miopipeStore";
-import type { RunningProcessOption } from "../types/miopipe";
+} from "../store/miowireStore";
+import type { RunningProcessOption } from "../types/miowire";
 
 type AddAppMode = "process" | "browse";
 
