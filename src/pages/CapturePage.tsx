@@ -895,8 +895,8 @@ export function CapturePage() {
             <View class="flex-1 items-center justify-center p-4">
               <UiEmpty
                 icon="activity"
-                title={st().running ? t("captureWaitingFlowsTitle") : t("captureEmptyTitle")}
-                description={st().running ? t("captureWaitingFlowsDesc", { port: st().port }) : t("captureEmptyDesc")}
+                title={st().running ? t("captureWaitingFlowsTitle", { port: st().port }) : t("captureEmptyTitle")}
+                description={st().running ? t("captureWaitingFlowsDesc") : t("captureEmptyDesc")}
                 actionLabel={st().running ? undefined : t("captureStartBtn")}
                 onAction={st().running ? undefined : () => void toggleCaptureProxyAction()}
               />
