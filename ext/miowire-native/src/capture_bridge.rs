@@ -1,0 +1,646 @@
+//! NSH native bridge exposing cross-platform `CaptureProxy` MITM engine, CA management,
+//! upstream proxy detection, captured flow queries, cURL & HAR 1.2 export.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use miowire_proxy::{
+    CaptureConfig, DetectedUpstream, FlowDetail, FlowQuery, PlatformCertStore, PlatformProxyConfig,
+    ProxyController, current_platform, default_spool_dir,
+};
+use nsh_core::prelude::*;
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct CaptureStatus {
+    pub running: bool,
+    pub recording: bool,
+    pub port: u16,
+    pub system_proxy_active: bool,
+    pub decrypt_https: bool,
+    pub strip_alt_svc: bool,
+    pub ca_trusted: bool,
+    pub ca_cert_path: String,
+    pub ca_thumbprint: String,
+    pub upstream_mode: String,
+    pub upstream_host: String,
+    pub upstream_port: u16,
+    pub flow_count: u32,
+    pub revision: f64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct CaptureActionResult {
+    pub ok: bool,
+    pub message: String,
+    pub status: CaptureStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct DetectedUpstreamProxy {
+    pub label: String,
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct CaptureFlowSummary {
+    pub id: f64,
+    pub started_at_ms: f64,
+    pub method: String,
+    pub scheme: String,
+    pub host: String,
+    pub path: String,
+    pub url: String,
+    pub status: u16,
+    pub protocol: String,
+    pub content_type: String,
+    pub req_bytes: f64,
+    pub resp_bytes: f64,
+    pub duration_ms: u32,
+    pub state: String,
+    pub process_pid: Option<u32>,
+    pub process_name: String,
+    pub process_path: String,
+    pub message_count: u32,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct CaptureFacetCount {
+    pub name: String,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct CaptureFlowListResult {
+    pub revision: f64,
+    pub total_count: u32,
+    pub flows: Vec<CaptureFlowSummary>,
+    pub domains: Vec<CaptureFacetCount>,
+    pub processes: Vec<CaptureFacetCount>,
+}
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct CaptureHeaderEntry {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct CaptureBodyView {
+    pub size_bytes: f64,
+    pub truncated: bool,
+    pub is_binary: bool,
+    pub content_encoding: String,
+    pub text: String,
+    pub pretty_json: Option<String>,
+    pub hex_preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct CaptureWsFrame {
+    pub seq: f64,
+    pub direction: String,
+    pub opcode: String,
+    pub fin: bool,
+    pub length: u32,
+    pub timestamp_ms: f64,
+    pub preview: String,
+    pub is_binary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct CaptureSseEvent {
+    pub seq: f64,
+    pub id: Option<String>,
+    pub event: Option<String>,
+    pub data: String,
+    pub timestamp_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct CaptureFlowTiming {
+    pub dns_tcp_ms: u32,
+    pub tls_ms: u32,
+    pub ttfb_ms: u32,
+    pub download_ms: u32,
+    pub total_ms: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct CaptureFlowDetail {
+    pub summary: CaptureFlowSummary,
+    pub request_headers: Vec<CaptureHeaderEntry>,
+    pub response_headers: Vec<CaptureHeaderEntry>,
+    pub request_body: CaptureBodyView,
+    pub response_body: CaptureBodyView,
+    pub ws_frames: Vec<CaptureWsFrame>,
+    pub sse_events: Vec<CaptureSseEvent>,
+    pub timing: CaptureFlowTiming,
+}
+
+static CA_TRUSTED_CACHE: AtomicBool = AtomicBool::new(false);
+static CA_PROBED_ONCE: AtomicBool = AtomicBool::new(false);
+
+fn controller() -> Result<&'static Arc<ProxyController>, String> {
+    static CTRL: OnceLock<Result<Arc<ProxyController>, String>> = OnceLock::new();
+    let res = CTRL.get_or_init(|| {
+        let plat = current_platform();
+        let _ = plat.recover_dirty_system_proxy_if_needed();
+        let ca_dir = plat.app_data_dir().join("certs");
+        let spool_dir = default_spool_dir(&plat.local_cache_dir());
+        ProxyController::new(&ca_dir, spool_dir).map(Arc::new)
+    });
+    match res {
+        Ok(c) => Ok(c),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+fn last_error_slot() -> &'static Mutex<Option<String>> {
+    static ERR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    ERR.get_or_init(|| Mutex::new(None))
+}
+
+fn set_last_error(err: Option<String>) {
+    if let Ok(mut g) = last_error_slot().lock() {
+        *g = err;
+    }
+}
+
+fn get_last_error() -> Option<String> {
+    last_error_slot().lock().ok().and_then(|g| g.clone())
+}
+
+fn probe_ca_trust(force: bool, thumbprint: &str) -> bool {
+    if force || !CA_PROBED_ONCE.swap(true, Ordering::SeqCst) {
+        let trusted = current_platform().is_root_ca_trusted(thumbprint);
+        CA_TRUSTED_CACHE.store(trusted, Ordering::Relaxed);
+        return trusted;
+    }
+    CA_TRUSTED_CACHE.load(Ordering::Relaxed)
+}
+
+fn collect_status(force_ca_probe: bool) -> CaptureStatus {
+    match controller() {
+        Ok(ctrl) => {
+            let cfg = ctrl.config_snapshot();
+            let meta = ctrl.ca().metadata();
+            let ca_trusted = probe_ca_trust(force_ca_probe, &meta.sha1_thumbprint);
+            let list = ctrl.store().list(&FlowQuery {
+                limit: Some(1),
+                ..Default::default()
+            });
+            CaptureStatus {
+                running: ctrl.is_running(),
+                recording: ctrl.store().is_recording(),
+                port: ctrl.active_port(),
+                system_proxy_active: ctrl.is_system_proxy_active(),
+                decrypt_https: cfg.decrypt_https,
+                strip_alt_svc: cfg.strip_alt_svc,
+                ca_trusted,
+                ca_cert_path: meta.cert_cer_path.to_string_lossy().into_owned(),
+                ca_thumbprint: meta.sha1_thumbprint.clone(),
+                upstream_mode: cfg.upstream_mode,
+                upstream_host: cfg.upstream_host,
+                upstream_port: cfg.upstream_port,
+                flow_count: list.total_count as u32,
+                revision: list.revision as f64,
+                last_error: get_last_error(),
+            }
+        }
+        Err(err) => CaptureStatus {
+            running: false,
+            recording: false,
+            port: 9080,
+            system_proxy_active: false,
+            decrypt_https: false,
+            strip_alt_svc: true,
+            ca_trusted: false,
+            ca_cert_path: String::new(),
+            ca_thumbprint: String::new(),
+            upstream_mode: "direct".to_owned(),
+            upstream_host: String::new(),
+            upstream_port: 0,
+            flow_count: 0,
+            revision: 0.0,
+            last_error: Some(err),
+        },
+    }
+}
+
+fn map_summary(s: miowire_proxy::FlowSummary) -> CaptureFlowSummary {
+    CaptureFlowSummary {
+        id: s.id as f64,
+        started_at_ms: s.started_at_ms as f64,
+        method: s.method,
+        scheme: s.scheme,
+        host: s.host,
+        path: s.path,
+        url: s.url,
+        status: s.status,
+        protocol: s.protocol,
+        content_type: s.content_type,
+        req_bytes: s.req_bytes as f64,
+        resp_bytes: s.resp_bytes as f64,
+        duration_ms: s.duration_ms,
+        state: s.state,
+        process_pid: s.process_pid,
+        process_name: s.process_name,
+        process_path: s.process_path,
+        message_count: s.message_count as u32,
+        error: s.error,
+    }
+}
+
+fn map_detail(d: FlowDetail) -> CaptureFlowDetail {
+    CaptureFlowDetail {
+        summary: map_summary(d.summary),
+        request_headers: d
+            .request_headers
+            .into_iter()
+            .map(|h| CaptureHeaderEntry {
+                name: h.name,
+                value: h.value,
+            })
+            .collect(),
+        response_headers: d
+            .response_headers
+            .into_iter()
+            .map(|h| CaptureHeaderEntry {
+                name: h.name,
+                value: h.value,
+            })
+            .collect(),
+        request_body: CaptureBodyView {
+            size_bytes: d.request_body.size_bytes as f64,
+            truncated: d.request_body.truncated,
+            is_binary: d.request_body.is_binary,
+            content_encoding: d.request_body.content_encoding,
+            text: d.request_body.text,
+            pretty_json: d.request_body.pretty_json,
+            hex_preview: d.request_body.hex_preview,
+        },
+        response_body: CaptureBodyView {
+            size_bytes: d.response_body.size_bytes as f64,
+            truncated: d.response_body.truncated,
+            is_binary: d.response_body.is_binary,
+            content_encoding: d.response_body.content_encoding,
+            text: d.response_body.text,
+            pretty_json: d.response_body.pretty_json,
+            hex_preview: d.response_body.hex_preview,
+        },
+        ws_frames: d
+            .ws_frames
+            .into_iter()
+            .map(|f| CaptureWsFrame {
+                seq: f.seq as f64,
+                direction: f.direction,
+                opcode: f.opcode,
+                fin: f.fin,
+                length: f.length as u32,
+                timestamp_ms: f.timestamp_ms as f64,
+                preview: f.preview,
+                is_binary: f.is_binary,
+            })
+            .collect(),
+        sse_events: d
+            .sse_events
+            .into_iter()
+            .map(|e| CaptureSseEvent {
+                seq: e.seq as f64,
+                id: e.id,
+                event: e.event,
+                data: e.data,
+                timestamp_ms: e.timestamp_ms as f64,
+            })
+            .collect(),
+        timing: CaptureFlowTiming {
+            dns_tcp_ms: d.timing.dns_tcp_ms,
+            tls_ms: d.timing.tls_ms,
+            ttfb_ms: d.timing.ttfb_ms,
+            download_ms: d.timing.download_ms,
+            total_ms: d.timing.total_ms,
+        },
+    }
+}
+
+/// Cross-platform MITM capture proxy, CA store, upstream proxy chaining, and flow inspector bridge.
+#[module]
+pub struct CaptureProxy;
+
+#[module]
+impl CaptureProxy {
+    /// Returns live MITM capture proxy status, CA trust state, and flow revision.
+    pub fn get_status() -> CaptureStatus {
+        collect_status(false)
+    }
+
+    /// Re-verifies OS Root CA trust state and returns updated status.
+    pub async fn refresh_status() -> CaptureStatus {
+        blocking(|| collect_status(true))
+            .await
+            .unwrap_or_else(|_| collect_status(false))
+    }
+
+    /// Starts the MITM capture proxy on `config.port` (or updates & restarts if already active).
+    pub async fn start_proxy(config_json: String) -> CaptureActionResult {
+        blocking(move || {
+            let cfg: CaptureConfig = match serde_json::from_str(&config_json) {
+                Ok(c) => c,
+                Err(e) => {
+                    let msg = format!("抓包配置解析失败: {e}");
+                    set_last_error(Some(msg.clone()));
+                    return CaptureActionResult {
+                        ok: false,
+                        message: msg,
+                        status: collect_status(false),
+                    };
+                }
+            };
+            let ctrl = match controller() {
+                Ok(c) => c,
+                Err(e) => {
+                    set_last_error(Some(e.clone()));
+                    return CaptureActionResult {
+                        ok: false,
+                        message: e,
+                        status: collect_status(false),
+                    };
+                }
+            };
+            match ctrl.start(cfg) {
+                Ok(port) => {
+                    set_last_error(None);
+                    let st = collect_status(true);
+                    CaptureActionResult {
+                        ok: true,
+                        message: format!("抓包代理已启动（127.0.0.1:{port}）"),
+                        status: st,
+                    }
+                }
+                Err(e) => {
+                    set_last_error(Some(e.clone()));
+                    CaptureActionResult {
+                        ok: false,
+                        message: e,
+                        status: collect_status(false),
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|e| CaptureActionResult {
+            ok: false,
+            message: format!("启动抓包代理任务失败: {e}"),
+            status: collect_status(false),
+        })
+    }
+
+    /// Stops the MITM capture proxy and restores original system proxy settings if enabled.
+    pub fn stop_proxy() -> CaptureActionResult {
+        match controller() {
+            Ok(ctrl) => match ctrl.stop() {
+                Ok(()) => {
+                    set_last_error(None);
+                    CaptureActionResult {
+                        ok: true,
+                        message: "抓包代理已停止，系统代理已恢复".to_owned(),
+                        status: collect_status(false),
+                    }
+                }
+                Err(e) => {
+                    set_last_error(Some(e.clone()));
+                    CaptureActionResult {
+                        ok: false,
+                        message: e,
+                        status: collect_status(false),
+                    }
+                }
+            },
+            Err(e) => CaptureActionResult {
+                ok: false,
+                message: e,
+                status: collect_status(false),
+            },
+        }
+    }
+
+    /// Updates live capture options (system proxy, HTTPS decrypt, Alt-Svc downgrade, upstream, bypass).
+    pub fn update_config(config_json: String) -> CaptureActionResult {
+        let cfg: CaptureConfig = match serde_json::from_str(&config_json) {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("抓包配置解析失败: {e}");
+                set_last_error(Some(msg.clone()));
+                return CaptureActionResult {
+                    ok: false,
+                    message: msg,
+                    status: collect_status(false),
+                };
+            }
+        };
+        match controller().and_then(|ctrl| ctrl.update_config(cfg)) {
+            Ok(()) => {
+                set_last_error(None);
+                CaptureActionResult {
+                    ok: true,
+                    message: "抓包配置已更新".to_owned(),
+                    status: collect_status(false),
+                }
+            }
+            Err(e) => {
+                set_last_error(Some(e.clone()));
+                CaptureActionResult {
+                    ok: false,
+                    message: e,
+                    status: collect_status(false),
+                }
+            }
+        }
+    }
+
+    /// Pauses or resumes recording captured flows without tearing down the proxy port.
+    pub fn set_recording(recording: bool) -> CaptureStatus {
+        if let Ok(ctrl) = controller() {
+            ctrl.store().set_recording(recording);
+        }
+        collect_status(false)
+    }
+
+    /// Installs the per-machine MioWire Root CA into the current user's trusted store.
+    pub async fn install_ca_cert() -> CaptureActionResult {
+        blocking(|| {
+            let ctrl = match controller() {
+                Ok(c) => c,
+                Err(e) => {
+                    return CaptureActionResult {
+                        ok: false,
+                        message: e,
+                        status: collect_status(false),
+                    };
+                }
+            };
+            let meta = ctrl.ca().metadata();
+            match current_platform().install_root_ca(&meta.cert_cer_path) {
+                Ok(()) => {
+                    set_last_error(None);
+                    let st = collect_status(true);
+                    CaptureActionResult {
+                        ok: true,
+                        message: "MioWire Root CA 已安装到当前用户受信任根证书存储".to_owned(),
+                        status: st,
+                    }
+                }
+                Err(e) => {
+                    set_last_error(Some(e.clone()));
+                    CaptureActionResult {
+                        ok: false,
+                        message: e,
+                        status: collect_status(true),
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|e| CaptureActionResult {
+            ok: false,
+            message: format!("安装 Root CA 失败: {e}"),
+            status: collect_status(false),
+        })
+    }
+
+    /// Removes the MioWire Root CA from the current user's trusted store.
+    pub async fn uninstall_ca_cert() -> CaptureActionResult {
+        blocking(|| {
+            let ctrl = match controller() {
+                Ok(c) => c,
+                Err(e) => {
+                    return CaptureActionResult {
+                        ok: false,
+                        message: e,
+                        status: collect_status(false),
+                    };
+                }
+            };
+            let meta = ctrl.ca().metadata();
+            match current_platform().uninstall_root_ca(&meta.sha1_thumbprint) {
+                Ok(()) => {
+                    set_last_error(None);
+                    let st = collect_status(true);
+                    CaptureActionResult {
+                        ok: true,
+                        message: "MioWire Root CA 已从受信任根证书存储移除".to_owned(),
+                        status: st,
+                    }
+                }
+                Err(e) => {
+                    set_last_error(Some(e.clone()));
+                    CaptureActionResult {
+                        ok: false,
+                        message: e,
+                        status: collect_status(true),
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|e| CaptureActionResult {
+            ok: false,
+            message: format!("卸载 Root CA 失败: {e}"),
+            status: collect_status(false),
+        })
+    }
+
+    /// Probes common local HTTP / SOCKS5 proxy ports (e.g. Clash 7890, v2rayN 10808) for chaining.
+    pub async fn detect_upstream_proxies() -> Vec<DetectedUpstreamProxy> {
+        blocking(|| {
+            let exclude = controller()
+                .ok()
+                .filter(|c| c.is_running())
+                .map(|c| c.active_port());
+            current_platform()
+                .detect_local_upstreams(exclude)
+                .into_iter()
+                .map(|d: DetectedUpstream| DetectedUpstreamProxy {
+                    label: d.label,
+                    protocol: d.protocol,
+                    host: d.host,
+                    port: d.port,
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Lists filtered captured flows (newest first) plus domain and process facet counts.
+    pub fn list_flows(query_json: String) -> CaptureFlowListResult {
+        let q: FlowQuery = serde_json::from_str(&query_json).unwrap_or_default();
+        let Ok(ctrl) = controller() else {
+            return CaptureFlowListResult {
+                revision: 0.0,
+                total_count: 0,
+                flows: Vec::new(),
+                domains: Vec::new(),
+                processes: Vec::new(),
+            };
+        };
+        let res = ctrl.store().list(&q);
+        CaptureFlowListResult {
+            revision: res.revision as f64,
+            total_count: res.total_count as u32,
+            flows: res.flows.into_iter().map(map_summary).collect(),
+            domains: res
+                .domains
+                .into_iter()
+                .map(|f| CaptureFacetCount {
+                    name: f.name,
+                    count: f.count as u32,
+                })
+                .collect(),
+            processes: res
+                .processes
+                .into_iter()
+                .map(|f| CaptureFacetCount {
+                    name: f.name,
+                    count: f.count as u32,
+                })
+                .collect(),
+        }
+    }
+
+    /// Reads full headers, decoded bodies, WebSocket frames, SSE events, and timing for one flow.
+    pub fn get_flow_detail(flow_id: f64) -> Option<CaptureFlowDetail> {
+        let id = if flow_id >= 0.0 { flow_id as u64 } else { return None };
+        controller().ok()?.store().detail(id).map(map_detail)
+    }
+
+    /// Clears all recorded flows and reclaims disk spool files.
+    pub fn clear_flows() -> CaptureStatus {
+        if let Ok(ctrl) = controller() {
+            ctrl.store().clear();
+        }
+        collect_status(false)
+    }
+
+    /// Exports captured flows as HAR 1.2 JSON (pass `""` or `"[]"` to export all flows).
+    pub fn export_har(flow_ids_json: String) -> String {
+        let ids: Option<Vec<u64>> = serde_json::from_str::<Vec<f64>>(&flow_ids_json)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| v.into_iter().filter(|&x| x >= 0.0).map(|x| x as u64).collect());
+        match controller() {
+            Ok(ctrl) => ctrl.store().export_har(ids.as_deref()),
+            Err(_) => r#"{"log":{"version":"1.2","creator":{"name":"MioWire","version":"0.1.0"},"entries":[]}}"#.to_owned(),
+        }
+    }
+
+    /// Generates a cURL command reproducing the captured HTTP/HTTPS request.
+    pub fn export_curl(flow_id: f64) -> Option<String> {
+        let id = if flow_id >= 0.0 { flow_id as u64 } else { return None };
+        controller().ok()?.store().build_curl(id)
+    }
+}

@@ -8,6 +8,7 @@ import {
   UiBadge,
   UiButton,
   UiHelpPopover,
+  UiInput,
   UiNumberInput,
   UiSwitch,
   confirmDestructiveAction,
@@ -59,6 +60,17 @@ import {
   updatePhase,
   updateProgress,
 } from "../store/updaterStore";
+import {
+  captureBusy,
+  captureConfig,
+  captureStatus,
+  detectLocalUpstreamsAction,
+  detectedUpstreams,
+  installCaptureCaAction,
+  refreshCaptureCaStatusAction,
+  uninstallCaptureCaAction,
+  updateCaptureConfigAction,
+} from "../store/captureStore";
 import { ApiHistoryDialog } from "../components/ApiHistoryDialog";
 import { t } from "../i18n";
 import type { SkillTargetStatus } from "miowire-native";
@@ -70,7 +82,7 @@ import type {
   WindowBackdrop,
 } from "../types/miowire";
 
-type SettingsCategory = "general" | "engine" | "ai" | "data";
+type SettingsCategory = "general" | "engine" | "capture" | "ai" | "data";
 
 export function SettingsPage() {
   const prefs = () => preferences();
@@ -142,12 +154,13 @@ export function SettingsPage() {
       <View class="px-3.5 pt-2.5 pb-2 border-b border-black/[0.05] dark:border-white/[0.06] flex-row items-center justify-between gap-3 shrink-0">
         <AppleSegmented<SettingsCategory>
           size="sm"
-          class="w-[476px] max-w-full"
+          class="w-[560px] max-w-full"
           accessibilityLabel="设置分类"
           value={activeSection()}
           options={[
             { value: "general", label: t("settingsTabGeneral") },
             { value: "engine", label: t("settingsTabEngine") },
+            { value: "capture", label: t("settingsTabCapture") },
             { value: "ai", label: t("settingsTabAi") },
             { value: "data", label: t("settingsTabData") },
           ]}
@@ -416,6 +429,197 @@ export function SettingsPage() {
       </AppleCard>
       </View>
       )}
+
+      {/* Section 2b: Capture Proxy, Root CA & Upstream Chaining */}
+      {activeSection() === "capture" && (() => {
+        const st = () => captureStatus();
+        const cfg = () => captureConfig();
+        return (
+          <View class="flex-col gap-3">
+            <AppleCard title={t("captureCaDialogTitle")} icon="shield">
+              <View class="flex-col gap-3">
+                <View class="flex-row items-center justify-between gap-3 flex-wrap">
+                  <View class="flex-col min-w-0 flex-1">
+                    <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+                      {st().caTrusted ? t("captureCaTrustedDesc") : t("captureCaUntrustedDesc")}
+                    </Text>
+                    <Text class="text-[11px] font-mono text-[#5C5C62] dark:text-[#98989D] truncate mt-0.5">
+                      {st().caCertPath || "--"}
+                    </Text>
+                  </View>
+                  <UiBadge
+                    label={st().caTrusted ? t("captureCaTrusted") : t("captureCaUntrusted")}
+                    tone={st().caTrusted ? "success" : "warning"}
+                  />
+                </View>
+
+                <View class="flex-row items-center gap-2 flex-wrap">
+                  <UiButton
+                    size="sm"
+                    variant={st().caTrusted ? "secondary" : "primary"}
+                    icon="shield"
+                    disabled={captureBusy()}
+                    label={t("captureCaInstallBtn")}
+                    onPress={() => void installCaptureCaAction()}
+                  />
+                  {st().caTrusted && (
+                    <UiButton
+                      size="sm"
+                      variant="destructive"
+                      icon="trash"
+                      disabled={captureBusy()}
+                      label={t("captureCaUninstallBtn")}
+                      onPress={() => void uninstallCaptureCaAction()}
+                    />
+                  )}
+                  <UiButton
+                    size="sm"
+                    variant="ghost"
+                    icon="rotateCcw"
+                    label={t("captureCaRecheckBtn")}
+                    onPress={() => void refreshCaptureCaStatusAction()}
+                  />
+                </View>
+              </View>
+            </AppleCard>
+
+            <AppleCard title={t("captureOptionsDialogTitle")} icon="sliders">
+              <View class="flex-col gap-3">
+                <View class="flex-row items-center justify-between gap-3">
+                  <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+                    {t("capturePortLabel")}
+                  </Text>
+                  <UiNumberInput
+                    value={cfg().port}
+                    min={1024}
+                    max={65535}
+                    step={1}
+                    class="w-[120px]"
+                    onChange={(v) => {
+                      if (v !== null) updateCaptureConfigAction({ port: Math.round(v) });
+                    }}
+                  />
+                </View>
+
+                <View class="flex-row items-center justify-between gap-3">
+                  <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+                    {t("captureSysProxySwitch")}
+                  </Text>
+                  <UiSwitch
+                    checked={cfg().systemProxy}
+                    onChange={(v) => updateCaptureConfigAction({ systemProxy: v })}
+                  />
+                </View>
+
+                <View class="flex-row items-center justify-between gap-3">
+                  <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+                    {t("captureDecryptHttpsSwitch")}
+                  </Text>
+                  <UiSwitch
+                    checked={cfg().decryptHttps}
+                    onChange={(v) => updateCaptureConfigAction({ decryptHttps: v })}
+                  />
+                </View>
+
+                <View class="flex-row items-center justify-between gap-3">
+                  <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+                    {t("captureStripAltSvcSwitch")}
+                  </Text>
+                  <UiSwitch
+                    checked={cfg().stripAltSvc}
+                    onChange={(v) => updateCaptureConfigAction({ stripAltSvc: v })}
+                  />
+                </View>
+
+                <View class="h-[1px] bg-black/[0.06] dark:bg-white/[0.08]" />
+
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class="text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+                    {t("captureUpstreamTitle")}
+                  </Text>
+                  <UiButton
+                    size="sm"
+                    variant="secondary"
+                    icon="search"
+                    label={t("captureDetectUpstreamBtn")}
+                    onPress={() => void detectLocalUpstreamsAction()}
+                  />
+                </View>
+
+                <AppleSegmented<"direct" | "http" | "socks5">
+                  size="sm"
+                  class="w-[340px] max-w-full"
+                  value={cfg().upstreamMode}
+                  options={[
+                    { value: "direct", label: t("captureUpstreamDirect") },
+                    { value: "http", label: "HTTP Proxy" },
+                    { value: "socks5", label: "SOCKS5" },
+                  ]}
+                  onChange={(m) => updateCaptureConfigAction({ upstreamMode: m })}
+                />
+
+                {detectedUpstreams().length > 0 && (
+                  <View class="flex-row items-center gap-1.5 flex-wrap">
+                    {detectedUpstreams().map((u) => (
+                      <UiButton
+                        size="sm"
+                        variant="tinted"
+                        label={`${u.label} (:${u.port})`}
+                        onPress={() =>
+                          updateCaptureConfigAction({
+                            upstreamMode: u.protocol === "socks5" ? "socks5" : "http",
+                            upstreamHost: u.host,
+                            upstreamPort: u.port,
+                          })
+                        }
+                      />
+                    ))}
+                  </View>
+                )}
+
+                {cfg().upstreamMode !== "direct" && (
+                  <View class="flex-row items-center gap-2">
+                    <UiInput
+                      class="flex-1"
+                      value={cfg().upstreamHost}
+                      placeholder="127.0.0.1"
+                      code
+                      onChange={(v) => updateCaptureConfigAction({ upstreamHost: v })}
+                    />
+                    <UiNumberInput
+                      value={cfg().upstreamPort}
+                      min={1}
+                      max={65535}
+                      step={1}
+                      class="w-[110px]"
+                      onChange={(v) => {
+                        if (v !== null) updateCaptureConfigAction({ upstreamPort: Math.round(v) });
+                      }}
+                    />
+                  </View>
+                )}
+
+                <View class="flex-col gap-1">
+                  <Text class="text-[12px] text-[#5C5C62] dark:text-[#98989D]">
+                    {t("captureBypassHostsLabel")}
+                  </Text>
+                  <UiInput
+                    value={cfg().bypassHosts.join(", ")}
+                    code
+                    onChange={(v) => {
+                      const items = v
+                        .split(/[\n,]/)
+                        .map((x) => x.trim())
+                        .filter(Boolean);
+                      updateCaptureConfigAction({ bypassHosts: items });
+                    }}
+                  />
+                </View>
+              </View>
+            </AppleCard>
+          </View>
+        );
+      })()}
 
       {/* Section 2: AI Agent Local HTTP API + Multi-Client Thin Skill Installer */}
       {activeSection() === "ai" && (() => {

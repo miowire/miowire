@@ -1,5 +1,6 @@
 import {
   ErrorBoundary,
+  Scroll,
   Text,
   View,
   createAnimatedValue,
@@ -67,6 +68,19 @@ import {
   toggleEngine,
   toggleGlobalBypass,
 } from "../store/miowireStore";
+import {
+  caDialogOpen,
+  captureBusy,
+  captureDomains,
+  captureHostFilter,
+  captureProcessFilter,
+  captureProcesses,
+  captureStatus,
+  captureTotalCount,
+  refreshCaptureCaStatusAction,
+  startCapturePolling,
+  toggleCaptureProxyAction,
+} from "../store/captureStore";
 import { AppsPage } from "../pages/AppsPage";
 import { CapturePage } from "../pages/CapturePage";
 import { ConnectionsPage } from "../pages/ConnectionsPage";
@@ -145,6 +159,7 @@ export function AppShell() {
   const dark = () => isDark();
   const accent = () => useAccentPalette();
   scheduleStartupUpdateCheck();
+  startCapturePolling();
 
   const totalDownBps = () => systemLiveDownBps();
   const totalUpBps = () => systemLiveUpBps();
@@ -358,11 +373,15 @@ export function AppShell() {
                   : "hover:bg-black/[0.035] dark:hover:bg-white/[0.05]"
               }`}
             >
-              <Icon
-                name="layers"
-                size={12}
-                color={appMode() === "capture" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
-              />
+              {captureStatus().running ? (
+                <View class="w-1.5 h-1.5 rounded-full bg-[#34C759] dark:bg-[#30D158] shrink-0" />
+              ) : (
+                <Icon
+                  name="layers"
+                  size={12}
+                  color={appMode() === "capture" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
+                />
+              )}
               <Text
                 class={`text-[12px] truncate ${
                   appMode() === "capture"
@@ -469,13 +488,112 @@ export function AppShell() {
                     {t("captureFlows")}
                   </Text>
                 </View>
+
+                {captureTotalCount() > 0 && (
+                  <View class="px-1.5 py-0.5 rounded-full bg-black/[0.07] dark:bg-white/[0.13]">
+                    <Text
+                      class="text-[10.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                      style={TABULAR_NUMS_STYLE}
+                    >
+                      {captureTotalCount()}
+                    </Text>
+                  </View>
+                )}
               </View>
 
-              <View class="mt-1 px-2.5 py-2 rounded-[9px] bg-black/[0.025] dark:bg-white/[0.035] border border-black/[0.04] dark:border-white/[0.05]">
-                <Text class="text-[11px] leading-[16px] text-[#5C5C62] dark:text-[#98989D]">
-                  {t("captureScopeHint")}
-                </Text>
-              </View>
+              <Scroll class="flex-1 min-h-0" contentClass="flex-col gap-2 pt-1 pb-1">
+                {Boolean(captureHostFilter() || captureProcessFilter()) && (
+                  <View
+                    role="button"
+                    accessible
+                    accessibilityLabel="清除侧栏抓包筛选"
+                    onPress={() => {
+                      captureHostFilter.set("");
+                      captureProcessFilter.set("");
+                    }}
+                    class="px-2.5 py-1 rounded-[7px] bg-[#007AFF]/12 dark:bg-[#0A84FF]/18 flex-row items-center justify-between"
+                  >
+                    <Text class="text-[11px] font-medium text-[#007AFF] dark:text-[#64D2FF] truncate">
+                      {t("captureSidebarAll")}
+                    </Text>
+                    <Icon name="x" size={11} color={dark() ? "#64D2FF" : "#007AFF"} />
+                  </View>
+                )}
+
+                {captureDomains().length > 0 && (
+                  <View class="flex-col gap-0.5">
+                    <Text class="px-2 py-0.5 text-[10.5px] font-semibold text-[#5C5C62] dark:text-[#8E8E93]">
+                      {t("captureSidebarDomains")}
+                    </Text>
+                    {captureDomains()
+                      .slice(0, 12)
+                      .map((dom) => {
+                        const active = () => captureHostFilter() === dom.name;
+                        return (
+                          <View
+                            role="button"
+                            accessible
+                            accessibilityLabel={`筛选域名 ${dom.name}`}
+                            onPress={() => captureHostFilter.set(active() ? "" : dom.name)}
+                            class={`px-2 py-1 rounded-[7px] flex-row items-center justify-between gap-1 ${
+                              active()
+                                ? "bg-black/[0.08] dark:bg-white/[0.13]"
+                                : "hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                            }`}
+                          >
+                            <Text class="text-[11.5px] text-[#1D1D1F] dark:text-[#E5E5EA] truncate flex-1 min-w-0">
+                              {dom.name}
+                            </Text>
+                            <Text class="text-[10px] text-[#5C5C62] dark:text-[#8E8E93] shrink-0" style={TABULAR_NUMS_STYLE}>
+                              {dom.count}
+                            </Text>
+                          </View>
+                        );
+                      })}
+                  </View>
+                )}
+
+                {captureProcesses().length > 0 && (
+                  <View class="flex-col gap-0.5">
+                    <Text class="px-2 py-0.5 text-[10.5px] font-semibold text-[#5C5C62] dark:text-[#8E8E93]">
+                      {t("captureSidebarProcesses")}
+                    </Text>
+                    {captureProcesses()
+                      .slice(0, 12)
+                      .map((proc) => {
+                        const active = () => captureProcessFilter() === proc.name;
+                        return (
+                          <View
+                            role="button"
+                            accessible
+                            accessibilityLabel={`筛选进程 ${proc.name}`}
+                            onPress={() => captureProcessFilter.set(active() ? "" : proc.name)}
+                            class={`px-2 py-1 rounded-[7px] flex-row items-center justify-between gap-1 ${
+                              active()
+                                ? "bg-black/[0.08] dark:bg-white/[0.13]"
+                                : "hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                            }`}
+                          >
+                            <Text class="text-[11.5px] text-[#1D1D1F] dark:text-[#E5E5EA] truncate flex-1 min-w-0">
+                              {proc.name}
+                            </Text>
+                            <Text class="text-[10px] text-[#5C5C62] dark:text-[#8E8E93] shrink-0" style={TABULAR_NUMS_STYLE}>
+                              {proc.count}
+                            </Text>
+                          </View>
+                        );
+                      })}
+                  </View>
+                )}
+
+                {captureDomains().length === 0 && captureProcesses().length === 0 && (
+                  <View class="px-2.5 py-2 rounded-[9px] bg-black/[0.025] dark:bg-white/[0.035] border border-black/[0.04] dark:border-white/[0.05]">
+                    <Text class="text-[11px] leading-[16px] text-[#5C5C62] dark:text-[#98989D]">
+                      {t("captureEmptyDesc")}
+                    </Text>
+                  </View>
+                )}
+              </Scroll>
             </View>
           )}
 
@@ -501,7 +619,41 @@ export function AppShell() {
             </View>
           )}
 
-          <View class={`mt-2 rounded-[12px] p-2.5 ${cardSurfaceClass()} flex-col gap-2 shrink-0`}>
+          {appMode() === "capture" && activeTab() !== "settings" ? (
+            <View class={`mt-2 rounded-[12px] p-2.5 ${cardSurfaceClass()} flex-col gap-2 shrink-0`}>
+              <View class="flex-row items-center justify-between gap-1.5">
+                <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+                  <UiStatusDot tone={captureStatus().running ? "success" : "muted"} />
+                  <Text class="text-[11.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate" style={TABULAR_NUMS_STYLE}>
+                    {captureStatus().running
+                      ? t("captureRunningStatus", { port: captureStatus().port })
+                      : t("captureStoppedStatus")}
+                  </Text>
+                </View>
+              </View>
+
+              <View class="h-[1px] bg-black/[0.05] dark:bg-white/[0.06]" />
+
+              <View class="flex-row items-center justify-between gap-1.5">
+                <Text class="text-[10.5px] text-[#5C5C62] dark:text-[#98989D] truncate">
+                  {captureStatus().systemProxyActive ? t("captureSysProxyOn") : t("captureSysProxyOff")}
+                </Text>
+                <Text class={`text-[10.5px] font-medium truncate ${captureStatus().caTrusted ? "text-[#248A3D] dark:text-[#30D158]" : "text-[#C96400] dark:text-[#FF9F0A]"}`}>
+                  {captureStatus().caTrusted ? t("captureCaTrusted") : t("captureCaUntrusted")}
+                </Text>
+              </View>
+
+              <UiButton
+                size="sm"
+                variant={captureStatus().running ? "secondary" : "primary"}
+                icon={captureStatus().running ? "pause" : "play"}
+                disabled={captureBusy()}
+                label={captureStatus().running ? t("captureStopBtn") : t("captureStartBtn")}
+                onPress={() => void toggleCaptureProxyAction()}
+              />
+            </View>
+          ) : (
+            <View class={`mt-2 rounded-[12px] p-2.5 ${cardSurfaceClass()} flex-col gap-2 shrink-0`}>
             <View class="flex-row items-center justify-between gap-1.5">
               <Text
                 class="text-[11px] font-semibold text-[#248A3D] dark:text-[#30D158] truncate"
@@ -617,6 +769,7 @@ export function AppShell() {
               </UiMenu>
             </View>
           </View>
+          )}
 
           {/* Bottom-Left Persistent Global Settings Row (Option A) */}
           <View
@@ -692,46 +845,87 @@ export function AppShell() {
             </Text>
           </View>
 
-          {/* Right Slot: WinDivert Driver Pill (Safely Left of Window Caption Controls) */}
+          {/* Right Slot: Active Mode Status Pill (Safely Left of Window Caption Controls) */}
           <View class="flex-1 min-w-0 flex-row items-center justify-end">
             <View desktop={{ windowDrag: false }}>
-              <View
-                role="button"
-                accessible
-                accessibilityLabel="驱动与特权状态"
-                onPress={openEngineSettings}
-                class={`flex-row items-center gap-1.5 px-2.5 py-1 rounded-full transition-colors duration-150 ${
-                  driverStatus().active || helperInstalled()
-                    ? pillSurfaceCls()
-                    : "bg-[#FF9500]/14 hover:bg-[#FF9500]/22 border border-[#FF9500]/30"
-                }`}
-              >
+              {appMode() === "capture" && activeTab() !== "settings" ? (
                 <View
-                  class={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                    !engineRunning()
-                      ? "bg-[#AEAEB2]"
-                      : driverStatus().active || helperInstalled()
-                        ? "bg-[#34C759] dark:bg-[#30D158]"
-                        : "bg-[#FF9500]"
+                  role="button"
+                  accessible
+                  accessibilityLabel="抓包与证书状态"
+                  onPress={() => {
+                    void refreshCaptureCaStatusAction();
+                    caDialogOpen.set(true);
+                  }}
+                  class={`flex-row items-center gap-1.5 px-2.5 py-1 rounded-full transition-colors duration-150 ${
+                    captureStatus().caTrusted
+                      ? pillSurfaceCls()
+                      : "bg-[#FF9500]/14 hover:bg-[#FF9500]/22 border border-[#FF9500]/30"
                   }`}
-                />
-                <Text
-                  class={`text-[11.5px] font-medium truncate ${
-                    driverStatus().active || helperInstalled()
-                      ? "text-[#515156] dark:text-[#98989D]"
-                      : "text-[#C96400] dark:text-[#FF9F0A]"
-                  }`}
-                  style={TABULAR_NUMS_STYLE}
                 >
-                  {driverStatus().active
-                    ? t("driverActiveBadge")
-                    : helperInstalled()
-                      ? t("driverHelperReady")
-                      : driverStatus().isElevated
-                        ? t("driverMonitorOnly")
-                        : t("driverNonAdminMonitor")}
-                </Text>
-              </View>
+                  <View
+                    class={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      captureStatus().running
+                        ? "bg-[#34C759] dark:bg-[#30D158]"
+                        : captureStatus().caTrusted
+                          ? "bg-[#AEAEB2]"
+                          : "bg-[#FF9500]"
+                    }`}
+                  />
+                  <Text
+                    class={`text-[11.5px] font-medium truncate ${
+                      captureStatus().caTrusted
+                        ? "text-[#515156] dark:text-[#98989D]"
+                        : "text-[#C96400] dark:text-[#FF9F0A]"
+                    }`}
+                    style={TABULAR_NUMS_STYLE}
+                  >
+                    {captureStatus().running
+                      ? `MITM :${captureStatus().port}`
+                      : captureStatus().caTrusted
+                        ? t("captureCaTrusted")
+                        : t("captureCaUntrusted")}
+                  </Text>
+                </View>
+              ) : (
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel="驱动与特权状态"
+                  onPress={openEngineSettings}
+                  class={`flex-row items-center gap-1.5 px-2.5 py-1 rounded-full transition-colors duration-150 ${
+                    driverStatus().active || helperInstalled()
+                      ? pillSurfaceCls()
+                      : "bg-[#FF9500]/14 hover:bg-[#FF9500]/22 border border-[#FF9500]/30"
+                  }`}
+                >
+                  <View
+                    class={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      !engineRunning()
+                        ? "bg-[#AEAEB2]"
+                        : driverStatus().active || helperInstalled()
+                          ? "bg-[#34C759] dark:bg-[#30D158]"
+                          : "bg-[#FF9500]"
+                    }`}
+                  />
+                  <Text
+                    class={`text-[11.5px] font-medium truncate ${
+                      driverStatus().active || helperInstalled()
+                        ? "text-[#515156] dark:text-[#98989D]"
+                        : "text-[#C96400] dark:text-[#FF9F0A]"
+                    }`}
+                    style={TABULAR_NUMS_STYLE}
+                  >
+                    {driverStatus().active
+                      ? t("driverActiveBadge")
+                      : helperInstalled()
+                        ? t("driverHelperReady")
+                        : driverStatus().isElevated
+                          ? t("driverMonitorOnly")
+                          : t("driverNonAdminMonitor")}
+                  </Text>
+                </View>
+              )}
             </View>
           </View>
         </View>

@@ -1,5 +1,5 @@
 import { Storage, batch, computed, effect, setColorScheme, signal } from "nsh";
-import { SystemProbe, TrafficEngine, type DriverStatus, type RawProcessNode } from "miowire-native";
+import { CaptureProxy, SystemProbe, TrafficEngine, type DriverStatus, type RawProcessNode } from "miowire-native";
 import type {
   AppMode,
   AppPreferences,
@@ -160,7 +160,7 @@ export const nowTickMs = signal<number>(Date.now());
 export const searchQuery = signal<string>("");
 export const connectionsPaused = signal<boolean>(false);
 export const helperInstalled = signal<boolean>(false);
-export const settingsActiveSection = signal<"general" | "engine" | "ai" | "data">("general");
+export const settingsActiveSection = signal<"general" | "engine" | "capture" | "ai" | "data">("general");
 export const driverBusy = signal<boolean>(false);
 
 const DEFAULT_DRIVER_STATUS: DriverStatus = {
@@ -376,6 +376,7 @@ export const selectedRuleId = signal<string | null>(null);
 export const inspectedConnectionId = signal<string | null>(null);
 
 export interface NavBackEntry {
+  mode?: AppMode;
   tab: NavTab;
   pipeId: string | null;
   appId: string | null;
@@ -839,6 +840,9 @@ export function popNavBack(): void {
     const prev = stack[stack.length - 1];
     navBackStack.set(stack.slice(0, -1));
     inspectedConnectionId.set(null);
+    if (prev.mode) {
+      appMode.set(prev.mode);
+    }
     activeTab.set(prev.tab);
     selectedPipeId.set(prev.pipeId);
     selectedAppId.set(prev.appId);
@@ -1477,6 +1481,11 @@ export async function shutdownCleanup(): Promise<void> {
   }
   try {
     TrafficEngine.stopEngine();
+  } catch {
+    // Ignore
+  }
+  try {
+    CaptureProxy.stopProxy();
   } catch {
     // Ignore
   }

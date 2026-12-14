@@ -1,5 +1,5 @@
 import { expect, open, test } from "nsh/test";
-import { AgentApi, SystemProbe, TrafficEngine } from "miowire-native";
+import { AgentApi, CaptureProxy, SystemProbe, TrafficEngine } from "miowire-native";
 
 test("MioWire preserves scroll position on edits and supports bandwidth toggle + numeric presets", async () => {
   const app = await open("./App.tsx", {
@@ -453,12 +453,44 @@ test("MioWire preserves scroll position on edits and supports bandwidth toggle +
   await app.press("label:连接");
   await app.waitFor("按应用汇总");
 
-  // Verify 2-mode shell switcher (Shaping <-> Capture) + bottom-left persistent Settings
+  // Verify 2-mode shell switcher (Shaping <-> Capture) + CapturePage workbench + Settings Capture tab
   await app.press("label:抓包模式");
-  await app.waitFor("网络抓包工作台");
-  await app.waitFor("抓包引擎即将接入");
+  await app.waitFor("抓包引擎就绪");
+  await app.waitFor("开启抓包 >> nth=0");
+  await app.press("label:CA 证书管理");
+  await app.waitFor("MioWire Root CA 证书向导");
+  await app.press("label:关闭对话框");
+
+  await app.press("label:抓包代理与上游设置");
+  await app.waitFor("抓包代理与二级上游配置");
+  await app.waitFor("扫描本机代理端口");
+  await app.press("label:关闭对话框");
+
+  if (typeof CaptureProxy !== "undefined") {
+    try {
+      const capStart = await CaptureProxy.startProxy(
+        JSON.stringify({
+          port: 0,
+          systemProxy: false,
+          decryptHttps: true,
+          stripAltSvc: true,
+          upstreamMode: "direct",
+        }),
+      );
+      expect(capStart.ok).toBe(true);
+      expect(capStart.status.running).toBe(true);
+      expect(capStart.status.port).toBeGreaterThan(0);
+    } finally {
+      CaptureProxy.stopProxy();
+    }
+  }
+
   await app.press("label:设置");
-  await app.waitFor("通用与外观");
+  await app.waitFor("抓包与证书");
+  await app.press("抓包与证书");
+  await app.waitFor("MioWire Root CA 证书向导");
+  await app.press("通用与外观");
+
   await app.press("label:流控模式");
   await app.waitFor("按应用汇总");
 }, 90_000);
