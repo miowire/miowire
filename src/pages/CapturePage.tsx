@@ -12,6 +12,7 @@ import {
   UiButton,
   UiDialog,
   UiEmpty,
+  UiHelpPopover,
   UiInput,
   UiMenu,
   UiMenuItem,
@@ -21,6 +22,8 @@ import {
   UiSplitPaneGroup,
   UiStatusDot,
   UiSwitch,
+  UiToolbarIconButton,
+  UiTooltip,
   UiTree,
   type DataTableCell,
   type DataTableColumn,
@@ -55,6 +58,7 @@ import {
   captureViewMode,
   clearCaptureFlowsAction,
   copyCaptureCurlAction,
+  deleteCaptureFlowAction,
   detectLocalUpstreamsAction,
   detectedUpstreams,
   exportCaptureHarAction,
@@ -83,7 +87,7 @@ import {
   type CaptureInspectorMode,
   type CaptureViewMode,
 } from "../store/captureStore";
-import { pushToast } from "../store/miowireStore";
+import { driverStatus, pushToast } from "../store/miowireStore";
 import { t } from "../i18n";
 
 type InspectorTab = "overview" | "request" | "response" | "messages" | "timing";
@@ -128,10 +132,19 @@ function shortContentType(ct: string): string {
 }
 
 function statusTone(status: number, state: string): "success" | "warning" | "destructive" | "neutral" {
-  if (state === "error" || status >= 500) return "destructive";
+  if (state === "error" || status >= 400) return "destructive";
   if (status >= 300) return "warning";
   if (status >= 200 && status < 300) return "success";
   return "neutral";
+}
+
+function statusTextColor(status: number, state: string, dark: boolean): string {
+  if (state === "error" || status >= 500 || status >= 400) {
+    return dark ? "#FF6961" : "#C92A22";
+  }
+  if (status >= 300) return dark ? "#FF9F0A" : "#C96400";
+  if (status >= 200 && status < 300) return dark ? "#30D158" : "#248A3D";
+  return dark ? "#98989D" : "#5C5C62";
 }
 
 function protocolTone(proto: string): "primary" | "success" | "warning" | "neutral" {
@@ -240,29 +253,9 @@ function aggregateSseText(detail: CaptureFlowDetail): string {
 function KeyValueTablePane(props: {
   entries: CaptureHeaderEntry[];
   emptyLabel: string;
-  copyLabel?: string;
 }) {
   return (
     <View class="flex-1 min-h-0 flex-col">
-      <View class="px-2.5 py-1.5 border-b border-black/[0.05] dark:border-white/[0.06] flex-row items-center justify-between gap-2 shrink-0">
-        <Text class="text-[11px] font-medium text-[#5C5C62] dark:text-[#98989D]" style={TABULAR_NUMS_STYLE}>
-          {t("captureKvCount", { count: props.entries.length })}
-        </Text>
-        {props.entries.length > 0 && (
-          <UiButton
-            size="sm"
-            variant="ghost"
-            icon="copy"
-            label={props.copyLabel ?? t("captureCopyBtn")}
-            onPress={async () => {
-              const txt = props.entries.map((h) => `${h.name}: ${h.value}`).join("\n");
-              await Clipboard.writeText(txt);
-              pushToast({ title: t("captureCopiedHeaders"), tone: "info" });
-            }}
-          />
-        )}
-      </View>
-
       {props.entries.length === 0 ? (
         <View class="flex-1 items-center justify-center p-4">
           <Text class="text-[11.5px] text-[#8E8E93]">{props.emptyLabel}</Text>
@@ -271,7 +264,7 @@ function KeyValueTablePane(props: {
         <Scroll class="flex-1 min-h-0" contentClass="flex-col">
           {props.entries.map((item, idx) => (
             <View
-              class={`px-2.5 py-1.5 flex-row items-start gap-2.5 border-b border-black/[0.035] dark:border-white/[0.045] ${
+              class={`px-2.5 py-1 flex-row items-start gap-2.5 border-b border-black/[0.035] dark:border-white/[0.045] ${
                 idx % 2 === 1 ? "bg-black/[0.015] dark:bg-white/[0.02]" : ""
               }`}
             >
@@ -315,12 +308,12 @@ function PayloadCodePane(props: {
     );
 
   return (
-    <View class="flex-1 min-h-0 flex-col gap-1.5 p-2">
-      <View class="flex-row items-center justify-between gap-1.5 flex-wrap shrink-0">
-        <View class="flex-row items-center gap-1.5">
+    <View class="flex-1 min-h-0 flex-col">
+      <View class="h-[30px] px-2 border-b border-black/[0.05] dark:border-white/[0.06] flex-row items-center justify-between gap-1.5 shrink-0">
+        <View class="flex-row items-center gap-1.5 shrink-0">
           <AppleSegmented<BodyViewMode>
             size="sm"
-            class="w-[164px]"
+            class="w-[172px]"
             value={mode()}
             options={[
               { value: "pretty", label: "Pretty" },
@@ -336,16 +329,18 @@ function PayloadCodePane(props: {
           {props.body.truncated && <UiBadge label="Truncated" tone="warning" />}
         </View>
 
-        <View class="flex-row items-center gap-1">
+        <View class="flex-row items-center gap-1 min-w-0">
           <UiInput
-            class="w-[116px] h-[28px]"
+            compact
+            clearable
+            class="w-[118px]"
             icon="search"
             value={findQuery()}
             placeholder={props.findPlaceholder ?? t("captureBodySearchPlaceholder")}
             onChange={(v) => findQuery.set(v)}
           />
           {Boolean(findQuery().trim()) && (
-            <View class="flex-row items-center gap-0.5 px-1.5 h-[28px] rounded-[7px] bg-black/[0.04] dark:bg-white/[0.07]">
+            <View class="flex-row items-center gap-0.5 px-1.5 h-[24px] rounded-[6px] bg-black/[0.04] dark:bg-white/[0.07]">
               <Text class="text-[10.5px] font-medium text-[#5C5C62] dark:text-[#AEAEB2]" style={TABULAR_NUMS_STYLE}>
                 {searchResult().count > 0 && searchResult().current !== null && searchResult().current !== undefined
                   ? `${searchResult().current! + 1}/${searchResult().count}`
@@ -355,6 +350,7 @@ function PayloadCodePane(props: {
                 role="button"
                 accessible
                 accessibilityLabel="上一个匹配"
+                tooltip={<UiTooltip text="上一个匹配" placement="bottom" />}
                 onPress={() => editorRef?.run("findPrevious")}
                 class="p-0.5 rounded-[5px] hover:bg-black/[0.06] dark:hover:bg-white/[0.10]"
               >
@@ -364,6 +360,7 @@ function PayloadCodePane(props: {
                 role="button"
                 accessible
                 accessibilityLabel="下一个匹配"
+                tooltip={<UiTooltip text="下一个匹配" placement="bottom" />}
                 onPress={() => editorRef?.run("findNext")}
                 class="p-0.5 rounded-[5px] hover:bg-black/[0.06] dark:hover:bg-white/[0.10]"
               >
@@ -371,19 +368,18 @@ function PayloadCodePane(props: {
               </View>
             </View>
           )}
-          <UiButton
-            size="sm"
-            variant={wrap() ? "tinted" : "ghost"}
+          <UiToolbarIconButton
             icon="wrapText"
+            active={wrap()}
             accessibilityLabel={t("captureWrapToggle")}
+            tooltip={wrap() ? "关闭自动换行" : "开启自动换行"}
             onPress={() => wrap.update((w) => !w)}
           />
           {props.body.sizeBytes > 0 && (
-            <UiButton
-              size="sm"
-              variant="ghost"
+            <UiToolbarIconButton
               icon="copy"
               accessibilityLabel={t("captureCopyBtn")}
+              tooltip="复制正文"
               onPress={async () => {
                 await Clipboard.writeText(displayBody());
                 pushToast({ title: t("captureCopiedBody"), tone: "info" });
@@ -402,6 +398,7 @@ function PayloadCodePane(props: {
         readOnly
         softWrap={wrap()}
         folding={mode() !== "hex"}
+        class="flex-1 min-h-0 rounded-none border-0 bg-transparent text-[#1D1D1F] dark:text-[#E5E5EA] overflow-hidden"
         search={findQuery().trim() ? { query: findQuery().trim() } : null}
         onSearchChange={({ result }) => searchResult.set(result)}
         accessibilityLabel="抓包正文代码视图"
@@ -483,9 +480,22 @@ function RequestSubPane(props: { detail: CaptureFlowDetail }) {
     return cur;
   };
 
+  const activeKvEntries = (): CaptureHeaderEntry[] => {
+    switch (effectiveTab()) {
+      case "params":
+        return d().queryParams;
+      case "cookies":
+        return d().requestCookies;
+      case "headers":
+        return d().requestHeaders;
+      default:
+        return [];
+    }
+  };
+
   return (
     <View class="flex-1 min-h-0 flex-col bg-transparent overflow-hidden">
-      <View class="px-2.5 py-1.5 border-b border-black/[0.05] dark:border-white/[0.06] bg-black/[0.02] dark:bg-white/[0.025] flex-row items-center justify-between gap-2 shrink-0">
+      <View class="h-[30px] px-2.5 border-b border-black/[0.05] dark:border-white/[0.06] bg-black/[0.02] dark:bg-white/[0.025] flex-row items-center justify-between gap-2 shrink-0">
         <View class="flex-row items-center gap-1.5">
           <Text class="text-[11px] font-bold uppercase tracking-[0.04em] text-[#515156] dark:text-[#AEAEB2]">
             {t("captureTabRequest")}
@@ -494,7 +504,7 @@ function RequestSubPane(props: { detail: CaptureFlowDetail }) {
             ↑ {formatBytesCompact(d().summary.reqBytes)}
           </Text>
         </View>
-        <View class="flex-row items-center gap-1">
+        <View class="flex-row items-center gap-0.5">
           {([
             ["params", `${t("captureTabParams")}(${d().queryParams.length})`],
             ["headers", `${t("captureTabHeaders")}(${d().requestHeaders.length})`],
@@ -504,13 +514,27 @@ function RequestSubPane(props: { detail: CaptureFlowDetail }) {
             const selected = () => effectiveTab() === id;
             return (
               <UiButton
-                size="sm"
+                size="xs"
                 variant={selected() ? "tinted" : "ghost"}
                 label={label}
                 onPress={() => active.set(id)}
               />
             );
           })}
+          {effectiveTab() !== "body" && activeKvEntries().length > 0 && (
+            <UiToolbarIconButton
+              icon="copy"
+              accessibilityLabel="复制请求表格"
+              tooltip="复制当前表格"
+              onPress={async () => {
+                const txt = activeKvEntries()
+                  .map((h) => `${h.name}: ${h.value}`)
+                  .join("\n");
+                await Clipboard.writeText(txt);
+                pushToast({ title: t("captureCopiedHeaders"), tone: "info" });
+              }}
+            />
+          )}
         </View>
       </View>
 
@@ -552,9 +576,15 @@ function ResponseSubPane(props: { detail: CaptureFlowDetail }) {
     return items;
   };
 
+  const activeKvEntries = (): CaptureHeaderEntry[] => {
+    if (effectiveTab() === "headers") return d().responseHeaders;
+    if (effectiveTab() === "cookies") return d().responseCookies;
+    return [];
+  };
+
   return (
     <View class="flex-1 min-h-0 flex-col bg-transparent overflow-hidden">
-      <View class="px-2.5 py-1.5 border-b border-black/[0.05] dark:border-white/[0.06] bg-black/[0.02] dark:bg-white/[0.025] flex-row items-center justify-between gap-2 shrink-0">
+      <View class="h-[30px] px-2.5 border-b border-black/[0.05] dark:border-white/[0.06] bg-black/[0.02] dark:bg-white/[0.025] flex-row items-center justify-between gap-2 shrink-0">
         <View class="flex-row items-center gap-1.5">
           <Text class="text-[11px] font-bold uppercase tracking-[0.04em] text-[#515156] dark:text-[#AEAEB2]">
             {t("captureTabResponse")}
@@ -567,18 +597,33 @@ function ResponseSubPane(props: { detail: CaptureFlowDetail }) {
             ↓ {formatBytesCompact(d().summary.respBytes)} · {d().summary.durationMs}ms
           </Text>
         </View>
-        <View class="flex-row items-center gap-1">
+        <View class="flex-row items-center gap-0.5">
           {tabItems().map(([id, label]) => {
             const selected = () => effectiveTab() === id;
             return (
               <UiButton
-                size="sm"
+                size="xs"
                 variant={selected() ? "tinted" : "ghost"}
                 label={label}
                 onPress={() => active.set(id)}
               />
             );
           })}
+          {(effectiveTab() === "headers" || effectiveTab() === "cookies") &&
+            activeKvEntries().length > 0 && (
+              <UiToolbarIconButton
+                icon="copy"
+                accessibilityLabel="复制响应表格"
+                tooltip="复制当前表格"
+                onPress={async () => {
+                  const txt = activeKvEntries()
+                    .map((h) => `${h.name}: ${h.value}`)
+                    .join("\n");
+                  await Clipboard.writeText(txt);
+                  pushToast({ title: t("captureCopiedHeaders"), tone: "info" });
+                }}
+              />
+            )}
         </View>
       </View>
 
@@ -796,9 +841,9 @@ function FlowInspectorPane(props: { detail: CaptureFlowDetail }) {
 
   return (
     <View class={`flex-1 min-w-0 min-h-0 rounded-[12px] ${cardSurfaceClass()} flex-col overflow-hidden`}>
-      {/* Compact Inspector Header + Action Strip */}
+      {/* Compact 2-Row Inspector Header */}
       <View class="px-3 py-2 border-b border-black/[0.06] dark:border-white/[0.07] flex-col gap-1.5 shrink-0">
-        {/* Row 1: Badges + Action Buttons (single line, no overlap) */}
+        {/* Row 1: Badges + Process chip + Icon-Only Action Strip */}
         <View class="flex-row items-center justify-between gap-2">
           <View class="flex-row items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
             <UiBadge label={`#${s().id}`} tone="neutral" />
@@ -810,31 +855,52 @@ function FlowInspectorPane(props: { detail: CaptureFlowDetail }) {
               tone={statusTone(s().status, s().state)}
             />
             <UiBadge label={s().protocol} tone={protocolTone(s().protocol)} />
+            {Boolean(s().processName) && (
+              <Text class="text-[11px] text-[#5C5C62] dark:text-[#8E8E93] truncate ml-0.5">
+                {s().processName}
+              </Text>
+            )}
           </View>
 
-          <View class="flex-row items-center gap-1 shrink-0">
-            <UiButton
-              size="sm"
-              variant="primary"
+          <View class="flex-row items-center gap-0.5 shrink-0">
+            <UiToolbarIconButton
+              testID="capture-inspector-repeat"
               icon="rotateCcw"
+              tone="accent"
               disabled={replayBusy()}
-              label={t("captureActionRepeat")}
+              accessibilityLabel={t("captureActionRepeat")}
+              tooltip={t("captureActionRepeat")}
               onPress={() => void repeatFlowAction(s().id)}
             />
-            <UiButton
-              size="sm"
-              variant="secondary"
+            <UiToolbarIconButton
+              testID="capture-inspector-edit"
               icon="edit"
-              label={t("captureActionEditShort")}
               accessibilityLabel={t("captureActionEditRepeat")}
+              tooltip={t("captureActionEditRepeat")}
               onPress={() => openEditRepeatDialog(d())}
             />
-            <UiButton
-              size="sm"
-              variant="ghost"
+            <UiToolbarIconButton
+              testID="capture-inspector-curl"
               icon="copy"
-              label="cURL"
+              accessibilityLabel={t("captureActionCopyCurl")}
+              tooltip={t("captureActionCopyCurl")}
               onPress={() => void copyCaptureCurlAction(s().id)}
+            />
+            <UiToolbarIconButton
+              testID="capture-inspector-mode"
+              icon="layers"
+              active={captureInspectorMode() === "tabs"}
+              accessibilityLabel="切换双栏与标签页视图"
+              tooltip={
+                captureInspectorMode() === "split"
+                  ? "当前双栏对比（点击切换单标签页）"
+                  : "当前单标签页（点击切换双栏对比）"
+              }
+              onPress={() =>
+                updateCaptureUiPrefs({
+                  inspectorMode: captureInspectorMode() === "split" ? "tabs" : "split",
+                })
+              }
             />
             <UiMenu
               align="end"
@@ -843,7 +909,8 @@ function FlowInspectorPane(props: { detail: CaptureFlowDetail }) {
                   role="button"
                   accessible
                   accessibilityLabel="更多抓包操作"
-                  class="h-[26px] w-[26px] rounded-[7px] items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.09]"
+                  tooltip={<UiTooltip text="更多抓包操作" placement="bottom" />}
+                  class="h-[28px] w-[28px] rounded-[7px] items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.09]"
                 >
                   <Icon name="moreHorizontal" size={14} color={dark() ? "#AEAEB2" : "#515156"} />
                 </View>
@@ -881,78 +948,58 @@ function FlowInspectorPane(props: { detail: CaptureFlowDetail }) {
               )}
             </UiMenu>
 
+            <UiToolbarIconButton
+              icon="x"
+              accessibilityLabel="关闭详情"
+              tooltip="关闭详情面板"
+              onPress={() => selectCaptureFlowAction(null)}
+            />
+          </View>
+        </View>
+
+        {/* Row 2: Full-width URL Bar + Inline Split Sub-View Switcher */}
+        <View class="flex-row items-center gap-1.5 min-w-0">
+          <View class="flex-1 min-w-0 flex-row items-center gap-1.5 px-2 h-[26px] rounded-[7px] bg-black/[0.03] dark:bg-white/[0.045]">
+            <Text class="text-[11.5px] font-mono text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
+              {s().url}
+            </Text>
             <View
               role="button"
               accessible
-              accessibilityLabel="关闭详情"
-              onPress={() => selectCaptureFlowAction(null)}
-              class="p-1 rounded-[7px] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
+              accessibilityLabel={t("captureActionCopyUrl")}
+              tooltip={<UiTooltip text={t("captureActionCopyUrl")} placement="bottom" />}
+              onPress={async () => {
+                await Clipboard.writeText(s().url);
+                pushToast({ title: t("captureActionCopyUrl"), description: s().url, tone: "info" });
+              }}
+              class="p-0.5 rounded-[5px] hover:bg-black/[0.06] dark:hover:bg-white/[0.10] shrink-0"
             >
-              <Icon name="x" size={13} color={dark() ? "#98989D" : "#5C5C62"} />
+              <Icon name="copy" size={11.5} color={dark() ? "#98989D" : "#5C5C62"} />
             </View>
           </View>
-        </View>
 
-        {/* Row 2: Full-width URL Bar + quick copy */}
-        <View class="flex-row items-center gap-1.5 px-2 py-1 rounded-[7px] bg-black/[0.03] dark:bg-white/[0.045]">
-          <Text class="text-[11.5px] font-mono text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
-            {s().url}
-          </Text>
-          <View
-            role="button"
-            accessible
-            accessibilityLabel={t("captureActionCopyUrl")}
-            onPress={async () => {
-              await Clipboard.writeText(s().url);
-              pushToast({ title: t("captureActionCopyUrl"), description: s().url, tone: "info" });
-            }}
-            class="p-0.5 rounded-[5px] hover:bg-black/[0.06] dark:hover:bg-white/[0.10] shrink-0"
-          >
-            <Icon name="copy" size={11.5} color={dark() ? "#98989D" : "#5C5C62"} />
-          </View>
-        </View>
-
-        {/* Row 3: Mode toggles & source process chip */}
-        <View class="flex-row items-center justify-between gap-2">
-          <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
-            {captureInspectorMode() === "split" && (
-              <AppleSegmented<SplitMetaTab>
-                size="sm"
-                class={hasMessages() ? "w-[238px]" : "w-[172px]"}
-                value={
-                  splitSubView() === "messages" && !hasMessages() ? "io" : splitSubView()
-                }
-                options={
-                  hasMessages()
-                    ? [
-                        { value: "io", label: t("captureInspectorSplitReqResp") },
-                        { value: "overview", label: t("captureInspectorOverviewTiming") },
-                        { value: "messages", label: `WS/SSE (${d().wsFrames.length + d().sseEvents.length})` },
-                      ]
-                    : [
-                        { value: "io", label: t("captureInspectorSplitReqResp") },
-                        { value: "overview", label: t("captureInspectorOverviewTiming") },
-                      ]
-                }
-                onChange={(v) => splitSubView.set(v)}
-              />
-            )}
-            {Boolean(s().processName) && (
-              <Text class="text-[11px] text-[#5C5C62] dark:text-[#8E8E93] truncate">
-                {s().processName}
-              </Text>
-            )}
-          </View>
-          <AppleSegmented<CaptureInspectorMode>
-            size="sm"
-            class="w-[92px] shrink-0"
-            value={captureInspectorMode()}
-            options={[
-              { value: "split", label: t("captureInspectorSplit") },
-              { value: "tabs", label: t("captureInspectorTabs") },
-            ]}
-            onChange={(m) => updateCaptureUiPrefs({ inspectorMode: m })}
-          />
+          {captureInspectorMode() === "split" && (
+            <AppleSegmented<SplitMetaTab>
+              size="sm"
+              class={hasMessages() ? "w-[224px] shrink-0" : "w-[168px] shrink-0"}
+              value={
+                splitSubView() === "messages" && !hasMessages() ? "io" : splitSubView()
+              }
+              options={
+                hasMessages()
+                  ? [
+                      { value: "io", label: t("captureInspectorSplitReqResp") },
+                      { value: "overview", label: t("captureInspectorOverviewTiming") },
+                      { value: "messages", label: `WS/SSE (${d().wsFrames.length + d().sseEvents.length})` },
+                    ]
+                  : [
+                      { value: "io", label: t("captureInspectorSplitReqResp") },
+                      { value: "overview", label: t("captureInspectorOverviewTiming") },
+                    ]
+              }
+              onChange={(v) => splitSubView.set(v)}
+            />
+          )}
         </View>
       </View>
 
@@ -1158,26 +1205,32 @@ function CaCertDialog() {
       widthClass="w-[500px] max-w-[94%]"
     >
       <View class="flex-col gap-3">
-        <View class="flex-row items-center justify-between gap-2 p-2.5 rounded-[10px] bg-black/[0.03] dark:bg-white/[0.05]">
-          <View class="flex-row items-center gap-2 min-w-0 flex-1">
-            <UiStatusDot tone={st().caTrusted ? "success" : "warning"} />
-            <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+        <View class="flex-row items-start justify-between gap-2.5 p-2.5 rounded-[10px] bg-black/[0.03] dark:bg-white/[0.05]">
+          <View class="flex-row items-start gap-2 min-w-0 flex-1">
+            <View class="mt-1 shrink-0">
+              <UiStatusDot tone={st().caTrusted ? "success" : "warning"} />
+            </View>
+            <Text class="flex-1 min-w-0 text-[12.5px] leading-[18px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
               {st().caTrusted ? t("captureCaTrustedDesc") : t("captureCaUntrustedDesc")}
             </Text>
           </View>
-          <UiBadge
-            label={st().caTrusted ? t("captureCaTrusted") : t("captureCaUntrusted")}
-            tone={st().caTrusted ? "success" : "warning"}
-          />
+          <View class="shrink-0">
+            <UiBadge
+              label={st().caTrusted ? t("captureCaTrusted") : t("captureCaUntrusted")}
+              tone={st().caTrusted ? "success" : "warning"}
+            />
+          </View>
         </View>
 
         <View class="flex-col gap-1">
           <Text class="text-[11.5px] font-medium text-[#5C5C62] dark:text-[#98989D]">
             {t("captureCaCertPath")}
           </Text>
-          <Text class="text-[11.5px] font-mono text-[#1D1D1F] dark:text-[#E5E5EA] p-2 rounded-[8px] bg-black/[0.03] dark:bg-white/[0.05]">
-            {st().caCertPath || "--"}
-          </Text>
+          <View class="px-2.5 py-2 rounded-[8px] bg-black/[0.03] dark:bg-white/[0.05] w-full">
+            <Text class="text-[11.5px] font-mono leading-[16px] text-[#1D1D1F] dark:text-[#E5E5EA]">
+              {st().caCertPath || "--"}
+            </Text>
+          </View>
           {Boolean(st().caThumbprint) && (
             <Text class="text-[10.5px] font-mono text-[#5C5C62] dark:text-[#8E8E93]">
               SHA-1: {st().caThumbprint}
@@ -1291,6 +1344,26 @@ function UpstreamProxyDialog() {
             checked={cfg().stripAltSvc}
             accessibilityLabel={t("captureStripAltSvcSwitch")}
             onChange={(v) => updateCaptureConfigAction({ stripAltSvc: v })}
+          />
+        </View>
+
+        <View class="flex-row items-center justify-between gap-3">
+          <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+            <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+              {t("captureBlockQuicSwitch")}
+            </Text>
+            <UiHelpPopover
+              title={t("captureBlockQuicSwitch")}
+              content={t("captureBlockQuicHelp")}
+            />
+            {cfg().blockQuicUdp443 && !driverStatus().active && !driverStatus().helperRegistered && (
+              <UiBadge label={t("captureBlockQuicNeedsDriver")} tone="warning" />
+            )}
+          </View>
+          <UiSwitch
+            checked={cfg().blockQuicUdp443}
+            accessibilityLabel="抓包设置强制 QUIC 降级"
+            onChange={(v) => updateCaptureConfigAction({ blockQuicUdp443: v })}
           />
         </View>
 
@@ -1439,29 +1512,28 @@ export function CapturePage() {
   const flowColumns = computed<DataTableColumn[]>(() => {
     const compact = Boolean(detail());
     return [
-      { key: "status", title: t("captureColStatus"), width: 56, minWidth: 52, sortable: true, align: "center" },
-      { key: "method", title: t("captureColMethod"), width: 58, minWidth: 54, sortable: true, align: "start" },
+      { key: "status", title: t("captureColStatus"), width: 58, minWidth: 54, sortable: true, align: "center" },
+      { key: "method", title: t("captureColMethod"), width: 54, minWidth: 50, sortable: true, align: "start" },
       {
         key: "url",
         title: t("captureColUrl"),
-        width: compact ? 168 : 240,
-        minWidth: 110,
-        grow: compact ? null : 1,
+        width: compact ? 220 : 280,
+        minWidth: 160,
+        grow: 1,
         sortable: true,
         align: "start",
       },
-      { key: "size", title: t("captureColSize"), width: 54, minWidth: 48, sortable: true, align: "end" },
+      { key: "type", title: t("captureColType"), width: 52, minWidth: 46, sortable: true, align: "start", hidden: compact },
+      { key: "size", title: t("captureColSize"), width: 56, minWidth: 48, sortable: true, align: "end" },
       {
         key: "time",
         title: t("captureColTime"),
-        width: 58,
-        minWidth: 52,
+        width: 64,
+        minWidth: 58,
         sortable: true,
         align: "end",
       },
-      { key: "proto", title: t("captureColProto"), width: 64, minWidth: 58, sortable: true, align: "center", hidden: compact },
-      { key: "type", title: t("captureColType"), width: 56, minWidth: 50, sortable: true, align: "start", hidden: compact },
-      { key: "process", title: t("captureColProcess"), width: 80, minWidth: 68, sortable: true, align: "start", hidden: compact },
+      { key: "process", title: t("captureColProcess"), width: 84, minWidth: 68, sortable: true, align: "start", hidden: compact },
     ];
   });
 
@@ -1601,12 +1673,15 @@ export function CapturePage() {
         );
       case "status":
         return (
-          <View class="flex-row items-center justify-center w-full">
-            <UiBadge
-              label={f.status > 0 ? String(f.status) : "..."}
-              tone={statusTone(f.status, f.state)}
-            />
-          </View>
+          <Text
+            style={[
+              TABULAR_NUMS_STYLE,
+              { color: statusTextColor(f.status, f.state, dark()) },
+            ]}
+            class="text-[11.5px] font-bold text-center w-full"
+          >
+            {f.status > 0 ? String(f.status) : f.state === "error" ? "ERR" : "..."}
+          </Text>
         );
       case "method":
         return (
@@ -1712,6 +1787,11 @@ export function CapturePage() {
         label: t("captureActionBypassHost"),
         onSelect: () => addBypassHostFromCapture(f.host),
       },
+      { type: "separator" },
+      {
+        label: "删除此条记录",
+        onSelect: () => deleteCaptureFlowAction(f.id),
+      },
     ];
 
     void Menu.popup(items, { x: ev.x, y: ev.y }).finally(() => {
@@ -1730,73 +1810,99 @@ export function CapturePage() {
   ];
 
   return (
-    <View class="flex-1 min-h-0 px-3 pt-1 pb-2.5 flex-col gap-1.5">
-      {/* Row 1: Single-Row Compact DevTools Toolbar */}
-      <View class={`px-2.5 py-1.5 rounded-[12px] ${cardSurfaceClass()} flex-row items-center justify-between gap-2 shrink-0`}>
-        <View class="flex-row items-center gap-1.5 shrink-0">
-          <UiButton
-            size="sm"
-            variant={st().running ? "secondary" : "primary"}
-            icon={st().running ? "pause" : "play"}
+    <View class="flex-1 min-h-0 px-2 pt-0.5 pb-2 flex-col gap-1.5">
+      {/* Row 1: Minimal Icon-Button + Tooltip DevTools Toolbar (Reqable / ProxyPin density) */}
+      <View class={`px-2 py-1.5 rounded-[12px] ${cardSurfaceClass()} flex-row items-center justify-between gap-2 shrink-0`}>
+        {/* Left Group: Capture Lifecycle */}
+        <View class="flex-row items-center gap-1 shrink-0">
+          <UiToolbarIconButton
+            testID="capture-toggle-proxy"
+            icon={st().running ? "square" : "play"}
+            tone={st().running ? "destructive" : "success"}
             disabled={captureBusy()}
-            label={st().running ? t("captureStopBtn") : t("captureStartBtn")}
+            accessibilityLabel={st().running ? t("captureStopBtn") : t("captureStartBtn")}
+            tooltip={st().running ? `${t("captureStopBtn")} (:${st().port})` : t("captureStartBtn")}
             onPress={() => void toggleCaptureProxyAction()}
           />
-          <UiButton
-            size="sm"
-            variant={st().recording ? "outline" : "tinted"}
+          <UiToolbarIconButton
+            testID="capture-toggle-recording"
             icon={st().recording ? "pause" : "play"}
+            tone={st().recording ? "default" : "warning"}
+            disabled={!st().running}
             accessibilityLabel={st().recording ? t("capturePauseRecBtn") : t("captureResumeRecBtn")}
+            tooltip={st().recording ? t("capturePauseRecBtn") : t("captureResumeRecBtn")}
             onPress={toggleCaptureRecordingAction}
           />
-          <UiButton
-            size="sm"
-            variant="outline"
+          <UiToolbarIconButton
+            testID="capture-clear-flows"
             icon="trash"
             disabled={captureTotalCount() === 0}
             accessibilityLabel={t("captureClearBtn")}
+            tooltip={t("captureClearBtn")}
             onPress={clearCaptureFlowsAction}
-          />
-          <View class="w-[1px] h-4 bg-black/[0.08] dark:bg-white/[0.10] mx-0.5" />
-          <AppleSegmented<CaptureViewMode>
-            size="sm"
-            class="w-[128px]"
-            value={captureViewMode()}
-            options={[
-              { value: "sequence", label: t("captureViewSequence") },
-              { value: "tree", label: t("captureViewTree") },
-            ]}
-            onChange={(m) => updateCaptureUiPrefs({ viewMode: m })}
           />
         </View>
 
-        <View class="flex-1 min-w-[120px] flex-row items-center gap-1">
+        <View class="w-[1px] h-4 bg-black/[0.08] dark:bg-white/[0.10] shrink-0" />
+
+        {/* Center Group: Spacious Search + Body Search Toggle */}
+        <View class="flex-1 min-w-[140px] flex-row items-center gap-1">
           <UiInput
-            class="flex-1 min-w-[90px] h-[28px]"
-            icon="search"
+            compact
+            clearable
             code
+            testID="capture-search-input"
+            class="flex-1 min-w-[140px]"
+            icon="search"
             value={captureSearch()}
             placeholder={t("captureSearchPlaceholder")}
+            accessibilityLabel="抓包搜索过滤"
             onChange={(v) => captureSearch.set(v)}
           />
-          <UiButton
-            size="sm"
-            variant={captureSearchBody() ? "tinted" : "outline"}
-            icon="file"
-            label={t("captureSearchBodyToggle")}
+          <UiToolbarIconButton
+            testID="capture-search-body-toggle"
+            icon="code"
+            active={captureSearchBody()}
+            accessibilityLabel="同时搜索请求与响应正文"
+            tooltip={captureSearchBody() ? "正文搜索已开启（点击关闭）" : "同时搜索请求与响应正文"}
             onPress={() => updateCaptureUiPrefs({ searchBody: !captureSearchBody() })}
           />
         </View>
 
-        <View class="flex-row items-center gap-1.5 shrink-0">
-          <UiButton
-            size="sm"
-            variant="outline"
+        <View class="w-[1px] h-4 bg-black/[0.08] dark:bg-white/[0.10] shrink-0" />
+
+        {/* Right Group: View Switcher + Layout + Proxy Tools (all 28x28 icon-only + tooltip) */}
+        <View class="flex-row items-center gap-1 shrink-0">
+          <View class="p-0.5 rounded-[8px] bg-black/[0.04] dark:bg-white/[0.06] flex-row items-center gap-0.5">
+            <UiToolbarIconButton
+              testID="capture-view-sequence"
+              icon="list"
+              active={captureViewMode() === "sequence"}
+              accessibilityLabel={t("captureViewSequence")}
+              tooltip="按时间序列显示"
+              onPress={() => updateCaptureUiPrefs({ viewMode: "sequence" })}
+            />
+            <UiToolbarIconButton
+              testID="capture-view-tree"
+              icon="gitBranch"
+              active={captureViewMode() === "tree"}
+              accessibilityLabel={t("captureViewTree")}
+              tooltip="按域名树分组显示"
+              onPress={() => updateCaptureUiPrefs({ viewMode: "tree" })}
+            />
+          </View>
+          <UiToolbarIconButton
+            testID="capture-split-axis"
             icon={captureSplitAxis() === "horizontal" ? "columns" : "rows"}
             accessibilityLabel={
               captureSplitAxis() === "horizontal"
                 ? t("captureLayoutHorizontal")
                 : t("captureLayoutVertical")
+            }
+            tooltip={
+              captureSplitAxis() === "horizontal"
+                ? "当前左右分栏（点击切换上下分栏）"
+                : "当前上下分栏（点击切换左右分栏）"
             }
             onPress={() =>
               updateCaptureUiPrefs({
@@ -1804,27 +1910,30 @@ export function CapturePage() {
               })
             }
           />
-          <UiButton
-            size="sm"
-            variant={st().caTrusted ? "secondary" : "outline"}
+
+          <View class="w-[1px] h-4 bg-black/[0.08] dark:bg-white/[0.10] mx-0.5 shrink-0" />
+
+          <UiToolbarIconButton
+            testID="capture-ca-btn"
             icon="shield"
-            label={st().caTrusted ? t("captureCaTrusted") : t("captureCaInstallShort")}
+            dotTone={st().caTrusted ? "success" : "warning"}
             accessibilityLabel="CA 证书管理"
+            tooltip={st().caTrusted ? "HTTPS 根证书（已信任）" : "HTTPS 根证书（未安装，点击配置）"}
             onPress={() => {
               void refreshCaptureCaStatusAction();
               caDialogOpen.set(true);
             }}
           />
-          <UiButton
-            size="sm"
-            variant="secondary"
+          <UiToolbarIconButton
+            testID="capture-upstream-btn"
             icon="sliders"
-            label={
-              cfg().upstreamMode === "direct"
-                ? t("captureUpstreamDirectBtn")
-                : `${cfg().upstreamMode.toUpperCase()} :${cfg().upstreamPort}`
-            }
+            dotTone={cfg().upstreamMode === "direct" ? null : "accent"}
             accessibilityLabel="抓包代理与上游设置"
+            tooltip={
+              cfg().upstreamMode === "direct"
+                ? "抓包端口与二级上游代理（当前直连）"
+                : `抓包代理与上游设置（${cfg().upstreamMode.toUpperCase()} :${cfg().upstreamPort}）`
+            }
             onPress={() => {
               void detectLocalUpstreamsAction();
               upstreamDialogOpen.set(true);
@@ -1834,13 +1943,14 @@ export function CapturePage() {
             align="end"
             trigger={
               <View
+                testID="capture-har-menu"
                 role="button"
                 accessible
                 accessibilityLabel="HAR 导入导出"
-                class="h-[28px] px-2 rounded-[8px] border border-black/[0.08] dark:border-white/[0.11] bg-black/[0.03] dark:bg-white/[0.06] flex-row items-center gap-1 hover:bg-black/[0.06] dark:hover:bg-white/[0.10]"
+                tooltip={<UiTooltip text="导入 / 导出 HAR 1.2" placement="bottom" />}
+                class="h-[28px] w-[28px] rounded-[7px] items-center justify-center bg-transparent hover:bg-black/[0.06] dark:hover:bg-white/[0.09] transition-all duration-150 active:scale-[0.94] shrink-0"
               >
-                <Icon name="download" size={12.5} color={dark() ? "#E5E5EA" : "#1D1D1F"} />
-                <Text class="text-[11.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">HAR</Text>
+                <Icon name="download" size={14} color={dark() ? "#E5E5EA" : "#1D1D1F"} />
               </View>
             }
           >
@@ -1889,6 +1999,32 @@ export function CapturePage() {
         )}
       </View>
 
+      {st().running && cfg().decryptHttps && !st().caTrusted && (
+        <View class="h-[30px] px-2.5 rounded-[8px] bg-[#FF9500]/12 dark:bg-[#FF9F0A]/14 border border-[#FF9500]/28 flex-row items-center justify-between gap-2 shrink-0">
+          <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+            <Icon name="shieldAlert" size={13} color={dark() ? "#FF9F0A" : "#C96400"} />
+            <Text class="text-[11.5px] font-medium text-[#8A4D00] dark:text-[#FFCF70] truncate">
+              HTTPS 根证书尚未信任，浏览器 HTTPS 请求将被拦截
+            </Text>
+          </View>
+          <View class="flex-row items-center gap-1 shrink-0">
+            <UiButton
+              size="xs"
+              variant="primary"
+              label="一键安装 CA"
+              disabled={captureBusy()}
+              onPress={() => void installCaptureCaAction()}
+            />
+            <UiButton
+              size="xs"
+              variant="ghost"
+              label="仅透传"
+              onPress={() => updateCaptureConfigAction({ decryptHttps: false })}
+            />
+          </View>
+        </View>
+      )}
+
       {/* Row 3: Native Resizable 2-Pane Split Workbench */}
       <UiSplitPaneGroup axis={captureSplitAxis()} class="flex-1 min-h-0">
         <UiSplitPane minSize={300}>
@@ -1913,8 +2049,8 @@ export function CapturePage() {
                 ref={(r) => {
                   flowTableRef = r;
                 }}
-                rowHeight={30}
-                headerHeight={28}
+                rowHeight={28}
+                headerHeight={26}
                 fontSize={12}
                 accessibilityLabel={t("captureFlows")}
                 columns={flowColumns()}

@@ -262,6 +262,10 @@ pub struct EnginePolicySnapshot {
     pub global_bypass: bool,
     #[serde(default)]
     pub global_expires_at: Option<u64>,
+    /// Optional WinDivert enforcement: drop outbound UDP:443 packets while Capture is active
+    /// so QUIC/HTTP3-eager browsers & apps fall back to HTTP/2 immediately.
+    #[serde(default)]
+    pub block_quic_udp443: bool,
     #[serde(default)]
     pub preferences: EnginePrefsSnapshot,
     #[serde(default)]

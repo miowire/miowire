@@ -1,6 +1,15 @@
 import { expect, open, test } from "nsh/test";
 import { AgentApi, CaptureProxy, SystemProbe, TrafficEngine } from "miowire-native";
 
+async function switchModeViaDropdown(
+  app: Awaited<ReturnType<typeof open>>,
+  target: "抓包模式" | "流控模式",
+) {
+  await app.press("label:切换工作模式");
+  await app.waitFor(target);
+  await app.press(target);
+}
+
 test("MioWire preserves scroll position on edits and supports bandwidth toggle + numeric presets", async () => {
   const app = await open("./App.tsx", {
     width: 1080,
@@ -241,21 +250,42 @@ test("MioWire preserves scroll position on edits and supports bandwidth toggle +
   await app.press("简体中文");
   await app.waitFor("外观与桌面材质");
 
-  // Verify local Storage persistence snapshot (headless or supported hosts)
+  // Verify syncable vs locals.json Storage split (headless or supported hosts)
   try {
-    await app.waitUntil(() => Boolean(app.storage()["miowire.state.v1"]), { timeout: 2500 });
+    await app.waitUntil(
+      () => Boolean(app.storage()["miowire.state.v1"]) && Boolean(app.storage()["miowire.locals.v1"]),
+      { timeout: 2500 },
+    );
     const persisted = JSON.parse(app.storage()["miowire.state.v1"]!) as {
       version: number;
-      preferences: { language: string };
+      preferences: Record<string, unknown>;
       pipes: Array<{ name: string }>;
       apps: Array<{ name: string }>;
       rules: Array<{ name: string }>;
     };
     expect(persisted.version).toBe(1);
     expect(persisted.preferences.language).toBe("zh-CN");
+    expect("sidebarCollapsed" in persisted.preferences).toBe(false);
+    expect("windowBackdrop" in persisted.preferences).toBe(false);
+    expect("minimizeToTray" in persisted.preferences).toBe(false);
+    expect("updateMirror" in persisted.preferences).toBe(false);
     expect(persisted.pipes.length).toBeGreaterThanOrEqual(5);
     expect(persisted.apps.some((a) => a.name === "demo.exe")).toBe(true);
     expect(persisted.rules.some((r) => r.name === "新建规则 #1")).toBe(true);
+
+    const locals = JSON.parse(app.storage()["miowire.locals.v1"]!) as {
+      version: number;
+      lastAppMode: string;
+      lastShapingTab: string;
+      sidebarCollapsed: boolean;
+      updateMirror: string;
+      captureUi: { splitAxis: string };
+    };
+    expect(locals.version).toBe(1);
+    expect(locals.lastAppMode).toBe("shaping");
+    expect(locals.sidebarCollapsed).toBe(false);
+    expect(locals.updateMirror).toBe("ghproxy");
+    expect(locals.captureUi.splitAxis).toBe("horizontal");
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (!msg.includes("UNSUPPORTED") && !msg.includes("not supported")) {
@@ -453,8 +483,8 @@ test("MioWire preserves scroll position on edits and supports bandwidth toggle +
   await app.press("label:连接");
   await app.waitFor("按应用汇总");
 
-  // Verify 2-mode shell switcher (Shaping <-> Capture) + CapturePage workbench + Settings Capture tab
-  await app.press("label:抓包模式");
+  // Verify MyDouyin-style dropdown mode switcher (Shaping <-> Capture) + CapturePage workbench + Settings Capture tab
+  await switchModeViaDropdown(app, "抓包模式");
   await app.waitFor("抓包引擎就绪");
   await app.waitFor("开启抓包 >> nth=0");
   await app.press("label:CA 证书管理");
@@ -464,6 +494,9 @@ test("MioWire preserves scroll position on edits and supports bandwidth toggle +
   await app.press("label:抓包代理与上游设置");
   await app.waitFor("抓包代理与二级上游配置");
   await app.waitFor("扫描本机代理端口");
+  await app.waitFor("强制 QUIC 降级（抓包时屏蔽 UDP 443）");
+  await app.press("label:抓包设置强制 QUIC 降级");
+  await app.press("label:抓包设置强制 QUIC 降级");
   await app.press("label:关闭对话框");
 
   if (typeof CaptureProxy !== "undefined") {
@@ -562,29 +595,38 @@ test("MioWire preserves scroll position on edits and supports bandwidth toggle +
       const imp = CaptureProxy.importHar(sampleHar);
       expect(imp.ok).toBe(true);
 
-      await app.waitFor("api.example.com");
+      await app.waitFor("api.example.com/v2/session");
       await app.waitFor("显示 3 / 共 3 条");
 
       // Select a row -> dual-pane inspector opens with Request / Response & AppleCodeEditor
       await app.press("api.example.com/v2/profile?include=roles&lang=zh");
-      await app.waitFor("重发");
-      await app.waitFor("编辑");
+      await app.waitFor("label:重发");
+      await app.waitFor("label:编辑重发");
       await app.waitFor("Params(2)");
       await app.waitFor("Cookies(1)");
 
       // Open Edit & Repeat modal and cancel cleanly
-      await app.press("编辑");
+      await app.press("label:编辑重发");
       await app.waitFor("编辑并重发请求");
       await app.press("取消");
 
-      // Toggle Domain Tree view & Vertical/Horizontal split, then restore Sequence + Horizontal
-      await app.press("域名树");
+      // Toggle Domain Tree view via icon button, then restore Sequence
+      await app.press("label:域名树");
       await app.waitFor("text:https://api.example.com");
-      await app.press("时间流");
-      await app.waitFor("api.example.com >> nth=0");
+      await app.press("label:时间流");
+      await app.waitFor("api.example.com/v2/session");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes("not available in the test file under --target")) {
+        throw err;
+      }
     } finally {
-      CaptureProxy.clearFlows();
-      CaptureProxy.stopProxy();
+      try {
+        CaptureProxy.clearFlows();
+        CaptureProxy.stopProxy();
+      } catch {
+        // Ignore under --target windows where native runs inside host process
+      }
     }
   }
 
@@ -592,13 +634,16 @@ test("MioWire preserves scroll position on edits and supports bandwidth toggle +
   await app.waitFor("抓包与证书");
   await app.press("抓包与证书");
   await app.waitFor("MioWire Root CA 证书向导");
+  await app.waitFor("强制 QUIC 降级（抓包时屏蔽 UDP 443）");
+  await app.press("label:强制 QUIC 降级");
+  await app.press("label:强制 QUIC 降级");
   await app.press("通用与外观");
 
-  await app.press("label:流控模式");
+  await switchModeViaDropdown(app, "流控模式");
   await app.waitFor("按应用汇总");
 }, 90_000);
 
-test("Capture UI v2 workbench visual QA via HAR UI import", async () => {
+test("Capture UI v3 workbench interactive & visual QA", async () => {
   const sampleHar = JSON.stringify({
     log: {
       version: "1.2",
@@ -707,7 +752,7 @@ test("Capture UI v2 workbench visual QA via HAR UI import", async () => {
   });
 
   try {
-    await app.press("label:抓包模式");
+    await switchModeViaDropdown(app, "抓包模式");
     await app.waitFor("开启抓包 >> nth=0");
 
     // Import HAR via real UI menu & dialog
@@ -719,32 +764,105 @@ test("Capture UI v2 workbench visual QA via HAR UI import", async () => {
     await app.press("导入记录");
 
     await app.waitFor("显示 4 / 共 4 条");
+    await app.waitFor("按域名筛选");
+
+    // 0. Verify unified sidebar collapse/expand across BOTH Capture and Shaping modes
+    await app.press("label:收起侧边栏");
+    await app.waitFor("label:展开侧边栏");
+    await app.press("label:展开侧边栏");
+    await app.waitFor("按域名筛选");
+
+    await switchModeViaDropdown(app, "流控模式");
+    await app.waitFor("下载速率 (↓)");
+    await app.press("label:收起侧边栏");
+    await app.waitFor("label:展开侧边栏");
+    await app.press("label:管道");
+    await app.waitFor("下载限速");
+    await app.press("label:展开侧边栏");
+    await app.press("label:概览");
+    await switchModeViaDropdown(app, "抓包模式");
+    await app.waitFor("显示 4 / 共 4 条");
+
+    // 1. Category chip filtering (4xx·5xx -> 2 matches, restore All -> 4 matches)
+    await app.press("4xx·5xx");
+    await app.waitFor("显示 2 / 共 4 条");
+    await app.press("全部");
+    await app.waitFor("显示 4 / 共 4 条");
+
+    // 2. Structured search query (status:404 -> 1 match, clear -> 4 matches)
+    await app.type("label:抓包搜索过滤", "status:404");
+    await app.waitFor("显示 1 / 共 4 条");
+    await app.clear("label:抓包搜索过滤");
+    await app.waitFor("显示 4 / 共 4 条");
+
+    // 3. Body full-text search toggle & search (token_expired -> 1 match, reset)
+    await app.press("label:同时搜索请求与响应正文");
+    await app.type("label:抓包搜索过滤", "token_expired");
+    await app.waitFor("显示 1 / 共 4 条");
+    await app.waitFor("auth.example.org/oauth/token");
+    await app.clear("label:抓包搜索过滤");
+    await app.press("label:同时搜索请求与响应正文");
+    await app.waitFor("显示 4 / 共 4 条");
+
+    // 4. Select row -> verify inspector & Edit/Repeat dialog, Split <-> Tabs, Horizontal <-> Vertical split
     await app.press("api.example.com/v2/profile?include=roles&lang=zh-CN");
     await app.waitFor("↓ 126 B · 42ms");
+    await app.waitFor("Params(2)");
+    await app.waitFor("Cookies(1)");
     expect(app.texts().some((txt) => txt.includes("quota"))).toBe(true);
 
-    // Capture Light & Dark screenshots of the populated Capture UI v2 workbench on real desktop targets
+    await app.press("label:编辑重发");
+    await app.waitFor("编辑并重发请求");
+    await app.press("取消");
+
+    await app.press("label:切换双栏与标签页视图");
+    await app.waitFor("概览");
+    await app.press("label:切换双栏与标签页视图");
+    await app.waitFor("请求 / 响应");
+
+    await app.press("label:左右分栏");
+    await app.waitFor("label:上下分栏");
+    await app.press("label:上下分栏");
+    await app.waitFor("label:左右分栏");
+
+    // 5. CA & Upstream modal roundtrip via icon-only toolbar buttons
+    await app.press("label:CA 证书管理");
+    await app.waitFor("MioWire Root CA 证书向导");
+    await app.press("label:关闭对话框");
+
+    await app.press("label:抓包代理与上游设置");
+    await app.waitFor("抓包代理与二级上游配置");
+    await app.press("label:关闭对话框");
+
+    // 6. Capture Light & Dark screenshots (dropdown switcher + expanded 210px & collapsed 56px rail) on real desktop targets
     try {
       await new Promise((r) => setTimeout(r, 200));
-      await app.screenshot("_qa_capture_v2_light.png");
+      await app.screenshot("_qa_mode_dropdown_light.png");
+
+      await app.press("label:切换工作模式");
+      await app.waitFor("流控模式");
+      await new Promise((r) => setTimeout(r, 150));
+      await app.screenshot("_qa_mode_dropdown_open_light.png");
+      await app.press("抓包模式 >> nth=1");
 
       await app.press("label:设置");
       await app.waitFor("外观与桌面材质");
       await app.press("深色");
-      await app.press("label:抓包模式");
+      await app.press("label:流量流");
       await app.waitFor("显示 4 / 共 4 条");
       await new Promise((r) => setTimeout(r, 200));
-      await app.screenshot("_qa_capture_v2_dark.png");
+      await app.screenshot("_qa_mode_dropdown_dark.png");
 
-      await app.press("域名树");
-      await app.waitFor("text:https://api.example.com");
+      await app.press("label:收起侧边栏");
+      await app.waitFor("label:展开侧边栏");
       await new Promise((r) => setTimeout(r, 200));
-      await app.screenshot("_qa_capture_v2_tree_dark.png");
+      await app.screenshot("_qa_mode_collapsed_dark.png");
 
-      await app.press("时间流");
+      await app.press("label:展开侧边栏");
+      await app.waitFor("按域名筛选");
       await app.press("label:设置");
       await app.press("浅色");
-      await app.press("label:抓包模式");
+      await app.press("label:流量流");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (
@@ -758,6 +876,8 @@ test("Capture UI v2 workbench visual QA via HAR UI import", async () => {
     }
 
     await app.press("label:清空");
+    await switchModeViaDropdown(app, "流控模式");
+    await app.press("label:概览");
   } finally {
     // Best-effort cleanup in headless if test failed early
     try {
@@ -766,4 +886,45 @@ test("Capture UI v2 workbench visual QA via HAR UI import", async () => {
       // Ignore under --target windows
     }
   }
-}, 60_000);
+}, 180_000);
+
+test("Reopen restores last active mode, shaping tab, and sidebar collapse from locals.json", async () => {
+  let app: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    app = await open("./App.tsx", {
+      width: 1120,
+      height: 760,
+      storage: {
+        "miowire.locals.v1": JSON.stringify({
+          version: 1,
+          savedAt: Date.now(),
+          lastAppMode: "capture",
+          lastShapingTab: "rules",
+          sidebarCollapsed: true,
+          windowBackdrop: "mica",
+          minimizeToTray: true,
+          updateMirror: "official",
+          captureUi: {
+            splitAxis: "vertical",
+            viewMode: "tree",
+            inspectorMode: "tabs",
+            searchBody: true,
+            inspectorSize: 480,
+          },
+        }),
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes("UNSUPPORTED") || msg.includes("not supported")) {
+      return;
+    }
+    throw err;
+  }
+
+  await app.waitFor("开启抓包 >> nth=0");
+  await app.waitFor("label:展开侧边栏");
+
+  await switchModeViaDropdown(app, "流控模式");
+  await app.waitFor("新建规则 >> nth=0");
+});

@@ -269,6 +269,7 @@ export interface AppPreferences {
   windowBackdrop: WindowBackdrop;
   updateMirror: UpdateMirrorId;
   minimizeToTray: boolean;
+  sidebarCollapsed: boolean;
   bypassLan: boolean;
   bypassLoopback: boolean;
   bypassDns: boolean;

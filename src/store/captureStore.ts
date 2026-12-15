@@ -1,6 +1,8 @@
 import { Clipboard, Storage, effect, signal } from "nsh";
+import { hydrateLocals, updateLocals } from "./localsStore";
 import {
   CaptureProxy,
+  TrafficEngine,
   type CaptureFacetCount,
   type CaptureFlowDetail,
   type CaptureFlowSummary,
@@ -14,11 +16,15 @@ import {
   addCustomAppPath,
   appMode,
   apps,
+  buildEnginePolicyJson,
+  captureQuicBlockActive,
   createFilterRule,
+  driverStatus,
   navBackStack,
   openAppDetail,
   openRuleDetail,
   pushToast,
+  refreshDriverStatusAction,
   rules,
   uiActive,
 } from "./miowireStore";
@@ -56,6 +62,7 @@ export interface CaptureClientConfig {
   systemProxy: boolean;
   decryptHttps: boolean;
   stripAltSvc: boolean;
+  blockQuicUdp443: boolean;
   upstreamMode: "direct" | "http" | "socks5";
   upstreamHost: string;
   upstreamPort: number;
@@ -67,13 +74,13 @@ export interface CaptureClientConfig {
 }
 
 export const CAPTURE_STORAGE_KEY = "miowire.capture.v1";
-export const CAPTURE_UI_STORAGE_KEY = "miowire.capture.ui.v1";
 
 export const DEFAULT_CAPTURE_CONFIG: CaptureClientConfig = {
   port: 9080,
   systemProxy: true,
   decryptHttps: true,
   stripAltSvc: true,
+  blockQuicUdp443: false,
   upstreamMode: "direct",
   upstreamHost: "127.0.0.1",
   upstreamPort: 7890,
@@ -144,6 +151,7 @@ let lastQuerySig = "";
 let pollStarted = false;
 let captureConfigHydrated = false;
 let captureConfigDirtyBeforeHydration = false;
+let captureUiDirtyBeforeHydration = false;
 
 function persistCaptureConfigNow(): void {
   try {
@@ -164,6 +172,7 @@ function sanitizeConfig(raw: Partial<CaptureClientConfig> | null | undefined): C
     systemProxy: typeof raw.systemProxy === "boolean" ? raw.systemProxy : true,
     decryptHttps: typeof raw.decryptHttps === "boolean" ? raw.decryptHttps : true,
     stripAltSvc: typeof raw.stripAltSvc === "boolean" ? raw.stripAltSvc : true,
+    blockQuicUdp443: typeof raw.blockQuicUdp443 === "boolean" ? raw.blockQuicUdp443 : false,
     upstreamMode: mode,
     upstreamHost: typeof raw.upstreamHost === "string" && raw.upstreamHost.trim() ? raw.upstreamHost.trim() : "127.0.0.1",
     upstreamPort:
@@ -194,13 +203,14 @@ function persistCaptureUiPrefsNow(): void {
       searchBody: captureSearchBody(),
       inspectorSize: captureInspectorSize(),
     };
-    void Storage.setItem(CAPTURE_UI_STORAGE_KEY, JSON.stringify(payload)).catch(() => undefined);
+    updateLocals({ captureUi: payload });
   } catch {
     // Ignore in restricted hosts
   }
 }
 
 export function updateCaptureUiPrefs(patch: Partial<CaptureUiPrefs>): void {
+  captureUiDirtyBeforeHydration = true;
   if (patch.splitAxis !== undefined) captureSplitAxis.set(patch.splitAxis);
   if (patch.viewMode !== undefined) captureViewMode.set(patch.viewMode);
   if (patch.inspectorMode !== undefined) captureInspectorMode.set(patch.inspectorMode);
@@ -217,24 +227,14 @@ export async function hydrateCaptureConfig(): Promise<void> {
     if (raw && !captureConfigDirtyBeforeHydration) {
       captureConfig.set(sanitizeConfig(JSON.parse(raw) as Partial<CaptureClientConfig>));
     }
-    const uiRaw = await Storage.getItem(CAPTURE_UI_STORAGE_KEY);
-    if (uiRaw) {
-      const ui = JSON.parse(uiRaw) as Partial<CaptureUiPrefs>;
-      if (ui.splitAxis === "horizontal" || ui.splitAxis === "vertical") {
-        captureSplitAxis.set(ui.splitAxis);
-      }
-      if (ui.viewMode === "sequence" || ui.viewMode === "tree") {
-        captureViewMode.set(ui.viewMode);
-      }
-      if (ui.inspectorMode === "split" || ui.inspectorMode === "tabs") {
-        captureInspectorMode.set(ui.inspectorMode);
-      }
-      if (typeof ui.searchBody === "boolean") {
-        captureSearchBody.set(ui.searchBody);
-      }
-      if (typeof ui.inspectorSize === "number" && ui.inspectorSize >= 280 && ui.inspectorSize <= 1200) {
-        captureInspectorSize.set(Math.round(ui.inspectorSize));
-      }
+    const { locals, mutatedKeys } = await hydrateLocals();
+    if (!captureUiDirtyBeforeHydration && !mutatedKeys.has("captureUi")) {
+      const ui = locals.captureUi;
+      captureSplitAxis.set(ui.splitAxis);
+      captureViewMode.set(ui.viewMode);
+      captureInspectorMode.set(ui.inspectorMode);
+      captureSearchBody.set(ui.searchBody);
+      captureInspectorSize.set(ui.inspectorSize);
     }
   } catch {
     // Keep defaults
@@ -243,12 +243,43 @@ export async function hydrateCaptureConfig(): Promise<void> {
     if (captureConfigDirtyBeforeHydration) {
       persistCaptureConfigNow();
     }
+    syncCaptureQuicBlockState();
+  }
+}
+
+export function syncCaptureQuicBlockState(opts?: { notifyIfNoDriver?: boolean }): void {
+  const shouldBlock = Boolean(captureStatus().running && captureConfig().blockQuicUdp443);
+  if (captureQuicBlockActive() !== shouldBlock) {
+    captureQuicBlockActive.set(shouldBlock);
+  }
+  if (!shouldBlock) return;
+  const drv = driverStatus();
+  if (drv.active) return;
+  if (drv.helperRegistered || drv.isElevated) {
+    try {
+      void TrafficEngine.startEngine(buildEnginePolicyJson(), false)
+        .then(() => {
+          refreshDriverStatusAction();
+        })
+        .catch(() => undefined);
+    } catch {
+      // Ignore in non-native environments
+    }
+    return;
+  }
+  if (opts?.notifyIfNoDriver) {
+    pushToast({
+      title: "强制 QUIC 降级需要 WinDivert 驱动",
+      description: "请先在概览或设置中启动驱动（或配置免 UAC 授权），否则仅生效 Alt-Svc 剥离",
+      tone: "warning",
+    });
   }
 }
 
 export function refreshCaptureStatusSync(): void {
   try {
     captureStatus.set(CaptureProxy.getStatus());
+    syncCaptureQuicBlockState();
   } catch {
     // Ignore in non-native environments
   }
@@ -258,6 +289,7 @@ export async function refreshCaptureCaStatusAction(): Promise<void> {
   try {
     const st = await CaptureProxy.refreshStatus();
     captureStatus.set(st);
+    syncCaptureQuicBlockState();
   } catch {
     refreshCaptureStatusSync();
   }
@@ -267,6 +299,7 @@ export function refreshCaptureFlowsNow(force = false): void {
   try {
     const st = CaptureProxy.getStatus();
     captureStatus.set(st);
+    syncCaptureQuicBlockState();
 
     const queryObj = {
       search: captureSearch(),
@@ -323,6 +356,7 @@ export async function startCaptureProxyAction(override?: Partial<CaptureClientCo
   try {
     const res = await CaptureProxy.startProxy(JSON.stringify(captureConfig()));
     captureStatus.set(res.status);
+    syncCaptureQuicBlockState({ notifyIfNoDriver: res.ok });
     refreshCaptureFlowsNow(true);
     pushToast({
       title: res.ok ? "抓包代理已启动" : "启动抓包代理失败",
@@ -344,6 +378,7 @@ export function stopCaptureProxyAction(): void {
   try {
     const res = CaptureProxy.stopProxy();
     captureStatus.set(res.status);
+    syncCaptureQuicBlockState();
     pushToast({
       title: res.ok ? "抓包代理已停止" : "停止抓包代理失败",
       description: res.message,
@@ -376,6 +411,7 @@ export function updateCaptureConfigAction(patch: Partial<CaptureClientConfig>): 
   try {
     const res = CaptureProxy.updateConfig(JSON.stringify(next));
     captureStatus.set(res.status);
+    syncCaptureQuicBlockState({ notifyIfNoDriver: patch.blockQuicUdp443 === true });
     if (!res.ok) {
       pushToast({ title: "抓包配置未生效", description: res.message, tone: "warning" });
     }
@@ -400,6 +436,21 @@ export function clearCaptureFlowsAction(): void {
     captureStatus.set(st);
     selectedFlowId.set(null);
     selectedFlowDetail.set(null);
+    lastFlowRevision = -1;
+    refreshCaptureFlowsNow(true);
+  } catch {
+    // Ignore
+  }
+}
+
+export function deleteCaptureFlowAction(id: number): void {
+  try {
+    const st = CaptureProxy.deleteFlow(id);
+    captureStatus.set(st);
+    if (selectedFlowId() === id) {
+      selectedFlowId.set(null);
+      selectedFlowDetail.set(null);
+    }
     lastFlowRevision = -1;
     refreshCaptureFlowsNow(true);
   } catch {

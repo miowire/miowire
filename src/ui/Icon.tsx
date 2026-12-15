@@ -47,7 +47,8 @@ export type IconName =
   | "upload"
   | "wrapText"
   | "image"
-  | "globe";
+  | "globe"
+  | "square";
 
 export type TokenColorKey = {
   [K in keyof Tokens]: Tokens[K] extends string ? K : never;
@@ -259,6 +260,9 @@ const ICON_SHAPES: Record<IconName, ShapeSpec[]> = {
     { kind: "circle", cx: 12, cy: 12, r: 9 },
     { kind: "path", d: "M3 12h18" },
     { kind: "path", d: "M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18Z" },
+  ],
+  square: [
+    { kind: "rect", x: 6, y: 6, w: 12, h: 12, rx: 2, fill: true },
   ],
 };
 

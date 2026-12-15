@@ -387,9 +387,19 @@ impl CaptureProxy {
                 Ok(port) => {
                     set_last_error(None);
                     let st = collect_status(true);
+                    let msg = if st.upstream_mode != "direct" {
+                        format!(
+                            "监听 127.0.0.1:{port} · 已串联上游 {} {}:{}",
+                            st.upstream_mode.to_uppercase(),
+                            st.upstream_host,
+                            st.upstream_port
+                        )
+                    } else {
+                        format!("抓包代理已启动（127.0.0.1:{port}）")
+                    };
                     CaptureActionResult {
                         ok: true,
-                        message: format!("抓包代理已启动（127.0.0.1:{port}）"),
+                        message: msg,
                         status: st,
                     }
                 }
@@ -628,6 +638,16 @@ impl CaptureProxy {
     pub fn get_flow_detail(flow_id: f64) -> Option<CaptureFlowDetail> {
         let id = if flow_id >= 0.0 { flow_id as u64 } else { return None };
         controller().ok()?.store().detail(id).map(map_detail)
+    }
+
+    /// Deletes a single captured flow and frees any spooled body files.
+    pub fn delete_flow(flow_id: f64) -> CaptureStatus {
+        if flow_id >= 0.0 {
+            if let Ok(ctrl) = controller() {
+                ctrl.store().delete_flow(flow_id as u64);
+            }
+        }
+        collect_status(false)
     }
 
     /// Clears all recorded flows and reclaims disk spool files.

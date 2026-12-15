@@ -29,7 +29,6 @@ use serde_json::{Value, json};
 const PORT_RANGE_START: u16 = 47320;
 const PORT_RANGE_END: u16 = 47329;
 const ENV_PORT_VAR: &str = "MIOWIRE_AI_API_PORT";
-const LEGACY_ENV_PORT_VAR: &str = "MIOPIPE_AI_API_PORT";
 const SKILL_MARKER: &str = "miowire managed AI skill v1";
 const SKILL_MARKER_FILE: &str = ".miowire-skill";
 const HISTORY_CAPACITY: usize = 100;
@@ -308,9 +307,7 @@ fn candidate_ports_from_override(env_val: Option<&str>) -> Vec<u16> {
 }
 
 fn candidate_ports() -> Vec<u16> {
-    let env_val = std::env::var(ENV_PORT_VAR)
-        .ok()
-        .or_else(|| std::env::var(LEGACY_ENV_PORT_VAR).ok());
+    let env_val = std::env::var(ENV_PORT_VAR).ok();
     candidate_ports_from_override(env_val.as_deref())
 }
 
@@ -335,20 +332,6 @@ fn config_file_path() -> PathBuf {
         }
     }
     PathBuf::from("agent_api.json")
-}
-
-fn legacy_config_file_path() -> Option<PathBuf> {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        if !appdata.trim().is_empty() {
-            return Some(PathBuf::from(appdata).join("MioPipe").join("agent_api.json"));
-        }
-    }
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        if !home.trim().is_empty() {
-            return Some(PathBuf::from(home).join(".miopipe").join("agent_api.json"));
-        }
-    }
-    None
 }
 
 fn home_dir_path() -> Option<PathBuf> {
@@ -493,14 +476,6 @@ fn load_persisted_config() -> PersistedConfig {
     if let Ok(raw) = fs::read_to_string(&path) {
         if let Ok(cfg) = serde_json::from_str::<PersistedConfig>(&raw) {
             return cfg;
-        }
-    }
-    if let Some(legacy) = legacy_config_file_path() {
-        if let Ok(raw) = fs::read_to_string(&legacy) {
-            if let Ok(cfg) = serde_json::from_str::<PersistedConfig>(&raw) {
-                let _ = save_persisted_config(&cfg);
-                return cfg;
-            }
         }
     }
     PersistedConfig { enabled: false }

@@ -30,6 +30,12 @@ import {
 } from "./ruleEngine";
 import { applyAccentTheme } from "../ui/theme";
 import { pollAgentApiHistoryIfChanged, startAgentApiBridge } from "./agentApiBridge";
+import {
+  flushLocalsNow,
+  hydrateLocals,
+  updateLocals,
+  type LocalsPatch,
+} from "./localsStore";
 
 function makePipe(opts: {
   downKbps?: number | null;
@@ -162,6 +168,7 @@ export const connectionsPaused = signal<boolean>(false);
 export const helperInstalled = signal<boolean>(false);
 export const settingsActiveSection = signal<"general" | "engine" | "capture" | "ai" | "data">("general");
 export const driverBusy = signal<boolean>(false);
+export const captureQuicBlockActive = signal<boolean>(false);
 
 const DEFAULT_DRIVER_STATUS: DriverStatus = {
   active: false,
@@ -200,6 +207,7 @@ export function buildEnginePolicyJson(): string {
     engineRunning: engineRunning(),
     globalBypass: globalBypass(),
     globalExpiresAt: globalExpiresAt(),
+    blockQuicUdp443: captureQuicBlockActive(),
     preferences: {
       bypassLan: prefs.bypassLan,
       bypassLoopback: prefs.bypassLoopback,
@@ -403,7 +411,6 @@ export const uploadHistory = computed<number[]>(() =>
 );
 
 export const STORAGE_KEY = "miowire.state.v1";
-const LEGACY_STORAGE_KEY = "miopipe.state.v1";
 
 export const DEFAULT_PREFERENCES: AppPreferences = {
   language: "zh-CN",
@@ -412,6 +419,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   windowBackdrop: "mica",
   updateMirror: "ghproxy",
   minimizeToTray: true,
+  sidebarCollapsed: false,
   bypassLan: false,
   bypassLoopback: true,
   bypassDns: true,
@@ -422,10 +430,29 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
 
 export const preferences = signal<AppPreferences>({ ...DEFAULT_PREFERENCES });
 
+export type SyncablePreferences = Omit<
+  AppPreferences,
+  "sidebarCollapsed" | "windowBackdrop" | "minimizeToTray" | "updateMirror"
+>;
+
+function pickSyncablePreferences(prefs: AppPreferences): SyncablePreferences {
+  return {
+    language: prefs.language,
+    appearance: prefs.appearance,
+    accentColor: prefs.accentColor,
+    bypassLan: prefs.bypassLan,
+    bypassLoopback: prefs.bypassLoopback,
+    bypassDns: prefs.bypassDns,
+    maxQueueMb: prefs.maxQueueMb,
+    confirmDangerousRules: prefs.confirmDangerousRules,
+    defaultConflictMode: prefs.defaultConflictMode,
+  };
+}
+
 interface PersistedStateSnapshot {
   version: 1;
   savedAt: number;
-  preferences: AppPreferences;
+  preferences: SyncablePreferences;
   engineRunning: boolean;
   globalBypass: boolean;
   pipes: PipeGroup[];
@@ -476,7 +503,7 @@ function buildPersistedSnapshot(): PersistedStateSnapshot {
   return {
     version: 1,
     savedAt: Date.now(),
-    preferences: { ...preferences() },
+    preferences: pickSyncablePreferences(preferences()),
     engineRunning: engineRunning(),
     globalBypass: globalBypass(),
     pipes: pipes().map(sanitizePipeForStorage),
@@ -487,6 +514,8 @@ function buildPersistedSnapshot(): PersistedStateSnapshot {
 
 let persistenceHydrated = false;
 let mutatedBeforeHydration = false;
+let modeSwitchedBeforeHydration = false;
+let navigatedBeforeHydration = false;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 
 function persistStateNow(): void {
@@ -518,22 +547,21 @@ function applyImportedSnapshot(rawObj: unknown): { ok: boolean; message: string 
 
   if (obj.preferences && typeof obj.preferences === "object" && !Array.isArray(obj.preferences)) {
     const rawPrefs = obj.preferences as Partial<AppPreferences>;
+    const currentLocal = preferences();
     const lang: LanguageCode =
       rawPrefs.language === "en-US" || rawPrefs.language === "zh-CN"
         ? rawPrefs.language
         : DEFAULT_PREFERENCES.language;
-    const updateMirror =
-      rawPrefs.updateMirror === "official" || rawPrefs.updateMirror === "ghproxy"
-        ? rawPrefs.updateMirror
-        : DEFAULT_PREFERENCES.updateMirror;
-    const hasLoopbackPref = typeof rawPrefs.bypassLoopback === "boolean";
     const nextPrefs: AppPreferences = {
       ...DEFAULT_PREFERENCES,
       ...rawPrefs,
-      // Migrate legacy snapshots created before bypassLoopback existed so LAN shaping works out of the box
-      bypassLan: hasLoopbackPref ? Boolean(rawPrefs.bypassLan ?? false) : false,
-      bypassLoopback: hasLoopbackPref ? Boolean(rawPrefs.bypassLoopback) : true,
-      updateMirror,
+      // Machine-local settings stay governed by locals.json and are never overwritten by sync snapshots
+      sidebarCollapsed: currentLocal.sidebarCollapsed,
+      windowBackdrop: currentLocal.windowBackdrop,
+      minimizeToTray: currentLocal.minimizeToTray,
+      updateMirror: currentLocal.updateMirror,
+      bypassLan: Boolean(rawPrefs.bypassLan ?? DEFAULT_PREFERENCES.bypassLan),
+      bypassLoopback: Boolean(rawPrefs.bypassLoopback ?? DEFAULT_PREFERENCES.bypassLoopback),
       language: lang,
       maxQueueMb:
         typeof rawPrefs.maxQueueMb === "number" && Number.isFinite(rawPrefs.maxQueueMb)
@@ -573,17 +601,34 @@ function applyImportedSnapshot(rawObj: unknown): { ok: boolean; message: string 
 
 async function hydratePersistedState(): Promise<void> {
   try {
-    let raw = await Storage.getItem(STORAGE_KEY);
-    let migratedFromLegacy = false;
-    if (!raw) {
-      raw = await Storage.getItem(LEGACY_STORAGE_KEY);
-      migratedFromLegacy = Boolean(raw);
-    }
+    const raw = await Storage.getItem(STORAGE_KEY);
     if (raw && !mutatedBeforeHydration) {
       const parsed = JSON.parse(raw) as unknown;
       applyImportedSnapshot(parsed);
-      if (migratedFromLegacy) {
-        persistStateNow();
+    }
+
+    const { locals, mutatedKeys } = await hydrateLocals();
+    preferences.update((prev) => ({
+      ...prev,
+      ...(!mutatedKeys.has("sidebarCollapsed") ? { sidebarCollapsed: locals.sidebarCollapsed } : {}),
+      ...(!mutatedKeys.has("windowBackdrop") ? { windowBackdrop: locals.windowBackdrop } : {}),
+      ...(!mutatedKeys.has("minimizeToTray") ? { minimizeToTray: locals.minimizeToTray } : {}),
+      ...(!mutatedKeys.has("updateMirror") ? { updateMirror: locals.updateMirror } : {}),
+    }));
+
+    if (!navigatedBeforeHydration && !mutatedKeys.has("lastShapingTab")) {
+      lastShapingTab.set(locals.lastShapingTab);
+      if (!modeSwitchedBeforeHydration && activeTab() !== "settings") {
+        activeTab.set(locals.lastShapingTab);
+      }
+    }
+    if (!modeSwitchedBeforeHydration && !mutatedKeys.has("lastAppMode")) {
+      appMode.set(locals.lastAppMode);
+      if (locals.lastAppMode === "shaping" && uiActive()) {
+        const tab = activeTab();
+        if (tab === "connections" || tab === "apps" || tab === "overview") {
+          void telemetryPollFn?.();
+        }
       }
     }
   } catch {
@@ -736,8 +781,27 @@ export function updatePreferences(patch: Partial<AppPreferences>): void {
   if (patch.accentColor) {
     applyAccentTheme(patch.accentColor);
   }
-  mutatedBeforeHydration = true;
-  persistStateNow();
+
+  const localPatch: LocalsPatch = {};
+  if (patch.sidebarCollapsed !== undefined) localPatch.sidebarCollapsed = patch.sidebarCollapsed;
+  if (patch.windowBackdrop !== undefined) localPatch.windowBackdrop = patch.windowBackdrop;
+  if (patch.minimizeToTray !== undefined) localPatch.minimizeToTray = patch.minimizeToTray;
+  if (patch.updateMirror !== undefined) localPatch.updateMirror = patch.updateMirror;
+  if (Object.keys(localPatch).length > 0) {
+    updateLocals(localPatch);
+  }
+
+  const hasSyncablePatch = Object.keys(patch).some(
+    (k) =>
+      k !== "sidebarCollapsed" &&
+      k !== "windowBackdrop" &&
+      k !== "minimizeToTray" &&
+      k !== "updateMirror",
+  );
+  if (hasSyncablePatch) {
+    mutatedBeforeHydration = true;
+    persistStateNow();
+  }
 }
 
 function currentNavReturnEntry(): NavBackEntry {
@@ -773,9 +837,12 @@ function currentNavReturnEntry(): NavBackEntry {
 
 export function navigateTab(tab: NavTab): void {
   navBackStack.set([]);
+  navigatedBeforeHydration = true;
   if (tab !== "settings") {
+    modeSwitchedBeforeHydration = true;
     lastShapingTab.set(tab);
     appMode.set("shaping");
+    updateLocals({ lastAppMode: "shaping", lastShapingTab: tab }, { immediate: true });
   }
   activeTab.set(tab);
   selectedPipeId.set(null);
@@ -789,7 +856,9 @@ export function navigateTab(tab: NavTab): void {
 
 export function switchAppMode(mode: AppMode): void {
   navBackStack.set([]);
+  modeSwitchedBeforeHydration = true;
   appMode.set(mode);
+  updateLocals({ lastAppMode: mode }, { immediate: true });
   if (mode === "shaping") {
     activeTab.set(lastShapingTab());
   } else if (activeTab() === "settings") {
@@ -1479,6 +1548,7 @@ export async function shutdownCleanup(): Promise<void> {
   } catch {
     // Ignore
   }
+  captureQuicBlockActive.set(false);
   try {
     TrafficEngine.stopEngine();
   } catch {
@@ -1494,6 +1564,7 @@ export async function shutdownCleanup(): Promise<void> {
     persistTimer = null;
     persistStateNow();
   }
+  await flushLocalsNow();
 }
 
 export function startSimulationLoop(): () => void {
@@ -1516,6 +1587,10 @@ export function startSimulationLoop(): () => void {
     if (persistenceHydrated) {
       schedulePersistState();
     }
+    schedulePolicySync();
+  });
+  effect(() => {
+    void captureQuicBlockActive();
     schedulePolicySync();
   });
   startAgentApiBridge();

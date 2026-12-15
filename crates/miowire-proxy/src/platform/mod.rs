@@ -34,6 +34,9 @@ pub trait PlatformProxyConfig: Send + Sync {
     fn restore_system_proxy(&self) -> Result<(), String>;
     fn recover_dirty_system_proxy_if_needed(&self) -> Result<bool, String>;
     fn detect_local_upstreams(&self, exclude_port: Option<u16>) -> Vec<DetectedUpstream>;
+    fn detect_active_system_proxy(&self) -> Option<(String, String, u16)> {
+        None
+    }
 }
 
 pub trait PlatformCertStore: Send + Sync {

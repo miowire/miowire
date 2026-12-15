@@ -1,0 +1,347 @@
+import { mkdir, readFile, writeFile } from "fs/promises";
+import { Storage } from "nsh";
+import process from "process";
+import type {
+  AppMode,
+  NavTab,
+  UpdateMirrorId,
+  WindowBackdrop,
+} from "../types/miowire";
+
+export type ShapingTabId = Exclude<NavTab, "settings">;
+
+export interface CaptureUiLocals {
+  splitAxis: "horizontal" | "vertical";
+  viewMode: "sequence" | "tree";
+  inspectorMode: "split" | "tabs";
+  searchBody: boolean;
+  inspectorSize: number;
+}
+
+export interface LocalsSnapshot {
+  version: 1;
+  savedAt: number;
+  lastAppMode: AppMode;
+  lastShapingTab: ShapingTabId;
+  sidebarCollapsed: boolean;
+  windowBackdrop: WindowBackdrop;
+  minimizeToTray: boolean;
+  updateMirror: UpdateMirrorId;
+  captureUi: CaptureUiLocals;
+}
+
+export const LOCALS_STORAGE_KEY = "miowire.locals.v1";
+export const LOCAL_ONLY_PREF_KEYS = [
+  "sidebarCollapsed",
+  "windowBackdrop",
+  "minimizeToTray",
+  "updateMirror",
+] as const;
+
+export type LocalOnlyPrefKey = (typeof LOCAL_ONLY_PREF_KEYS)[number];
+
+export const DEFAULT_CAPTURE_UI_LOCALS: CaptureUiLocals = {
+  splitAxis: "horizontal",
+  viewMode: "sequence",
+  inspectorMode: "split",
+  searchBody: false,
+  inspectorSize: 440,
+};
+
+export const DEFAULT_LOCALS: LocalsSnapshot = {
+  version: 1,
+  savedAt: 0,
+  lastAppMode: "shaping",
+  lastShapingTab: "overview",
+  sidebarCollapsed: false,
+  windowBackdrop: "mica",
+  minimizeToTray: true,
+  updateMirror: "ghproxy",
+  captureUi: { ...DEFAULT_CAPTURE_UI_LOCALS },
+};
+
+function cloneLocals(src: LocalsSnapshot): LocalsSnapshot {
+  return {
+    ...src,
+    captureUi: { ...src.captureUi },
+  };
+}
+
+function isShapingTab(val: unknown): val is ShapingTabId {
+  return (
+    val === "overview" ||
+    val === "pipes" ||
+    val === "apps" ||
+    val === "rules" ||
+    val === "connections"
+  );
+}
+
+function isWindowBackdrop(val: unknown): val is WindowBackdrop {
+  return val === "auto" || val === "mica" || val === "acrylic" || val === "none";
+}
+
+function isUpdateMirror(val: unknown): val is UpdateMirrorId {
+  return val === "ghproxy" || val === "official";
+}
+
+function sanitizeCaptureUi(raw: unknown): Partial<CaptureUiLocals> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<CaptureUiLocals> = {};
+  if (obj.splitAxis === "horizontal" || obj.splitAxis === "vertical") {
+    out.splitAxis = obj.splitAxis;
+  }
+  if (obj.viewMode === "sequence" || obj.viewMode === "tree") {
+    out.viewMode = obj.viewMode;
+  }
+  if (obj.inspectorMode === "split" || obj.inspectorMode === "tabs") {
+    out.inspectorMode = obj.inspectorMode;
+  }
+  if (typeof obj.searchBody === "boolean") {
+    out.searchBody = obj.searchBody;
+  }
+  if (typeof obj.inspectorSize === "number" && Number.isFinite(obj.inspectorSize)) {
+    out.inspectorSize = Math.max(280, Math.min(1200, Math.round(obj.inspectorSize)));
+  }
+  return out;
+}
+
+export function sanitizeLocals(
+  raw: unknown,
+): Partial<Omit<LocalsSnapshot, "version" | "savedAt" | "captureUi">> & {
+  savedAt?: number;
+  captureUi?: Partial<CaptureUiLocals>;
+} {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<Omit<LocalsSnapshot, "version" | "savedAt" | "captureUi">> & {
+    savedAt?: number;
+    captureUi?: Partial<CaptureUiLocals>;
+  } = {};
+
+  if (typeof obj.savedAt === "number" && Number.isFinite(obj.savedAt)) {
+    out.savedAt = obj.savedAt;
+  }
+  if (obj.lastAppMode === "shaping" || obj.lastAppMode === "capture") {
+    out.lastAppMode = obj.lastAppMode;
+  }
+  if (isShapingTab(obj.lastShapingTab)) {
+    out.lastShapingTab = obj.lastShapingTab;
+  }
+  if (typeof obj.sidebarCollapsed === "boolean") {
+    out.sidebarCollapsed = obj.sidebarCollapsed;
+  }
+  if (isWindowBackdrop(obj.windowBackdrop)) {
+    out.windowBackdrop = obj.windowBackdrop;
+  }
+  if (typeof obj.minimizeToTray === "boolean") {
+    out.minimizeToTray = obj.minimizeToTray;
+  }
+  if (isUpdateMirror(obj.updateMirror)) {
+    out.updateMirror = obj.updateMirror;
+  }
+  if (obj.captureUi && typeof obj.captureUi === "object" && !Array.isArray(obj.captureUi)) {
+    const cap = sanitizeCaptureUi(obj.captureUi);
+    if (Object.keys(cap).length > 0) {
+      out.captureUi = cap;
+    }
+  }
+  return out;
+}
+
+export function getLocalsFilePath(): string | null {
+  try {
+    const dir = process.dataDir;
+    if (typeof dir !== "string" || !dir.trim()) return null;
+    const trimmed = dir.replace(/[/\\]+$/, "");
+    const sep = trimmed.includes("\\") ? "\\" : "/";
+    return `${trimmed}${sep}locals.json`;
+  } catch {
+    return null;
+  }
+}
+
+let currentLocals: LocalsSnapshot = cloneLocals(DEFAULT_LOCALS);
+let localsHydrated = false;
+let hydratePromise: Promise<{ locals: LocalsSnapshot; mutatedKeys: ReadonlySet<string> }> | null =
+  null;
+const mutatedKeys = new Set<string>();
+let writeTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function getLocalsSnapshot(): LocalsSnapshot {
+  return cloneLocals(currentLocals);
+}
+
+export async function persistLocalsNow(): Promise<void> {
+  if (!localsHydrated && mutatedKeys.size === 0) return;
+  let payload = "";
+  try {
+    currentLocals = {
+      ...currentLocals,
+      version: 1,
+      savedAt: Date.now(),
+    };
+    payload = JSON.stringify(currentLocals, null, 2);
+  } catch {
+    return;
+  }
+
+  try {
+    await Storage.setItem(LOCALS_STORAGE_KEY, payload);
+  } catch {
+    // Ignore Storage failures in restricted sandboxes
+  }
+
+  const filePath = getLocalsFilePath();
+  if (filePath) {
+    try {
+      const dataDir = process.dataDir;
+      if (typeof dataDir === "string" && dataDir.trim()) {
+        await mkdir(dataDir, { recursive: true });
+      }
+      await writeFile(filePath, payload);
+    } catch {
+      // Ignore file I/O errors in sandboxed / headless tests
+    }
+  }
+}
+
+function schedulePersistLocals(): void {
+  if (writeTimer !== null) clearTimeout(writeTimer);
+  writeTimer = setTimeout(() => {
+    writeTimer = null;
+    void persistLocalsNow();
+  }, 80);
+}
+
+export async function flushLocalsNow(): Promise<void> {
+  if (writeTimer !== null) {
+    clearTimeout(writeTimer);
+    writeTimer = null;
+  }
+  await persistLocalsNow();
+}
+
+export type LocalsPatch = Partial<Omit<LocalsSnapshot, "version" | "savedAt" | "captureUi">> & {
+  captureUi?: Partial<CaptureUiLocals>;
+};
+
+export function updateLocals(
+  patch: LocalsPatch,
+  opts?: { immediate?: boolean },
+): void {
+  const keys = Object.keys(patch) as (keyof LocalsPatch)[];
+  if (!localsHydrated) {
+    for (const k of keys) {
+      if (patch[k] !== undefined) {
+        mutatedKeys.add(String(k));
+      }
+    }
+  }
+
+  currentLocals = {
+    ...currentLocals,
+    ...(patch.lastAppMode !== undefined ? { lastAppMode: patch.lastAppMode } : {}),
+    ...(patch.lastShapingTab !== undefined ? { lastShapingTab: patch.lastShapingTab } : {}),
+    ...(patch.sidebarCollapsed !== undefined ? { sidebarCollapsed: patch.sidebarCollapsed } : {}),
+    ...(patch.windowBackdrop !== undefined ? { windowBackdrop: patch.windowBackdrop } : {}),
+    ...(patch.minimizeToTray !== undefined ? { minimizeToTray: patch.minimizeToTray } : {}),
+    ...(patch.updateMirror !== undefined ? { updateMirror: patch.updateMirror } : {}),
+    captureUi: patch.captureUi
+      ? { ...currentLocals.captureUi, ...sanitizeCaptureUi(patch.captureUi) }
+      : currentLocals.captureUi,
+  };
+
+  if (opts?.immediate) {
+    if (writeTimer !== null) {
+      clearTimeout(writeTimer);
+      writeTimer = null;
+    }
+    void persistLocalsNow();
+  } else {
+    schedulePersistLocals();
+  }
+}
+
+async function readLocalsRaw(): Promise<string | null> {
+  const filePath = getLocalsFilePath();
+  if (filePath) {
+    try {
+      const text = await readFile(filePath, "utf8");
+      if (text && text.trim()) {
+        return text;
+      }
+    } catch {
+      // File may not exist on first launch or be unsupported in sandbox
+    }
+  }
+
+  try {
+    const raw = await Storage.getItem(LOCALS_STORAGE_KEY);
+    if (raw && raw.trim()) {
+      return raw;
+    }
+  } catch {
+    // Ignore Storage read failures
+  }
+
+  return null;
+}
+
+export async function hydrateLocals(): Promise<{
+  locals: LocalsSnapshot;
+  mutatedKeys: ReadonlySet<string>;
+}> {
+  if (hydratePromise) return hydratePromise;
+
+  hydratePromise = (async () => {
+    try {
+      const raw = await readLocalsRaw();
+      const parsedPartial = raw ? sanitizeLocals(JSON.parse(raw)) : null;
+
+      if (parsedPartial) {
+        currentLocals = {
+          ...currentLocals,
+          ...(!mutatedKeys.has("lastAppMode") && parsedPartial.lastAppMode !== undefined
+            ? { lastAppMode: parsedPartial.lastAppMode }
+            : {}),
+          ...(!mutatedKeys.has("lastShapingTab") && parsedPartial.lastShapingTab !== undefined
+            ? { lastShapingTab: parsedPartial.lastShapingTab }
+            : {}),
+          ...(!mutatedKeys.has("sidebarCollapsed") && parsedPartial.sidebarCollapsed !== undefined
+            ? { sidebarCollapsed: parsedPartial.sidebarCollapsed }
+            : {}),
+          ...(!mutatedKeys.has("windowBackdrop") && parsedPartial.windowBackdrop !== undefined
+            ? { windowBackdrop: parsedPartial.windowBackdrop }
+            : {}),
+          ...(!mutatedKeys.has("minimizeToTray") && parsedPartial.minimizeToTray !== undefined
+            ? { minimizeToTray: parsedPartial.minimizeToTray }
+            : {}),
+          ...(!mutatedKeys.has("updateMirror") && parsedPartial.updateMirror !== undefined
+            ? { updateMirror: parsedPartial.updateMirror }
+            : {}),
+          captureUi:
+            !mutatedKeys.has("captureUi") && parsedPartial.captureUi
+              ? { ...currentLocals.captureUi, ...parsedPartial.captureUi }
+              : currentLocals.captureUi,
+        };
+      }
+    } catch {
+      // Fall back cleanly to defaults
+    } finally {
+      localsHydrated = true;
+    }
+
+    if (mutatedKeys.size > 0) {
+      await persistLocalsNow();
+    }
+
+    return {
+      locals: cloneLocals(currentLocals),
+      mutatedKeys: new Set(mutatedKeys),
+    };
+  })();
+
+  return hydratePromise;
+}

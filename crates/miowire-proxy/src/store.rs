@@ -453,6 +453,25 @@ impl CaptureStore {
         self.bump_revision();
     }
 
+    pub fn delete_flow(&self, id: u64) -> bool {
+        let removed = if let Ok(mut g) = self.inner.lock() {
+            if let Some(flow) = g.flows.remove(&id) {
+                flow.request_spool.cleanup();
+                flow.response_spool.cleanup();
+                g.order.retain(|&x| x != id);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if removed {
+            self.bump_revision();
+        }
+        removed
+    }
+
     pub fn clear(&self) {
         if let Ok(mut g) = self.inner.lock() {
             for (_, flow) in g.flows.drain() {

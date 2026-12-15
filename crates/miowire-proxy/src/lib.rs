@@ -543,4 +543,85 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    #[allow(deprecated)]
+    fn tls_client_reject_records_visible_error_flow() {
+        let dir = temp_dir("tls_reject");
+        let ctrl = ProxyController::new(&dir.join("ca"), dir.join("spool")).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let mut cfg = base_test_cfg();
+        cfg.decrypt_https = true;
+        let proxy_port = ctrl.start(cfg).unwrap();
+
+        rt.block_on(async move {
+            let mut tcp = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            tcp.write_all(b"CONNECT reject.example.test:443 HTTP/1.1\r\nHost: reject.example.test:443\r\n\r\n")
+                .await
+                .unwrap();
+            let mut head = [0u8; 64];
+            let n = tcp.read(&mut head).await.unwrap();
+            assert!(String::from_utf8_lossy(&head[..n]).contains("200"));
+
+            // Empty RootCertStore rejects our self-signed MioWire CA leaf certificate cleanly.
+            let tls_cfg = std::sync::Arc::new(
+                tokio_rustls::rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                    tokio_rustls::rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(tokio_rustls::rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+            );
+            let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+            let sn = tokio_rustls::rustls::pki_types::ServerName::try_from("reject.example.test").unwrap();
+            assert!(connector.connect(sn, tcp).await.is_err());
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        });
+
+        let list = ctrl.store().list(&FlowQuery::default());
+        assert_eq!(list.total_count, 1);
+        assert_eq!(list.flows[0].protocol, "TLS-ERR");
+        assert_eq!(list.flows[0].state, "error");
+        assert!(list.flows[0].error.as_deref().unwrap_or("").contains("Root CA"));
+
+        ctrl.stop().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_single_flow_removes_only_target() {
+        let dir = temp_dir("delete_flow");
+        let store = CaptureStore::new(dir.join("spool"), 100);
+        let mk = |host: &str| FlowSummary {
+            id: 0,
+            started_at_ms: 1000,
+            method: "GET".to_owned(),
+            scheme: "https".to_owned(),
+            host: host.to_owned(),
+            path: "/".to_owned(),
+            url: format!("https://{host}/"),
+            status: 200,
+            protocol: "H2".to_owned(),
+            content_type: "application/json".to_owned(),
+            req_bytes: 0,
+            resp_bytes: 2,
+            duration_ms: 5,
+            state: "completed".to_owned(),
+            process_pid: None,
+            process_name: String::new(),
+            process_path: String::new(),
+            message_count: 0,
+            error: None,
+        };
+        let id1 = store.begin_flow(mk("one.test"), Vec::new(), b"").unwrap();
+        let id2 = store.begin_flow(mk("two.test"), Vec::new(), b"").unwrap();
+        assert!(store.delete_flow(id1));
+        assert!(!store.delete_flow(id1));
+        let list = store.list(&FlowQuery::default());
+        assert_eq!(list.total_count, 1);
+        assert_eq!(list.flows[0].id, id2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

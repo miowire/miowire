@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wirefilter::{ExecutionContext, Filter, Scheme, TypedArray};
 
-use crate::packet::ParsedPacket;
+use crate::packet::{ParsedPacket, TransportProto};
 use crate::policy::{
     BlockDirection, BurstLossSnapshot, ChildBucketMode, DirectionalPipeSnapshot,
     EnginePolicySnapshot, FilterRuleSnapshot, GroupBandwidthMode, ImpairmentDirection, PipeAction,
@@ -274,6 +274,7 @@ pub struct CompiledPolicy {
     pub bypass_lan: bool,
     pub bypass_loopback: bool,
     pub bypass_dns: bool,
+    pub block_quic_udp443: bool,
     pub max_queue_bytes: u64,
     pub pipes: HashMap<String, PipeGroupSnapshot>,
     pub rules: Vec<CompiledFilterRule>,
@@ -364,6 +365,7 @@ impl CompiledPolicy {
             bypass_lan: snapshot.preferences.bypass_lan,
             bypass_loopback: snapshot.preferences.bypass_loopback,
             bypass_dns: snapshot.preferences.bypass_dns,
+            block_quic_udp443: snapshot.block_quic_udp443,
             max_queue_bytes: (snapshot.preferences.max_queue_mb.clamp(16, 512) as u64) * 1024 * 1024,
             pipes,
             rules: compiled_rules,
@@ -381,6 +383,10 @@ impl CompiledPolicy {
             }
         }
         !self.rules.is_empty() || !self.apps.is_empty()
+    }
+
+    pub fn has_active_enforcement(&self, now_ms: u64) -> bool {
+        self.block_quic_udp443 || self.has_shaping_rules(now_ms)
     }
 }
 
@@ -606,6 +612,16 @@ pub fn evaluate_packet(
     now: Instant,
     now_ms: u64,
 ) -> PacketVerdict {
+    // Capture-mode QUIC downgrade helper: drop outbound UDP:443 even if Shaping rules are empty/paused
+    if policy.block_quic_udp443
+        && pkt.proto == TransportProto::Udp
+        && pkt.outbound
+        && pkt.dst_port == 443
+        && !pkt.is_loopback
+    {
+        return PacketVerdict::Block;
+    }
+
     if !policy.engine_running || policy.global_bypass {
         return PacketVerdict::Bypass;
     }
@@ -951,6 +967,7 @@ mod tests {
             engine_running: true,
             global_bypass: false,
             global_expires_at: None,
+            block_quic_udp443: false,
             preferences: EnginePrefsSnapshot {
                 bypass_lan: true,
                 bypass_loopback: true,
@@ -1036,6 +1053,7 @@ mod tests {
             engine_running: true,
             global_bypass: false,
             global_expires_at: None,
+            block_quic_udp443: false,
             preferences: EnginePrefsSnapshot {
                 bypass_lan,
                 bypass_loopback,
@@ -1101,5 +1119,69 @@ mod tests {
             evaluate_packet(&p_lo_only, &mut st, &lo_pkt, None, None, now, 1000),
             PacketVerdict::Deliver { delayed: true, .. }
         ));
+    }
+
+    #[test]
+    fn block_quic_udp443_only_blocks_outbound_non_loopback_udp_443() {
+        let now = Instant::now();
+        let make_udp443_snapshot = |block_quic_udp443: bool| EnginePolicySnapshot {
+            engine_running: false,
+            global_bypass: true,
+            global_expires_at: None,
+            block_quic_udp443,
+            preferences: EnginePrefsSnapshot::default(),
+            pipes: Vec::new(),
+            apps: Vec::new(),
+            rules: Vec::new(),
+        };
+
+        let mut udp443_out = make_test_pkt(443, false, 1200);
+        udp443_out.proto = TransportProto::Udp;
+
+        let mut tcp443_out = make_test_pkt(443, false, 64);
+        tcp443_out.proto = TransportProto::Tcp;
+
+        let mut udp53_out = make_test_pkt(53, false, 80);
+        udp53_out.proto = TransportProto::Udp;
+
+        let mut udp443_in = udp443_out.clone();
+        udp443_in.outbound = false;
+
+        let mut udp443_loopback = udp443_out.clone();
+        udp443_loopback.remote_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+        udp443_loopback.is_remote_lan = true;
+        udp443_loopback.is_loopback = true;
+
+        let p_off = CompiledPolicy::compile(&make_udp443_snapshot(false));
+        let mut st = ShaperMutableState::default();
+        assert!(!p_off.has_active_enforcement(1000));
+        assert_eq!(
+            evaluate_packet(&p_off, &mut st, &udp443_out, None, None, now, 1000),
+            PacketVerdict::Bypass
+        );
+
+        let p_on = CompiledPolicy::compile(&make_udp443_snapshot(true));
+        assert!(!p_on.has_shaping_rules(1000));
+        assert!(p_on.has_active_enforcement(1000));
+        assert_eq!(
+            evaluate_packet(&p_on, &mut st, &udp443_out, None, None, now, 1000),
+            PacketVerdict::Block
+        );
+        assert_eq!(
+            evaluate_packet(&p_on, &mut st, &tcp443_out, None, None, now, 1000),
+            PacketVerdict::Bypass
+        );
+        assert_eq!(
+            evaluate_packet(&p_on, &mut st, &udp53_out, None, None, now, 1000),
+            PacketVerdict::Bypass
+        );
+        assert_eq!(
+            evaluate_packet(&p_on, &mut st, &udp443_in, None, None, now, 1000),
+            PacketVerdict::Bypass
+        );
+        assert_eq!(
+            evaluate_packet(&p_on, &mut st, &udp443_loopback, None, None, now, 1000),
+            PacketVerdict::Bypass
+        );
     }
 }

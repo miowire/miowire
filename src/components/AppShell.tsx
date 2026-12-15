@@ -25,6 +25,7 @@ import {
   UiPageTransition,
   UiStatusDot,
   UiToastStack,
+  UiTooltip,
   cardSurfaceClass,
   isDark,
   isWinAcrylic,
@@ -70,6 +71,7 @@ import {
   toasts,
   toggleEngine,
   toggleGlobalBypass,
+  updatePreferences,
 } from "../store/miowireStore";
 import {
   caDialogOpen,
@@ -113,6 +115,18 @@ const NAV_ITEMS: NavDef[] = [
 const NAV_ITEM_HEIGHT = 35;
 const NAV_ITEM_GAP = 4;
 const NAV_STRIDE = NAV_ITEM_HEIGHT + NAV_ITEM_GAP;
+
+interface AppModeDef {
+  id: "shaping" | "capture";
+  labelKey: TranslationKey;
+  icon: AnimatedNavIconKind;
+  shortcut: string;
+}
+
+const APP_MODES: AppModeDef[] = [
+  { id: "shaping", labelKey: "modeShapingFull", icon: "gauge", shortcut: "Ctrl+1" },
+  { id: "capture", labelKey: "modeCaptureFull", icon: "layers", shortcut: "Ctrl+2" },
+];
 
 export function AppShell() {
   const initialIdx = Math.max(
@@ -323,6 +337,43 @@ export function AppShell() {
     }
   };
 
+  const isSidebarCollapsed = () => Boolean(preferences().sidebarCollapsed);
+
+  const modeStatusTone = (id: "shaping" | "capture"): "success" | "warning" | "muted" => {
+    if (id === "capture") {
+      return captureStatus().running ? "success" : "muted";
+    }
+    return statusTone();
+  };
+
+  const currentModeDef = () =>
+    APP_MODES.find((m) => m.id === appMode()) ?? APP_MODES[0]!;
+
+  const currentModeTriggerKey = (): NavTriggerKey =>
+    appMode() === "capture" ? "captureMode" : "overview";
+
+  const renderModeMenuItems = () => (
+    <>
+      {APP_MODES.map((item) => (
+        <UiMenuItem
+          label={t(item.labelKey)}
+          icon={item.icon}
+          statusTone={modeStatusTone(item.id)}
+          shortcut={item.shortcut}
+          checked={appMode() === item.id && activeTab() !== "settings"}
+          onSelect={() => {
+            if (item.id === "capture" && appMode() === "capture" && activeTab() !== "settings") {
+              bumpNavIcon("captureMode");
+              bumpNavIcon("captureFlows");
+            } else {
+              switchAppMode(item.id);
+            }
+          }}
+        />
+      ))}
+    </>
+  );
+
   const pillSurfaceCls = () =>
     isWinAcrylic()
       ? "bg-white/48 hover:bg-white/68 border border-white/40 dark:bg-white/[0.08] dark:hover:bg-white/[0.14] dark:border-white/[0.12]"
@@ -338,7 +389,297 @@ export function AppShell() {
             : "bg-transparent"
       }`}
     >
-      {/* Left Borderless Apple Sidebar tailored for MioWire */}
+      {/* Left Unified Collapsible Sidebar (Both Shaping & Capture Modes) */}
+      {isSidebarCollapsed() ? (
+        <View class="w-[56px] shrink-0 flex-col items-center bg-transparent border-r border-black/[0.045] dark:border-white/[0.06]">
+          <View
+            desktop={{ windowDrag: true }}
+            style={{
+              height: desktopAvailable ? Math.max(titleBar().height || 0, 26) : 14,
+              width: "100%",
+            }}
+          />
+
+          <View class="flex-1 w-full flex-col items-center px-1.5 pb-2.5 gap-1.5 min-h-0">
+            <View class="py-0.5 flex-col items-center gap-1 shrink-0">
+              <View desktop={{ windowDrag: true }} class="w-[28px] h-[28px] rounded-[8px] overflow-hidden shadow-[0_2px_6px_rgba(0,0,0,0.16)]">
+                <MioWireEmblem size={28} />
+              </View>
+              <View
+                role="button"
+                accessible
+                accessibilityLabel="展开侧边栏"
+                tooltip={<UiTooltip text="展开侧边栏" placement="right" />}
+                onPress={() => updatePreferences({ sidebarCollapsed: false })}
+                class="w-[28px] h-[22px] rounded-[6px] items-center justify-center hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors"
+              >
+                <Icon name="chevronRight" size={12.5} color={dark() ? "#98989D" : "#5C5C62"} />
+              </View>
+            </View>
+
+            <UiMenu
+              align="start"
+              placement="right"
+              popupClass="min-w-[196px]"
+              trigger={
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel="切换工作模式"
+                  tooltip={
+                    <UiTooltip
+                      text={`${t("modeSwitchLabel")} · ${t(currentModeDef().labelKey)}`}
+                      placement="right"
+                    />
+                  }
+                  style={activeTab() !== "settings" ? { backgroundColor: accent().softBg } : undefined}
+                  class="w-[36px] h-[36px] rounded-[9px] items-center justify-center relative hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-all duration-150"
+                >
+                  {appMode() === "capture" ? (
+                    <AnimatedNavIcon
+                      kind="layers"
+                      size={16}
+                      color={
+                        activeTab() !== "settings"
+                          ? accent().icon
+                          : dark()
+                            ? "#AEAEB2"
+                            : "#515156"
+                      }
+                      trigger={() => navIconTriggers.get("captureMode")?.() ?? 0}
+                    />
+                  ) : (
+                    <AnimatedNavIcon
+                      kind="gauge"
+                      size={16}
+                      color={
+                        activeTab() !== "settings"
+                          ? accent().icon
+                          : dark()
+                            ? "#AEAEB2"
+                            : "#515156"
+                      }
+                      trigger={() => navIconTriggers.get("overview")?.() ?? 0}
+                    />
+                  )}
+                  {modeStatusTone(appMode()) !== "muted" && (
+                    <View
+                      class={`w-[6px] h-[6px] rounded-full absolute right-[4px] top-[4px] ${
+                        modeStatusTone(appMode()) === "warning"
+                          ? "bg-[#FF9500]"
+                          : "bg-[#34C759] dark:bg-[#30D158]"
+                      }`}
+                    />
+                  )}
+                </View>
+              }
+            >
+              {renderModeMenuItems()}
+            </UiMenu>
+
+            <View class="w-[24px] h-[1px] bg-black/[0.07] dark:bg-white/[0.09] my-0.5 shrink-0" />
+
+            {appMode() === "shaping" ? (
+              <View class="flex-col items-center gap-1 shrink-0">
+                {NAV_ITEMS.map((item) => {
+                  const selected = () => activeTab() === item.id;
+                  return (
+                    <View
+                      role="tab"
+                      accessible
+                      accessibilityLabel={item.ariaZh}
+                      tooltip={<UiTooltip text={t(item.labelKey)} placement="right" />}
+                      onPress={() => {
+                        if (selected()) {
+                          bumpNavIcon(item.id);
+                        } else {
+                          navigateTab(item.id);
+                        }
+                      }}
+                      style={selected() ? { backgroundColor: accent().softBg } : undefined}
+                      class="w-[36px] h-[36px] rounded-[9px] items-center justify-center hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-all duration-150"
+                    >
+                      <AnimatedNavIcon
+                        kind={item.icon}
+                        size={16}
+                        color={selected() ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
+                        trigger={() => navIconTriggers.get(item.id)?.() ?? 0}
+                      />
+                    </View>
+                  );
+                })}
+              </View>
+            ) : (
+              <View class="flex-col items-center gap-1 shrink-0">
+                <View
+                  role="tab"
+                  accessible
+                  accessibilityLabel={t("captureFlows")}
+                  tooltip={<UiTooltip text={t("captureFlows")} placement="right" />}
+                  onPress={() => {
+                    captureSubTab.set("flows");
+                    captureCategory.set("all");
+                    captureHostFilter.set("");
+                    captureProcessFilter.set("");
+                    bumpNavIcon("captureFlows");
+                    if (activeTab() === "settings") {
+                      switchAppMode("capture");
+                    }
+                  }}
+                  style={activeTab() !== "settings" ? { backgroundColor: accent().softBg } : undefined}
+                  class="w-[36px] h-[36px] rounded-[9px] items-center justify-center hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-all duration-150"
+                >
+                  <AnimatedNavIcon
+                    kind="activity"
+                    size={16}
+                    color={activeTab() !== "settings" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
+                    trigger={() => navIconTriggers.get("captureFlows")?.() ?? 0}
+                  />
+                </View>
+
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel="展开筛选侧栏"
+                  tooltip={<UiTooltip text="展开域名与进程筛选栏" placement="right" />}
+                  onPress={() => updatePreferences({ sidebarCollapsed: false })}
+                  class={`w-[36px] h-[36px] rounded-[9px] items-center justify-center relative transition-all duration-150 ${
+                    captureHostFilter() || captureProcessFilter()
+                      ? "bg-black/[0.07] dark:bg-white/[0.12]"
+                      : "hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+                  }`}
+                >
+                  <Icon
+                    name="filter"
+                    size={15}
+                    color={
+                      captureHostFilter() || captureProcessFilter()
+                        ? accent().icon
+                        : dark()
+                          ? "#AEAEB2"
+                          : "#515156"
+                    }
+                  />
+                  {(captureHostFilter() || captureProcessFilter()) && (
+                    <View
+                      class="w-[6px] h-[6px] rounded-full absolute right-[4px] top-[4px]"
+                      style={{ backgroundColor: accent().solid }}
+                    />
+                  )}
+                </View>
+              </View>
+            )}
+
+            <View class="flex-1" />
+
+            {appMode() === "capture" && activeTab() !== "settings" ? (
+              <View
+                role="button"
+                accessible
+                accessibilityLabel="查看证书状态"
+                tooltip={
+                  <UiTooltip
+                    text={`${captureStatus().running ? `监听 :${captureStatus().port}` : t("captureStoppedStatus")} · ${captureStatus().caTrusted ? t("captureCaTrusted") : t("captureCaUntrusted")}`}
+                    placement="right"
+                  />
+                }
+                onPress={() => {
+                  void refreshCaptureCaStatusAction();
+                  caDialogOpen.set(true);
+                }}
+                class="w-[36px] h-[36px] rounded-[9px] items-center justify-center relative hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-all duration-150"
+              >
+                <Icon
+                  name="shield"
+                  size={15}
+                  color={captureStatus().caTrusted ? (dark() ? "#30D158" : "#248A3D") : (dark() ? "#FF9F0A" : "#C96400")}
+                />
+                <View
+                  class={`w-[6px] h-[6px] rounded-full absolute right-[4px] top-[4px] ${
+                    captureStatus().running ? "bg-[#34C759] dark:bg-[#30D158]" : "bg-[#AEAEB2]"
+                  }`}
+                />
+              </View>
+            ) : (
+              <View
+                role="button"
+                accessible
+                accessibilityLabel={
+                  !engineRunning() ? "启动驱动" : globalBypass() ? "恢复控流" : "暂停控流"
+                }
+                tooltip={
+                  <UiTooltip
+                    text={`${statusLabel()} · ${!engineRunning() ? t("btnStartDriver") : globalBypass() ? t("btnResumeShaping") : t("btnBypassAll")}`}
+                    placement="right"
+                  />
+                }
+                onPress={() => {
+                  if (!engineRunning()) toggleEngine();
+                  else toggleGlobalBypass();
+                }}
+                class={`w-[36px] h-[36px] rounded-[9px] items-center justify-center relative transition-all duration-150 ${
+                  !engineRunning()
+                    ? "bg-[#34C759]/14 hover:bg-[#34C759]/22"
+                    : globalBypass()
+                      ? "bg-[#FF9500]/16 hover:bg-[#FF9500]/24"
+                      : "hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+                }`}
+              >
+                <Icon
+                  name={!engineRunning() || globalBypass() ? "play" : "pause"}
+                  size={14}
+                  color={
+                    !engineRunning()
+                      ? dark()
+                        ? "#30D158"
+                        : "#248A3D"
+                      : globalBypass()
+                        ? dark()
+                          ? "#FF9F0A"
+                          : "#C96400"
+                        : accent().icon
+                  }
+                />
+                <View
+                  class={`w-[6px] h-[6px] rounded-full absolute right-[4px] top-[4px] ${
+                    !engineRunning()
+                      ? "bg-[#AEAEB2]"
+                      : globalBypass()
+                        ? "bg-[#FF9500]"
+                        : "bg-[#34C759] dark:bg-[#30D158]"
+                  }`}
+                />
+              </View>
+            )}
+
+            <View
+              role="tab"
+              accessible
+              accessibilityLabel="设置"
+              tooltip={<UiTooltip text={t("navSettings")} placement="right" />}
+              onPress={() => {
+                if (activeTab() === "settings") {
+                  bumpNavIcon("settings");
+                } else {
+                  navigateTab("settings");
+                }
+              }}
+              style={activeTab() === "settings" ? { backgroundColor: accent().softBg } : undefined}
+              class="w-[36px] h-[36px] rounded-[9px] items-center justify-center relative hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-all duration-150"
+            >
+              <AnimatedNavIcon
+                kind="settings"
+                size={16}
+                color={activeTab() === "settings" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
+                trigger={() => navIconTriggers.get("settings")?.() ?? 0}
+              />
+              {(updatePhase() === "available" || updatePhase() === "ready") && (
+                <View class="w-[6px] h-[6px] rounded-full bg-[#007AFF] dark:bg-[#0A84FF] absolute right-[4px] top-[4px]" />
+              )}
+            </View>
+          </View>
+        </View>
+      ) : (
       <View class="w-[210px] shrink-0 flex-col bg-transparent">
         <View
           desktop={{ windowDrag: true }}
@@ -349,89 +690,82 @@ export function AppShell() {
         />
 
         <View class="flex-1 flex-col px-3 pb-3 min-h-0">
-          {/* Compact Brand Lockup */}
-          <View desktop={{ windowDrag: true }} class="flex-row items-center gap-2.5 px-2 pb-2.5 shrink-0">
-            <View class="w-[30px] h-[30px] rounded-[9px] overflow-hidden shadow-[0_2px_6px_rgba(0,0,0,0.16)] shrink-0">
-              <MioWireEmblem size={30} />
+          {/* Compact Brand Lockup + Unified Collapse Toggle */}
+          <View desktop={{ windowDrag: true }} class="flex-row items-center justify-between gap-2 px-2 pb-2.5 shrink-0">
+            <View class="flex-row items-center gap-2.5 min-w-0">
+              <View class="w-[30px] h-[30px] rounded-[9px] overflow-hidden shadow-[0_2px_6px_rgba(0,0,0,0.16)] shrink-0">
+                <MioWireEmblem size={30} />
+              </View>
+              <View class="flex-col min-w-0 justify-center">
+                <Text class="text-[14.5px] font-bold tracking-[-0.02em] text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                  MioWire
+                </Text>
+              </View>
             </View>
-            <View class="flex-col min-w-0 justify-center">
-              <Text class="text-[14.5px] font-bold tracking-[-0.02em] text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
-                MioWire
-              </Text>
+
+            <View desktop={{ windowDrag: false }}>
+              <View
+                role="button"
+                accessible
+                accessibilityLabel="收起侧边栏"
+                tooltip={<UiTooltip text="收起侧边栏" placement="right" />}
+                onPress={() => updatePreferences({ sidebarCollapsed: true })}
+                class="w-[26px] h-[26px] rounded-[7px] items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.09] shrink-0"
+              >
+                <Icon name="chevronLeft" size={13.5} color={dark() ? "#98989D" : "#5C5C62"} />
+              </View>
             </View>
           </View>
 
-          {/* Compact 2-Mode Switcher (Shaping | Capture) */}
-          <View class="mb-2.5 p-0.5 rounded-[10px] bg-black/[0.05] dark:bg-white/[0.075] border border-black/[0.04] dark:border-white/[0.06] flex-row items-center gap-1 shrink-0">
-            <View
-              role="tab"
-              accessible
-              accessibilityLabel="流控模式"
-              onPress={() => switchAppMode("shaping")}
-              class={`flex-1 h-[28px] px-2 rounded-[8px] flex-row items-center justify-center gap-1.5 transition-all duration-150 ${
-                appMode() === "shaping"
-                  ? "bg-white/95 dark:bg-white/[0.15] shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
-                  : "hover:bg-black/[0.035] dark:hover:bg-white/[0.05]"
-              }`}
+          {/* MyDouyin-style Dropdown Workspace Mode Switcher */}
+          <View class="mb-2.5 shrink-0">
+            <UiMenu
+              align="start"
+              placement="bottom"
+              popupClass="w-[186px] min-w-[186px]"
+              trigger={
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel="切换工作模式"
+                  class="h-[34px] px-2 rounded-[10px] bg-black/[0.045] hover:bg-black/[0.075] dark:bg-white/[0.07] dark:hover:bg-white/[0.11] border border-black/[0.05] dark:border-white/[0.08] flex-row items-center justify-between gap-2 transition-colors"
+                >
+                  <View class="flex-row items-center gap-2 min-w-0 flex-1">
+                    <View
+                      style={{ backgroundColor: accent().softBg }}
+                      class="w-[22px] h-[22px] rounded-[6px] items-center justify-center shrink-0"
+                    >
+                      {appMode() === "capture" ? (
+                        <AnimatedNavIcon
+                          kind="layers"
+                          size={13}
+                          color={accent().icon}
+                          trigger={() => navIconTriggers.get("captureMode")?.() ?? 0}
+                        />
+                      ) : (
+                        <AnimatedNavIcon
+                          kind="gauge"
+                          size={13}
+                          color={accent().icon}
+                          trigger={() => navIconTriggers.get("overview")?.() ?? 0}
+                        />
+                      )}
+                    </View>
+                    <Text class="text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                      {t(currentModeDef().labelKey)}
+                    </Text>
+                    <UiStatusDot tone={modeStatusTone(appMode())} />
+                  </View>
+                  <Icon
+                    name="chevronDown"
+                    size={12.5}
+                    color={dark() ? "#98989D" : "#5C5C62"}
+                  />
+                </View>
+              }
             >
-              <View
-                class={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  !engineRunning()
-                    ? "bg-[#AEAEB2]"
-                    : globalBypass()
-                      ? "bg-[#FF9500]"
-                      : "bg-[#34C759] dark:bg-[#30D158]"
-                }`}
-              />
-              <Text
-                class={`text-[12px] truncate ${
-                  appMode() === "shaping"
-                    ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
-                    : "font-medium text-[#515156] dark:text-[#AEAEB2]"
-                }`}
-              >
-                {t("modeShaping")}
-              </Text>
-            </View>
-
-            <View
-              role="tab"
-              accessible
-              accessibilityLabel="抓包模式"
-              onPress={() => {
-                if (appMode() === "capture" && activeTab() !== "settings") {
-                  bumpNavIcon("captureMode");
-                  bumpNavIcon("captureFlows");
-                } else {
-                  switchAppMode("capture");
-                }
-              }}
-              class={`flex-1 h-[28px] px-2 rounded-[8px] flex-row items-center justify-center gap-1.5 transition-all duration-150 ${
-                appMode() === "capture"
-                  ? "bg-white/95 dark:bg-white/[0.15] shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
-                  : "hover:bg-black/[0.035] dark:hover:bg-white/[0.05]"
-              }`}
-            >
-              {captureStatus().running ? (
-                <View class="w-1.5 h-1.5 rounded-full bg-[#34C759] dark:bg-[#30D158] shrink-0" />
-              ) : (
-                <AnimatedNavIcon
-                  kind="layers"
-                  size={12.5}
-                  color={appMode() === "capture" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
-                  trigger={() => navIconTriggers.get("captureMode")?.() ?? 0}
-                />
-              )}
-              <Text
-                class={`text-[12px] truncate ${
-                  appMode() === "capture"
-                    ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
-                    : "font-medium text-[#515156] dark:text-[#AEAEB2]"
-                }`}
-              >
-                {t("modeCapture")}
-              </Text>
-            </View>
+              {renderModeMenuItems()}
+            </UiMenu>
           </View>
 
           <View class="mb-2 mx-1 h-[1px] bg-black/[0.06] dark:bg-white/[0.08]" />
@@ -507,54 +841,56 @@ export function AppShell() {
             </View>
           ) : (
             <View class="flex-1 flex-col gap-1 min-h-0">
-              <View
-                role="tab"
-                accessible
-                accessibilityLabel={t("captureFlows")}
-                onPress={() => {
-                  captureSubTab.set("flows");
-                  captureCategory.set("all");
-                  captureHostFilter.set("");
-                  captureProcessFilter.set("");
-                  bumpNavIcon("captureFlows");
-                  if (activeTab() === "settings") {
-                    switchAppMode("capture");
-                  }
-                }}
-                class={`h-[33px] px-3 rounded-[9px] flex-row items-center justify-between transition-all duration-150 ${
-                  activeTab() !== "settings" && captureCategory() === "all" && !captureHostFilter() && !captureProcessFilter()
-                    ? "bg-black/[0.08] dark:bg-white/[0.13] border border-black/[0.03] dark:border-white/[0.05]"
-                    : "hover:bg-black/[0.045] dark:hover:bg-white/[0.065]"
-                }`}
-              >
-                <View class="flex-row items-center gap-2.5 min-w-0">
-                  <AnimatedNavIcon
-                    kind="activity"
-                    size={16}
-                    color={activeTab() !== "settings" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
-                    trigger={() => navIconTriggers.get("captureFlows")?.() ?? 0}
-                  />
-                  <Text
-                    class={`text-[12.5px] truncate ${
-                      activeTab() !== "settings" && captureCategory() === "all"
-                        ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
-                        : "font-medium text-[#3A3A3C] dark:text-[#E5E5EA]"
-                    }`}
-                  >
-                    {t("captureFlows")}
-                  </Text>
-                </View>
-
-                {captureTotalCount() > 0 && (
-                  <View class="px-1.5 py-0.5 rounded-full bg-black/[0.07] dark:bg-white/[0.13]">
+              <View class="flex-row items-center gap-1 shrink-0">
+                <View
+                  role="tab"
+                  accessible
+                  accessibilityLabel={t("captureFlows")}
+                  onPress={() => {
+                    captureSubTab.set("flows");
+                    captureCategory.set("all");
+                    captureHostFilter.set("");
+                    captureProcessFilter.set("");
+                    bumpNavIcon("captureFlows");
+                    if (activeTab() === "settings") {
+                      switchAppMode("capture");
+                    }
+                  }}
+                  class={`flex-1 min-w-0 h-[33px] px-2.5 rounded-[9px] flex-row items-center justify-between transition-all duration-150 ${
+                    activeTab() !== "settings" && captureCategory() === "all" && !captureHostFilter() && !captureProcessFilter()
+                      ? "bg-black/[0.08] dark:bg-white/[0.13] border border-black/[0.03] dark:border-white/[0.05]"
+                      : "hover:bg-black/[0.045] dark:hover:bg-white/[0.065]"
+                  }`}
+                >
+                  <View class="flex-row items-center gap-2 min-w-0">
+                    <AnimatedNavIcon
+                      kind="activity"
+                      size={15}
+                      color={activeTab() !== "settings" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
+                      trigger={() => navIconTriggers.get("captureFlows")?.() ?? 0}
+                    />
                     <Text
-                      class="text-[10.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
-                      style={TABULAR_NUMS_STYLE}
+                      class={`text-[12.5px] truncate ${
+                        activeTab() !== "settings" && captureCategory() === "all"
+                          ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                          : "font-medium text-[#3A3A3C] dark:text-[#E5E5EA]"
+                      }`}
                     >
-                      {captureTotalCount()}
+                      {t("captureFlows")}
                     </Text>
                   </View>
-                )}
+
+                  {captureTotalCount() > 0 && (
+                    <View class="px-1.5 py-0.5 rounded-full bg-black/[0.07] dark:bg-white/[0.13]">
+                      <Text
+                        class="text-[10.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                        style={TABULAR_NUMS_STYLE}
+                      >
+                        {captureTotalCount()}
+                      </Text>
+                    </View>
+                  )}
+                </View>
               </View>
 
               <Scroll class="flex-1 min-h-0" contentClass="flex-col gap-2 pt-1 pb-1">
@@ -870,6 +1206,7 @@ export function AppShell() {
           </View>
         </View>
       </View>
+      )}
 
       {/* Main Content Area with Borderless Drag Bar & Secondary Breadcrumb Back Button */}
       <View class="flex-1 flex-col min-w-0 min-h-0 bg-transparent">
@@ -916,28 +1253,7 @@ export function AppShell() {
           {/* Right Slot: Active Mode Status Pill (Safely Left of Window Caption Controls) */}
           <View class="flex-1 min-w-0 flex-row items-center justify-end">
             <View desktop={{ windowDrag: false }}>
-              {appMode() === "capture" && activeTab() !== "settings" ? (
-                captureStatus().running && (
-                  <View
-                    role="button"
-                    accessible
-                    accessibilityLabel="抓包与证书状态"
-                    onPress={() => {
-                      void refreshCaptureCaStatusAction();
-                      caDialogOpen.set(true);
-                    }}
-                    class={`flex-row items-center gap-1.5 px-2.5 py-1 rounded-full transition-colors duration-150 ${pillSurfaceCls()}`}
-                  >
-                    <View class="w-1.5 h-1.5 rounded-full shrink-0 bg-[#34C759] dark:bg-[#30D158]" />
-                    <Text
-                      class="text-[11.5px] font-medium truncate text-[#515156] dark:text-[#98989D]"
-                      style={TABULAR_NUMS_STYLE}
-                    >
-                      {`MITM :${captureStatus().port}`}
-                    </Text>
-                  </View>
-                )
-              ) : (
+              {appMode() === "capture" && activeTab() !== "settings" ? null : (
                 <View
                   role="button"
                   accessible

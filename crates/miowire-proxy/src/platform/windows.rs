@@ -204,6 +204,65 @@ fn write_backup(path: &Path, snap: &ProxyBackupSnapshot) -> Result<(), String> {
     fs::write(path, json).map_err(|e| format!("write proxy backup failed: {e}"))
 }
 
+fn parse_host_port_entry(entry: &str, default_proto: &str) -> Option<(String, String, u16)> {
+    let mut s = entry.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut proto = default_proto.to_owned();
+    if let Some(rest) = s.strip_prefix("http://") {
+        proto = "http".to_owned();
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix("https://") {
+        proto = "http".to_owned();
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix("socks5://") {
+        proto = "socks5".to_owned();
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix("socks://") {
+        proto = "socks5".to_owned();
+        s = rest;
+    }
+    let s = s.trim_end_matches('/');
+    let (host, port_str) = s.rsplit_once(':')?;
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return None;
+    }
+    let port: u16 = port_str.trim().parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((proto, host.to_owned(), port))
+}
+
+fn parse_windows_proxy_server(raw: &str) -> Option<(String, String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') {
+        return parse_host_port_entry(trimmed, "http");
+    }
+    let mut https_candidate = None;
+    let mut http_candidate = None;
+    let mut socks_candidate = None;
+    for part in trimmed.split(';') {
+        let Some((scheme, target)) = part.split_once('=') else {
+            continue;
+        };
+        let key = scheme.trim().to_ascii_lowercase();
+        if key == "http" && http_candidate.is_none() {
+            http_candidate = parse_host_port_entry(target, "http");
+        } else if key == "https" && https_candidate.is_none() {
+            https_candidate = parse_host_port_entry(target, "http");
+        } else if (key == "socks" || key == "socks5") && socks_candidate.is_none() {
+            socks_candidate = parse_host_port_entry(target, "socks5");
+        }
+    }
+    http_candidate.or(https_candidate).or(socks_candidate)
+}
+
 fn apply_snapshot(snap: &ProxyBackupSnapshot) -> Result<(), String> {
     let hkey = open_internet_settings(KEY_READ | KEY_WRITE)?;
     let res = (|| {
@@ -321,6 +380,18 @@ impl PlatformProxyConfig for WindowsPlatform {
         }
         self.restore_system_proxy()?;
         Ok(true)
+    }
+
+    fn detect_active_system_proxy(&self) -> Option<(String, String, u16)> {
+        let hkey = open_internet_settings(KEY_READ).ok()?;
+        let enabled = reg_read_dword(hkey, "ProxyEnable").unwrap_or(0);
+        let server = reg_read_sz(hkey, "ProxyServer");
+        unsafe { RegCloseKey(hkey) };
+        if enabled != 1 {
+            return None;
+        }
+        let raw = server?;
+        parse_windows_proxy_server(&raw)
     }
 
     fn detect_local_upstreams(&self, exclude_port: Option<u16>) -> Vec<DetectedUpstream> {

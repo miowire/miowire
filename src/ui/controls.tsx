@@ -29,6 +29,7 @@ import {
   Slider,
   Submenu,
   Switch,
+  Tooltip,
   Tree,
   type DataTableCell,
   type DataTableClasses,
@@ -392,6 +393,9 @@ export function AppleButton(props: {
   onPress?: () => void;
   class?: string;
   accessibilityLabel?: string;
+  tooltip?: string;
+  tooltipPlacement?: "top" | "bottom" | "left" | "right";
+  testID?: string;
 }) {
   const variant = () => (props.variant === "outline" ? "secondary" : (props.variant ?? "secondary"));
   const size = () => props.size ?? "md";
@@ -456,10 +460,14 @@ export function AppleButton(props: {
 
   return (
     <View
+      testID={props.testID}
       role="button"
       accessible
       accessibilityState={props.disabled ? { disabled: true } : undefined}
       accessibilityLabel={props.accessibilityLabel ?? props.label ?? "Button"}
+      tooltip={
+        props.tooltip ? <UiTooltip text={props.tooltip} placement={props.tooltipPlacement} /> : undefined
+      }
       style={
         variant() === "primary"
           ? { backgroundColor: accent().solid }
@@ -500,6 +508,9 @@ export function CircularIconButton(props: {
   variant?: "secondary" | "ghost" | "outline" | "destructive";
   size?: "sm" | "md";
   class?: string;
+  tooltip?: string;
+  tooltipPlacement?: "top" | "bottom" | "left" | "right";
+  testID?: string;
 }) {
   const dark = () => isDark();
   const size = () => props.size ?? "md";
@@ -527,10 +538,14 @@ export function CircularIconButton(props: {
 
   return (
     <View
+      testID={props.testID}
       role="button"
       accessible
       accessibilityState={props.disabled ? { disabled: true } : undefined}
       accessibilityLabel={props.accessibilityLabel}
+      tooltip={
+        props.tooltip ? <UiTooltip text={props.tooltip} placement={props.tooltipPlacement} /> : undefined
+      }
       onPress={() => {
         if (!props.disabled) props.onPress?.();
       }}
@@ -544,6 +559,115 @@ export function CircularIconButton(props: {
 }
 
 export const UiIconButton = CircularIconButton;
+
+export function UiTooltip(props: {
+  text: string;
+  placement?: "top" | "bottom" | "left" | "right";
+  delay?: number;
+}) {
+  return (
+    <Tooltip
+      placement={props.placement ?? "bottom"}
+      offset={6}
+      delay={props.delay ?? 320}
+      class="px-2 py-1 rounded-[7px] bg-[#1D1D1F]/95 dark:bg-[#2C2C2E]/96 border border-black/[0.12] dark:border-white/[0.14] shadow-[0_4px_14px_rgba(0,0,0,0.22)] transition-opacity duration-120 motion-reduce:transition-none"
+      startingClass="opacity-0"
+      endingClass="opacity-0"
+    >
+      <Text class="text-[11px] font-medium text-white dark:text-[#F5F5F7]">
+        {props.text}
+      </Text>
+    </Tooltip>
+  );
+}
+
+export function UiToolbarIconButton(props: {
+  icon: IconName;
+  tooltip: string;
+  accessibilityLabel?: string;
+  testID?: string;
+  onPress?: () => void;
+  disabled?: boolean;
+  active?: boolean;
+  tone?: "default" | "accent" | "success" | "warning" | "destructive";
+  dotTone?: "success" | "warning" | "destructive" | "accent" | null;
+  tooltipPlacement?: "top" | "bottom" | "left" | "right";
+  class?: string;
+}) {
+  const dark = () => isDark();
+  const accent = () => useAccentPalette();
+  const effectiveTone = () => (props.active && (!props.tone || props.tone === "default") ? "accent" : (props.tone ?? "default"));
+
+  const surfaceCls = () => {
+    switch (effectiveTone()) {
+      case "accent":
+        return "hover:opacity-90";
+      case "success":
+        return "bg-[#34C759]/14 hover:bg-[#34C759]/22 dark:bg-[#30D158]/18 dark:hover:bg-[#30D158]/26";
+      case "warning":
+        return "bg-[#FF9500]/16 hover:bg-[#FF9500]/24 dark:bg-[#FF9F0A]/20 dark:hover:bg-[#FF9F0A]/28";
+      case "destructive":
+        return "bg-[#FF3B30]/14 hover:bg-[#FF3B30]/22 dark:bg-[#FF453A]/18 dark:hover:bg-[#FF453A]/26";
+      default:
+        return "bg-transparent hover:bg-black/[0.06] dark:hover:bg-white/[0.09]";
+    }
+  };
+
+  const iconColor = () => {
+    switch (effectiveTone()) {
+      case "accent":
+        return accent().icon;
+      case "success":
+        return dark() ? "#30D158" : "#248A3D";
+      case "warning":
+        return dark() ? "#FF9F0A" : "#C96400";
+      case "destructive":
+        return dark() ? "#FF6961" : "#C92A22";
+      default:
+        return dark() ? "#E5E5EA" : "#1D1D1F";
+    }
+  };
+
+  const dotStyle = () => {
+    if (!props.dotTone) return undefined;
+    switch (props.dotTone) {
+      case "success":
+        return { backgroundColor: dark() ? "#30D158" : "#34C759" };
+      case "warning":
+        return { backgroundColor: dark() ? "#FF9F0A" : "#FF9500" };
+      case "destructive":
+        return { backgroundColor: dark() ? "#FF453A" : "#FF3B30" };
+      case "accent":
+        return { backgroundColor: accent().solid };
+    }
+  };
+
+  return (
+    <View
+      testID={props.testID}
+      role="button"
+      accessible
+      accessibilityState={props.disabled ? { disabled: true } : undefined}
+      accessibilityLabel={props.accessibilityLabel ?? props.tooltip}
+      tooltip={<UiTooltip text={props.tooltip} placement={props.tooltipPlacement ?? "bottom"} />}
+      style={effectiveTone() === "accent" ? { backgroundColor: accent().softBg } : undefined}
+      onPress={() => {
+        if (!props.disabled) props.onPress?.();
+      }}
+      class={`w-[28px] h-[28px] rounded-[7px] items-center justify-center relative shrink-0 transition-all duration-150 active:scale-[0.94] motion-reduce:active:scale-100 motion-reduce:transition-none ${surfaceCls()} ${
+        props.disabled ? "opacity-40" : ""
+      } ${props.class ?? ""}`}
+    >
+      <Icon name={props.icon} size={14} color={iconColor()} />
+      {props.dotTone && (
+        <View
+          class="w-[6px] h-[6px] rounded-full absolute right-[3px] top-[3px]"
+          style={dotStyle()}
+        />
+      )}
+    </View>
+  );
+}
 
 export function AppleSwitch(props: {
   checked: boolean;
@@ -788,8 +912,11 @@ export function AppleInput(props: {
   invalid?: boolean;
   multiline?: boolean;
   code?: boolean;
+  compact?: boolean;
+  clearable?: boolean;
   disabled?: boolean;
   accessibilityLabel?: string;
+  testID?: string;
   class?: string;
 }) {
   const dark = () => isDark();
@@ -806,21 +933,22 @@ export function AppleInput(props: {
 
   return (
     <View
-      class={`flex-row items-center gap-2 rounded-[9px] px-3 ${inputSurfaceClass()} ${
+      class={`flex-row items-center ${props.compact && !props.multiline ? "gap-1.5 rounded-[8px] px-2.5 h-[28px]" : "gap-2 rounded-[9px] px-3"} ${inputSurfaceClass()} ${
         props.invalid
           ? "border-[#FF3B30] dark:border-[#FF453A]"
           : "focus-within:border-[#007AFF] dark:focus-within:border-[#0A84FF]"
-      } ${props.multiline ? "py-2 h-[84px] items-start" : "h-[34px]"} ${
+      } ${props.multiline ? "py-2 h-[84px] items-start" : props.compact ? "h-[28px]" : "h-[34px]"} ${
         props.disabled ? "opacity-45" : ""
       } ${props.class ?? ""}`}
     >
       {props.icon && (
         <View class={props.multiline ? "pt-0.5 shrink-0" : "shrink-0"}>
-          <Icon name={props.icon} size={14} color={dark() ? "#8E8E93" : "#5C5C62"} />
+          <Icon name={props.icon} size={props.compact ? 13 : 14} color={dark() ? "#8E8E93" : "#5C5C62"} />
         </View>
       )}
       {[rev()].map(() => (
         <Input
+          testID={props.testID}
           defaultValue={lastSynced}
           placeholder={props.placeholder}
           multiline={props.multiline}
@@ -832,11 +960,27 @@ export function AppleInput(props: {
             lastSynced = value;
             props.onChange(value);
           }}
-          class={`flex-1 min-w-0 text-[13px] text-[#1D1D1F] dark:text-[#F5F5F7] ${
-            props.multiline ? "h-[68px]" : "h-[30px]"
+          class={`flex-1 min-w-0 text-[#1D1D1F] dark:text-[#F5F5F7] ${
+            props.multiline
+              ? "h-[68px] text-[13px]"
+              : props.compact
+                ? "h-[24px] text-[12px]"
+                : "h-[30px] text-[13px]"
           }`}
         />
       ))}
+      {props.clearable && props.value.length > 0 && !props.disabled && (
+        <View
+          role="button"
+          accessible
+          accessibilityLabel="清空输入"
+          tooltip={<UiTooltip text="清空搜索" placement="bottom" />}
+          onPress={() => props.onChange("")}
+          class="w-[18px] h-[18px] rounded-full items-center justify-center hover:bg-black/[0.08] dark:hover:bg-white/[0.12] shrink-0"
+        >
+          <Icon name="x" size={11} color={dark() ? "#98989D" : "#5C5C62"} />
+        </View>
+      )}
     </View>
   );
 }
@@ -1170,12 +1314,15 @@ export function UiMenu(props: {
   trigger: JSX.Element;
   children: JSX.Element;
   align?: "start" | "center" | "end";
+  placement?: "bottom" | "top" | "left" | "right";
+  popupClass?: string;
 }) {
   return (
     <Menu
       align={props.align ?? "start"}
+      placement={props.placement ?? "bottom"}
       offset={4}
-      popupClass={`${POPUP_SURFACE_CLASS} min-w-[184px] ${POPUP_TRANSITION_CLASS}`}
+      popupClass={`${POPUP_SURFACE_CLASS} ${props.popupClass ?? "min-w-[184px]"} ${POPUP_TRANSITION_CLASS}`}
       {...POPUP_MOTION_PROPS}
       trigger={props.trigger}
     >
@@ -1190,6 +1337,8 @@ export function UiMenuItem(props: {
   destructive?: boolean;
   disabled?: boolean;
   checked?: boolean;
+  shortcut?: string;
+  statusTone?: "success" | "warning" | "muted";
   onSelect: () => void;
 }) {
   const dark = () => isDark();
@@ -1219,7 +1368,7 @@ export function UiMenuItem(props: {
         />
       )}
       <Text
-        class={`text-[12.5px] flex-1 truncate ${
+        class={`text-[12.5px] flex-1 min-w-0 truncate ${
           props.destructive
             ? "text-[#FF3B30] dark:text-[#FF453A]"
             : "text-[#1D1D1F] dark:text-[#F5F5F7]"
@@ -1227,6 +1376,15 @@ export function UiMenuItem(props: {
       >
         {props.label}
       </Text>
+      {props.statusTone && <UiStatusDot tone={props.statusTone} />}
+      {props.shortcut && (
+        <Text
+          class="text-[10.5px] font-medium text-[#6E6E73] dark:text-[#98989D] shrink-0"
+          style={TABULAR_NUMS_STYLE}
+        >
+          {props.shortcut}
+        </Text>
+      )}
       {props.checked && <Icon name="check" size={12} color={accent().icon} />}
     </MenuItem>
   );

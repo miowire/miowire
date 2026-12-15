@@ -180,11 +180,25 @@ impl ProxyController {
         if cfg_store.port != 0 {
             cfg_store.port = actual_port;
         }
+
+        let plat = current_platform();
+        if cfg_store.system_proxy && cfg_store.upstream_mode.eq_ignore_ascii_case("direct") {
+            if let Some((proto, host, port)) = plat.detect_active_system_proxy() {
+                let is_self_loop = (host == "127.0.0.1"
+                    || host.eq_ignore_ascii_case("localhost")
+                    || host == "::1")
+                    && port == actual_port;
+                if !is_self_loop {
+                    cfg_store.upstream_mode = proto;
+                    cfg_store.upstream_host = host;
+                    cfg_store.upstream_port = port;
+                }
+            }
+        }
         if let Ok(mut g) = self.config.write() {
             *g = cfg_store.clone();
         }
 
-        let plat = current_platform();
         if cfg_store.system_proxy {
             plat.enable_system_proxy(actual_port, &cfg_store.upstream_bypass)?;
             self.system_proxy_active.store(true, Ordering::SeqCst);
@@ -519,7 +533,14 @@ async fn handle_http_or_ws_request(
     };
 
     let (target_host, target_port) = split_host_port(&authority, if is_https { 443 } else { 80 });
-    let url = format!("{scheme}://{authority}{path_and_query}");
+    let clean_authority = if is_https && authority.ends_with(":443") {
+        &authority[..authority.len() - 4]
+    } else if !is_https && authority.ends_with(":80") {
+        &authority[..authority.len() - 3]
+    } else {
+        authority.as_str()
+    };
+    let url = format!("{scheme}://{clean_authority}{path_and_query}");
     let method_str = req.method().as_str().to_owned();
     let is_ws_upgrade = is_websocket_upgrade(req.headers());
     let req_headers = collect_headers(req.headers(), None);
@@ -752,8 +773,51 @@ async fn handle_connect_tunnel_or_mitm(
             return;
         };
         let acceptor = TlsAcceptor::from(server_cfg);
-        let Ok(tls_stream) = acceptor.accept(TokioIo::new(upgraded)).await else {
-            return;
+        let tls_stream = match acceptor.accept(TokioIo::new(upgraded)).await {
+            Ok(s) => s,
+            Err(e) => {
+                let (pid, proc_name, proc_path) = proc_tuple(proc_meta.as_ref());
+                if let Some(id) = shared.store.begin_flow_with_force(
+                    FlowSummary {
+                        id: 0,
+                        started_at_ms: started_ms,
+                        method: "CONNECT".to_owned(),
+                        scheme: "https".to_owned(),
+                        host: host.clone(),
+                        path: format!(":{port}"),
+                        url: format!("https://{authority}"),
+                        status: 0,
+                        protocol: "TLS-ERR".to_owned(),
+                        content_type: String::new(),
+                        req_bytes: 0,
+                        resp_bytes: 0,
+                        duration_ms: started.elapsed().as_millis() as u32,
+                        state: "error".to_owned(),
+                        process_pid: pid,
+                        process_name: proc_name,
+                        process_path: proc_path,
+                        message_count: 0,
+                        error: None,
+                    },
+                    Vec::new(),
+                    &[],
+                    false,
+                ) {
+                    shared.store.complete_flow(
+                        id,
+                        &[],
+                        0,
+                        FlowTiming {
+                            total_ms: started.elapsed().as_millis() as u32,
+                            ..Default::default()
+                        },
+                        Some(format!(
+                            "客户端拒绝了 HTTPS 证书（未信任 MioWire Root CA 或应用启用了 SSL Pinning）: {e}"
+                        )),
+                    );
+                }
+                return;
+            }
         };
         let tls_io = TokioIo::new(tls_stream);
         let auth_clone = authority.clone();
@@ -853,6 +917,12 @@ async fn forward_standard_http(
         let h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
 
         let resp_res = if h2 {
+            let clean_auth = authority.strip_suffix(":443").unwrap_or(authority);
+            let pq = out_req.uri().path_and_query().map(|v| v.as_str()).unwrap_or("/");
+            if let Ok(abs_uri) = Uri::try_from(format!("https://{clean_auth}{pq}")) {
+                *out_req.uri_mut() = abs_uri;
+            }
+            out_req.headers_mut().remove(http::header::HOST);
             send_over_h2(TokioIo::new(tls_stream), out_req).await
         } else {
             *out_req.version_mut() = hyper::Version::HTTP_11;
@@ -980,6 +1050,9 @@ async fn forward_standard_http(
 
     // Clean hop-by-hop headers when translating across H2/H1 boundaries
     resp_parts.headers.remove(HeaderName::from_static("transfer-encoding"));
+    resp_parts.headers.remove(HeaderName::from_static("keep-alive"));
+    resp_parts.headers.remove(HeaderName::from_static("proxy-connection"));
+    resp_parts.headers.remove(HeaderName::from_static("upgrade"));
     resp_parts.headers.remove(CONNECTION);
 
     Response::from_parts(resp_parts, BoxBody::new(ChannelBody { rx }))
@@ -1251,7 +1324,14 @@ fn build_upstream_request(req_parts: &Request<()>, req_body_bytes: Vec<u8>, auth
         let lower = name.as_str().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "proxy-connection" | "proxy-authorization" | "connection" | "keep-alive" | "te" | "trailer"
+            "proxy-connection"
+                | "proxy-authorization"
+                | "connection"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
         ) || lower.starts_with(':')
         {
             continue;
@@ -1264,7 +1344,11 @@ fn build_upstream_request(req_parts: &Request<()>, req_body_bytes: Vec<u8>, auth
     }
 
     if !out.headers().contains_key(http::header::HOST) {
-        if let Ok(v) = HeaderValue::from_str(authority) {
+        let clean_auth = authority
+            .strip_suffix(":443")
+            .or_else(|| authority.strip_suffix(":80"))
+            .unwrap_or(authority);
+        if let Ok(v) = HeaderValue::from_str(clean_auth) {
             out.headers_mut().insert(http::header::HOST, v);
         }
     }
@@ -1569,5 +1653,50 @@ fn proc_tuple(meta: Option<&ProcessIdentity>) -> (Option<u32>, String, String) {
     match meta {
         Some(m) => (Some(m.pid), m.name.clone(), m.path.clone()),
         None => (None, String::new(), String::new()),
+    }
+}
+
+#[cfg(test)]
+mod h2_tests {
+    use super::*;
+
+    #[test]
+    fn send_over_h2_requires_and_forwards_absolute_https_uri() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    assert_eq!(req.version(), hyper::Version::HTTP_2);
+                    assert_eq!(req.uri().scheme_str(), Some("https"));
+                    assert_eq!(req.uri().authority().map(|a| a.as_str()), Some("example.test"));
+                    assert_eq!(req.uri().path_and_query().map(|p| p.as_str()), Some("/v1/ping?h2=1"));
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .header("alt-svc", "h3=\":443\"; ma=86400")
+                            .body(full_body(b"h2-ok".to_vec()))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tcp), svc)
+                    .await;
+            });
+
+            let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("https://example.test/v1/ping?h2=1")
+                .body(empty_body())
+                .unwrap();
+            let resp = send_over_h2(TokioIo::new(tcp), req).await.unwrap();
+            assert_eq!(resp.status(), 200);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&bytes[..], b"h2-ok");
+            let _ = srv.await;
+        });
     }
 }

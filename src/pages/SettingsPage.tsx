@@ -8,6 +8,7 @@ import {
   UiBadge,
   UiButton,
   UiHelpPopover,
+  UiIconButton,
   UiInput,
   UiNumberInput,
   UiSwitch,
@@ -35,6 +36,7 @@ import {
   uninstallHelperTaskAction,
   updatePreferences,
 } from "../store/miowireStore";
+import { getLocalsFilePath } from "../store/localsStore";
 import {
   agentApiStatus,
   copyAgentBaseUrl,
@@ -438,19 +440,21 @@ export function SettingsPage() {
           <View class="flex-col gap-3">
             <AppleCard title={t("captureCaDialogTitle")} icon="shield">
               <View class="flex-col gap-3">
-                <View class="flex-row items-center justify-between gap-3 flex-wrap">
+                <View class="flex-row items-start justify-between gap-3">
                   <View class="flex-col min-w-0 flex-1">
-                    <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+                    <Text class="text-[13px] leading-[18px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
                       {st().caTrusted ? t("captureCaTrustedDesc") : t("captureCaUntrustedDesc")}
                     </Text>
-                    <Text class="text-[11px] font-mono text-[#5C5C62] dark:text-[#98989D] truncate mt-0.5">
+                    <Text class="text-[11px] font-mono text-[#5C5C62] dark:text-[#98989D] truncate mt-1">
                       {st().caCertPath || "--"}
                     </Text>
                   </View>
-                  <UiBadge
-                    label={st().caTrusted ? t("captureCaTrusted") : t("captureCaUntrusted")}
-                    tone={st().caTrusted ? "success" : "warning"}
-                  />
+                  <View class="shrink-0">
+                    <UiBadge
+                      label={st().caTrusted ? t("captureCaTrusted") : t("captureCaUntrusted")}
+                      tone={st().caTrusted ? "success" : "warning"}
+                    />
+                  </View>
                 </View>
 
                 <View class="flex-row items-center gap-2 flex-wrap">
@@ -528,6 +532,26 @@ export function SettingsPage() {
                   <UiSwitch
                     checked={cfg().stripAltSvc}
                     onChange={(v) => updateCaptureConfigAction({ stripAltSvc: v })}
+                  />
+                </View>
+
+                <View class="flex-row items-center justify-between gap-3">
+                  <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+                    <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                      {t("captureBlockQuicSwitch")}
+                    </Text>
+                    <UiHelpPopover
+                      title={t("captureBlockQuicSwitch")}
+                      content={t("captureBlockQuicHelp")}
+                    />
+                    {cfg().blockQuicUdp443 && !driverStatus().active && !driverStatus().helperRegistered && (
+                      <UiBadge label={t("captureBlockQuicNeedsDriver")} tone="warning" />
+                    )}
+                  </View>
+                  <UiSwitch
+                    checked={cfg().blockQuicUdp443}
+                    accessibilityLabel="强制 QUIC 降级"
+                    onChange={(v) => updateCaptureConfigAction({ blockQuicUdp443: v })}
                   />
                 </View>
 
@@ -1238,6 +1262,38 @@ export function SettingsPage() {
           >
             MioWire v0.1.0 · NSH 0.9.0
           </Text>
+        </View>
+
+        <View class="my-2.5 h-[1px] bg-black/[0.055] dark:bg-white/[0.07]" />
+
+        <View class="flex-row items-center justify-between gap-3">
+          <View class="flex-row items-center gap-2 shrink-0">
+            <Text class="text-[12px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+              {t("settingsLocalsTitle")}
+            </Text>
+            <UiBadge label={t("settingsLocalsBadge")} tone="neutral" />
+          </View>
+          <View class="flex-row items-center gap-1.5 flex-1 min-w-0 justify-end">
+            <Text class="text-[11px] font-mono text-[#5C5C62] dark:text-[#98989D] truncate min-w-0">
+              {getLocalsFilePath() ?? "Storage (miowire.locals.v1)"}
+            </Text>
+            <UiIconButton
+              size="sm"
+              variant="ghost"
+              icon="copy"
+              accessibilityLabel="复制 locals.json 路径"
+              tooltip={t("settingsLocalsCopied")}
+              onPress={async () => {
+                const targetPath = getLocalsFilePath() ?? "Storage (miowire.locals.v1)";
+                await Clipboard.writeText(targetPath);
+                pushToast({
+                  title: t("settingsLocalsCopied"),
+                  description: targetPath,
+                  tone: "info",
+                });
+              }}
+            />
+          </View>
         </View>
       </AppleCard>
       )}

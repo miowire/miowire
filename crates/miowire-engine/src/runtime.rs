@@ -246,6 +246,23 @@ impl ProcessTable {
     pub fn get(&self, pid: u32) -> Option<ProcessMeta> {
         self.entries.get(&pid).map(|(m, _)| m.clone())
     }
+
+    /// Inserts or refreshes a single newly-observed PID immediately on cache miss.
+    pub fn insert_single(&mut self, pid: u32, name: String, exe_path: String) -> ProcessMeta {
+        let name_lower = name.to_ascii_lowercase();
+        let meta = ProcessMeta {
+            pid,
+            parent_pid: 0,
+            name,
+            name_lower: name_lower.clone(),
+            exe_path: exe_path.clone(),
+            exe_path_lower: exe_path.replace('\\', "/").to_ascii_lowercase(),
+            parent_name: None,
+            ancestors_lower: vec![name_lower],
+        };
+        self.entries.insert(pid, (meta.clone(), None));
+        meta
+    }
 }
 
 #[derive(Default)]
@@ -947,8 +964,13 @@ fn run_packet_rx_loop(
         } else {
             None
         };
+        let reseed_backoff = if pol.has_shaping_rules(now_ms) {
+            Duration::from_millis(15)
+        } else {
+            Duration::from_millis(250)
+        };
         if (pid_opt.is_none() || (parsed.is_loopback && peer_pid_opt.is_none()))
-            && now.duration_since(last_reseed) >= Duration::from_millis(250)
+            && now.duration_since(last_reseed) >= reseed_backoff
         {
             last_reseed = now;
             seed_iphelper_flows(&flows);
@@ -960,9 +982,8 @@ fn run_packet_rx_loop(
             }
         }
 
-        let proc_meta = pid_opt.and_then(|pid| procs.read().ok().and_then(|t| t.get(pid)));
-        let peer_proc_meta =
-            peer_pid_opt.and_then(|pid| procs.read().ok().and_then(|t| t.get(pid)));
+        let proc_meta = pid_opt.and_then(|pid| resolve_pid_on_demand(pid, &procs));
+        let peer_proc_meta = peer_pid_opt.and_then(|pid| resolve_pid_on_demand(pid, &procs));
 
         // Mandatory self/MioWire exemption so GUI <-> Daemon or AI API loopback is never touched
         if pid_opt == Some(self_pid)
@@ -989,8 +1010,8 @@ fn run_packet_rx_loop(
             }
         }
 
-        // Fast bypass if engine stopped / global bypass / no active rules
-        if !pol.has_shaping_rules(now_ms) {
+        // Fast bypass if engine stopped / global bypass / no active rules or QUIC UDP:443 enforcement
+        if !pol.has_active_enforcement(now_ms) {
             counters.packets_passed.fetch_add(1, AtomicOrd::Relaxed);
             let _ = net_rx.send(raw, &addr);
             continue;
@@ -1071,6 +1092,48 @@ fn run_packet_rx_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(windows)]
+fn resolve_pid_on_demand(pid: u32, proc_table: &Arc<RwLock<ProcessTable>>) -> Option<ProcessMeta> {
+    if let Some(hit) = proc_table.read().ok().and_then(|t| t.get(pid)) {
+        return Some(hit);
+    }
+    if pid <= 4 {
+        return None;
+    }
+
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    let exe_path = unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut sz = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut sz) != 0 && sz > 0;
+        CloseHandle(h);
+        if !ok {
+            return None;
+        }
+        String::from_utf16_lossy(&buf[..sz as usize])
+    };
+    let name = std::path::Path::new(&exe_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&exe_path)
+        .to_owned();
+
+    if let Ok(mut w) = proc_table.write() {
+        Some(w.insert_single(pid, name, exe_path))
+    } else {
+        None
     }
 }
 
@@ -1393,5 +1456,20 @@ mod tests {
         // Stale flow (>15s idle) is evicted cleanly
         let s3 = ledger.snapshot_rates(&dns, t0 + Duration::from_secs(20));
         assert!(s3.flows.is_empty());
+    }
+
+    #[test]
+    fn process_table_insert_single_populates_lowercase_lookup_immediately() {
+        let mut tbl = ProcessTable::default();
+        let meta = tbl.insert_single(
+            9876,
+            "curl.exe".to_owned(),
+            r"C:\Windows\System32\curl.exe".to_owned(),
+        );
+        assert_eq!(meta.name_lower, "curl.exe");
+        assert_eq!(meta.exe_path_lower, "c:/windows/system32/curl.exe");
+        let cached = tbl.get(9876).unwrap();
+        assert_eq!(cached.pid, 9876);
+        assert_eq!(cached.ancestors_lower, vec!["curl.exe"]);
     }
 }
