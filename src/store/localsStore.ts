@@ -59,7 +59,7 @@ export const DEFAULT_CAPTURE_UI_LOCALS: CaptureUiLocals = {
 
 export const DEFAULT_API_UI_LOCALS: ApiUiLocals = {
   splitAxis: "horizontal",
-  requestPaneSize: 480,
+  requestPaneSize: 0,
   recordToCapture: true,
   autoCookies: true,
 };
@@ -134,7 +134,8 @@ function sanitizeApiUi(raw: unknown): Partial<ApiUiLocals> {
     out.splitAxis = obj.splitAxis;
   }
   if (typeof obj.requestPaneSize === "number" && Number.isFinite(obj.requestPaneSize)) {
-    out.requestPaneSize = Math.max(240, Math.min(1200, Math.round(obj.requestPaneSize)));
+    out.requestPaneSize =
+      obj.requestPaneSize <= 0 ? 0 : Math.max(220, Math.min(1200, Math.round(obj.requestPaneSize)));
   }
   if (typeof obj.recordToCapture === "boolean") {
     out.recordToCapture = obj.recordToCapture;

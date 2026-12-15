@@ -17,6 +17,7 @@ import {
   UiBadge,
   UiButton,
   UiCheckbox,
+  UiContextMenu,
   UiHelpPopover,
   UiInput,
   UiMenu,
@@ -40,6 +41,7 @@ import {
   ApiProdConfirmDialog,
   ApiResponseDiffDialog,
   ApiSaveRequestDialog,
+  ApiUnsavedCloseConfirmDialog,
 } from "../components/ApiLabDialogs";
 import { ApiJsonTree } from "../components/ApiJsonTree";
 import { ApiKvGrid, GridCellInput } from "../components/ApiKvGrid";
@@ -72,8 +74,11 @@ import {
   apiWsComposeMode,
   apiWsComposeText,
   cancelActiveApiRequest,
-  closeApiTab,
+  closeAllApiTabs,
+  closeOtherApiTabs,
+  closeRightApiTabs,
   copyActiveAsCurl,
+  copyTabAsCurl,
   createNewApiTab,
   duplicateApiTab,
   formatActiveJsonBody,
@@ -84,9 +89,12 @@ import {
   jumpToCaptureFlowFromApi,
   openApiImportDialog,
   openResponseDiffModal,
+  openSaveAsDialogForTab,
   openSaveDialogForActiveTab,
+  requestCloseApiTabs,
   restoreTabResponseSnapshot,
   saveActiveTabToCollection,
+  saveTabToCollection,
   sendActiveApiRequest,
   sendActiveWsMessage,
   setActiveTabRespBodyMode,
@@ -298,7 +306,10 @@ export function ApiLabPage() {
       createNewApiTab();
     },
     "mod+w": () => {
-      closeApiTab(activeApiTabId());
+      requestCloseApiTabs([activeApiTabId()], false);
+    },
+    "mod+shift+w": () => {
+      closeAllApiTabs(false);
     },
     "mod+k": () => {
       apiCommandPaletteOpen.update((v) => !v);
@@ -332,6 +343,14 @@ export function ApiLabPage() {
       if (fld) return `${base} · ${fld.name}`;
     }
     return base;
+  };
+
+  const activeFolderName = () => {
+    const sid = tab().savedId;
+    if (!sid) return null;
+    const saved = apiSavedRequests().find((r) => r.id === sid);
+    const fld = saved?.folderId ? apiFolders().find((f) => f.id === saved.folderId) : null;
+    return fld?.name ?? null;
   };
 
   const mergedAssertionOutcomes = () => {
@@ -987,14 +1006,14 @@ export function ApiLabPage() {
     const frames = () => view()?.frames ?? [];
     return (
       <View class="flex-1 min-h-0 flex-col">
-        <View class={`h-[44px] px-3 border-b ${borderCls} flex-row items-center justify-between gap-2 shrink-0`}>
+        <View class={`h-[34px] px-3 border-b ${borderCls} flex-row items-center justify-between gap-2 shrink-0`}>
           <View class="flex-row items-center gap-2 min-w-0">
             <UiBadge
               label={view()?.connected ? "WS 已连接" : "未连接"}
               tone={view()?.connected ? "success" : "neutral"}
             />
             <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#AEAEB2] truncate">
-              {view()?.message ?? "点击左侧「连接」发起 WebSocket 握手"}
+              {view()?.message ?? "点击右上角「连接」发起 WebSocket 握手"}
             </Text>
           </View>
           <Text class="text-[11px] text-[#8E8E93] shrink-0" style={TABULAR_NUMS_STYLE}>
@@ -1083,7 +1102,7 @@ export function ApiLabPage() {
     if (!r) {
       return (
         <View class="flex-1 min-h-0 flex-col">
-          <View class={`h-[44px] px-3 border-b ${borderCls} flex-row items-center justify-between shrink-0`}>
+          <View class={`h-[34px] px-3 border-b ${borderCls} flex-row items-center justify-between shrink-0`}>
             <Text class="text-[12px] text-[#8E8E93]">请求尚未开始</Text>
             <UiToolbarIconButton
               icon="chevronRight"
@@ -1100,7 +1119,7 @@ export function ApiLabPage() {
               <Text class="text-[13px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
                 {t("apiRespEmptyHint")}
               </Text>
-              <Text class="text-[11.5px] text-[#8E8E93]">
+              <Text class="text-[11.5px] text-[#8E8E93] text-center">
                 支持 HTTP/1.1 · H2 · SSE · WebSocket · QuickJS 沙箱与声明式断言
               </Text>
             </View>
@@ -1164,8 +1183,55 @@ export function ApiLabPage() {
 
     return (
       <View class="flex-1 min-h-0 flex-col">
-        {/* Row 2 (Aligned 44px): Status + Assertions Pill + Protocol/Timing + Capture Link & History */}
-        <View class={`h-[44px] px-2.5 border-b ${borderCls} flex-row items-center justify-between gap-1.5 shrink-0`}>
+        {/* Response Row 1 (34px, aligns across split with Request Underline Tabs): Underline Tabs + Collapse */}
+        <View class={`h-[34px] px-2.5 border-b ${borderCls} flex-row items-center justify-between gap-1 shrink-0`}>
+          <View class="flex-row items-center gap-0.5 flex-1 min-w-0 overflow-hidden">
+            {respTabItems().map((item) => {
+              const active = () => activeApiResponseTab() === item.id;
+              return (
+                <View
+                  role="tab"
+                  accessible
+                  accessibilityLabel={item.ariaLabel ?? item.label}
+                  onPress={() => activeApiResponseTab.set(item.id)}
+                  class="h-[34px] px-1.5 flex-col items-center justify-center relative shrink-0 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                >
+                  <View class="flex-row items-center gap-0.5">
+                    <Text
+                      class={`text-[11.5px] whitespace-nowrap ${
+                        active()
+                          ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                          : "font-medium text-[#5C5C62] dark:text-[#98989D]"
+                      }`}
+                    >
+                      {item.label}
+                    </Text>
+                    {item.count !== undefined && (
+                      <Text class="text-[11px] font-semibold text-[#248A3D] dark:text-[#30D158] whitespace-nowrap">
+                        ({item.count})
+                      </Text>
+                    )}
+                  </View>
+                  {active() && (
+                    <View
+                      class="h-[2px] left-1.5 right-1.5 bottom-0 absolute rounded-full"
+                      style={{ backgroundColor: accent().solid }}
+                    />
+                  )}
+                </View>
+              );
+            })}
+          </View>
+          <UiToolbarIconButton
+            icon="chevronRight"
+            accessibilityLabel="折叠响应面板"
+            tooltip="折叠响应面板"
+            onPress={toggleActiveResponseCollapsed}
+          />
+        </View>
+
+        {/* Response Row 2 (30px): Status + Assertions Pill + Protocol/Timing + Capture Link & History */}
+        <View class={`h-[30px] px-2.5 border-b ${borderCls} bg-black/[0.012] dark:bg-white/[0.018] flex-row items-center justify-between gap-1.5 shrink-0`}>
           <View class="flex-row items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
             <View class="shrink-0">
               <UiBadge
@@ -1221,9 +1287,9 @@ export function ApiLabPage() {
                   accessible
                   accessibilityLabel="本接口最近响应历史"
                   tooltip={<UiTooltip text={`本接口历史 (${tab().recentResponses.length})`} placement="bottom" />}
-                  class="w-[26px] h-[26px] rounded-[6px] items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.09]"
+                  class="w-[24px] h-[24px] rounded-[6px] items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.09]"
                 >
-                  <Icon name="clock" size={13.5} color={dark() ? "#AEAEB2" : "#515156"} />
+                  <Icon name="clock" size={13} color={dark() ? "#AEAEB2" : "#515156"} />
                 </View>
               }
             >
@@ -1245,40 +1311,6 @@ export function ApiLabPage() {
                 </>
               )}
             </UiMenu>
-          </View>
-        </View>
-
-        {/* Row 3 (Aligned 34px): Response Underline Sub-Tabs (No horizontal scrollbar) */}
-        <View class={`h-[34px] px-2.5 border-b ${borderCls} flex-row items-center justify-between gap-1 shrink-0`}>
-          <View class="flex-row items-center gap-0.5 flex-1 min-w-0 overflow-hidden">
-            {respTabItems().map((item) => {
-              const active = () => activeApiResponseTab() === item.id;
-              return (
-                <View
-                  role="tab"
-                  accessible
-                  accessibilityLabel={item.ariaLabel ?? item.label}
-                  onPress={() => activeApiResponseTab.set(item.id)}
-                  class="h-[34px] px-1.5 flex-col items-center justify-center relative shrink-0 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
-                >
-                  <Text
-                    class={`text-[11.5px] whitespace-nowrap ${
-                      active()
-                        ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
-                        : "font-medium text-[#5C5C62] dark:text-[#98989D]"
-                    }`}
-                  >
-                    {item.count !== undefined ? `${item.label} (${item.count})` : item.label}
-                  </Text>
-                  {active() && (
-                    <View
-                      class="h-[2px] left-1.5 right-1.5 bottom-0 absolute rounded-full"
-                      style={{ backgroundColor: accent().solid }}
-                    />
-                  )}
-                </View>
-              );
-            })}
           </View>
         </View>
 
@@ -1809,58 +1841,125 @@ export function ApiLabPage() {
       <View class={`h-[34px] pl-2 pr-2.5 border-b ${borderCls} flex-row items-center justify-between gap-2 shrink-0`}>
         <View class="flex-1 min-w-0 flex-row items-center gap-0.5 h-full">
           <Scroll horizontal class="flex-1 min-w-0 h-full" contentClass="flex-row items-center h-full">
-            {apiTabs().map((tItem) => {
+            {apiTabs().map((tItem, tabIdx) => {
               const selected = () => tItem.tabId === activeApiTabId();
               return (
-                <View
-                  class={`h-full max-w-[200px] pl-2.5 pr-1.5 flex-row items-center gap-1 border-r ${borderCls} relative transition-colors shrink-0 ${
-                    selected()
-                      ? "bg-white/70 dark:bg-[#1E1E22]"
-                      : "opacity-75 hover:opacity-100 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
-                  }`}
-                >
-                  {selected() && (
+                <UiContextMenu
+                  trigger={
                     <View
-                      class="h-[2px] left-0 right-0 top-0 absolute"
-                      style={{ backgroundColor: accent().solid }}
-                    />
-                  )}
-                  <View
-                    role="tab"
-                    accessible
-                    accessibilityLabel={tItem.draft.name}
-                    onPress={() => activeApiTabId.set(tItem.tabId)}
-                    class="flex-1 min-w-0 flex-row items-center gap-1.5"
-                  >
-                    <Text
-                      class="w-[30px] text-[10px] font-bold shrink-0"
-                      style={{ color: apiMethodColor(tItem.draft.method, dark()) }}
-                    >
-                      {tItem.draft.method}
-                    </Text>
-                    <Text
-                      class={`text-[11.5px] truncate min-w-0 ${
+                      class={`h-full max-w-[200px] pl-2.5 pr-1.5 flex-row items-center gap-1 border-r ${borderCls} relative transition-colors shrink-0 ${
                         selected()
-                          ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
-                          : "font-medium text-[#5C5C62] dark:text-[#98989D]"
+                          ? "bg-white/75 dark:bg-[#1E1E22]"
+                          : "bg-black/[0.015] dark:bg-white/[0.02] opacity-80 hover:opacity-100 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
                       }`}
                     >
-                      {tabDisplayTitle(tItem)}
-                    </Text>
-                    {tItem.dirty && (
-                      <View class="w-[5px] h-[5px] rounded-full bg-[#FF9500] shrink-0" />
-                    )}
-                  </View>
-                  <View
-                    role="button"
-                    accessible
-                    accessibilityLabel={`关闭标签 ${tItem.draft.name}`}
-                    onPress={() => closeApiTab(tItem.tabId)}
-                    class="w-[16px] h-[16px] rounded-[4px] items-center justify-center hover:bg-black/[0.08] dark:hover:bg-white/[0.12] shrink-0"
-                  >
-                    <Icon name="x" size={10} color={dark() ? "#8E8E93" : "#5C5C62"} />
-                  </View>
-                </View>
+                      {selected() && (
+                        <View
+                          class="h-[2px] left-0 right-0 top-0 absolute"
+                          style={{ backgroundColor: accent().solid }}
+                        />
+                      )}
+                      <View
+                        role="tab"
+                        accessible
+                        accessibilityLabel={tItem.draft.name}
+                        onPress={() => activeApiTabId.set(tItem.tabId)}
+                        class="flex-1 min-w-0 flex-row items-center gap-1.5"
+                      >
+                        <Text
+                          class="w-[30px] text-[10px] font-bold shrink-0"
+                          style={{ color: apiMethodColor(tItem.draft.method, dark()) }}
+                        >
+                          {tItem.draft.method}
+                        </Text>
+                        <Text
+                          class={`text-[11.5px] truncate min-w-0 ${
+                            selected()
+                              ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                              : "font-medium text-[#5C5C62] dark:text-[#98989D]"
+                          }`}
+                        >
+                          {tabDisplayTitle(tItem)}
+                        </Text>
+                        {tItem.dirty && (
+                          <View class="w-[5px] h-[5px] rounded-full bg-[#FF9500] shrink-0" />
+                        )}
+                      </View>
+                      <View
+                        role="button"
+                        accessible
+                        accessibilityLabel={`关闭标签 ${tItem.draft.name}`}
+                        onPress={() => requestCloseApiTabs([tItem.tabId], false)}
+                        class="w-[16px] h-[16px] rounded-[4px] items-center justify-center hover:bg-black/[0.08] dark:hover:bg-white/[0.12] shrink-0"
+                      >
+                        <Icon name="x" size={10} color={dark() ? "#8E8E93" : "#5C5C62"} />
+                      </View>
+                    </View>
+                  }
+                >
+                  <UiMenuItem
+                    label="复制新建"
+                    icon="plus"
+                    onSelect={() => duplicateApiTab(tItem.tabId)}
+                  />
+                  <UiMenuItem
+                    label="复制 cURL"
+                    icon="copy"
+                    onSelect={() => void copyTabAsCurl(tItem.tabId)}
+                  />
+                  <UiMenuSeparator />
+                  <UiMenuItem
+                    label="保存"
+                    icon="save"
+                    onSelect={() => saveTabToCollection(tItem.tabId)}
+                  />
+                  <UiMenuItem
+                    label="另存为"
+                    icon="folder"
+                    disabled={!tItem.savedId}
+                    onSelect={() => openSaveAsDialogForTab(tItem.tabId)}
+                  />
+                  <UiMenuSeparator />
+                  <UiMenuItem
+                    label="关闭"
+                    shortcut="Ctrl+W"
+                    onSelect={() => requestCloseApiTabs([tItem.tabId], false)}
+                  />
+                  <UiMenuItem
+                    label="强制关闭"
+                    onSelect={() => requestCloseApiTabs([tItem.tabId], true)}
+                  />
+                  <UiMenuSeparator />
+                  <UiMenuItem
+                    label="关闭其他"
+                    disabled={apiTabs().length <= 1}
+                    onSelect={() => closeOtherApiTabs(tItem.tabId, false)}
+                  />
+                  <UiMenuItem
+                    label="强制关闭其他"
+                    disabled={apiTabs().length <= 1}
+                    onSelect={() => closeOtherApiTabs(tItem.tabId, true)}
+                  />
+                  <UiMenuItem
+                    label="关闭右侧"
+                    disabled={tabIdx >= apiTabs().length - 1}
+                    onSelect={() => closeRightApiTabs(tItem.tabId, false)}
+                  />
+                  <UiMenuItem
+                    label="强制关闭右侧"
+                    disabled={tabIdx >= apiTabs().length - 1}
+                    onSelect={() => closeRightApiTabs(tItem.tabId, true)}
+                  />
+                  <UiMenuItem
+                    label="关闭所有"
+                    shortcut="Ctrl+Shift+W"
+                    onSelect={() => closeAllApiTabs(false)}
+                  />
+                  <UiMenuItem
+                    label="强制关闭所有"
+                    onSelect={() => closeAllApiTabs(true)}
+                  />
+                </UiContextMenu>
               );
             })}
           </Scroll>
@@ -1992,7 +2091,7 @@ export function ApiLabPage() {
             />
             <UiMenuItem
               label="均衡 50%"
-              onSelect={() => updateApiUiPrefs({ requestPaneSize: 520 })}
+              onSelect={() => updateApiUiPrefs({ requestPaneSize: null })}
             />
             <UiMenuItem
               label="请求区 65%"
@@ -2007,217 +2106,246 @@ export function ApiLabPage() {
         </View>
       </View>
 
-      {/* Twin-Baseline Split Request & Response Workbench */}
-      <View class="flex-1 min-h-0">
-        <UiSplitPaneGroup
-          axis={apiSplitAxis()}
-          class="flex-1 min-h-0"
-          onResize={({ sizes }) => {
-            if (typeof sizes[0] === "number" && Number.isFinite(sizes[0])) {
-              updateApiUiPrefs({ requestPaneSize: Math.round(sizes[0]) });
-            }
-          }}
-        >
-          <UiSplitPane
-            size={tab().responseCollapsed ? 920 : apiRequestPaneSize()}
-            minSize={280}
-            class="flex-col min-w-0 min-h-0 overflow-hidden"
-          >
-            {/* Row 2 (Aligned 44px): Unified Method + URL + Capture Toggle + Settings + Save + Send CTA */}
-            <View class={`min-h-[44px] px-2.5 py-1.5 border-b ${borderCls} flex-col gap-1 shrink-0`}>
-              <View class="flex-row items-center gap-1.5">
-                <View class="flex-1 min-w-0 h-[32px] rounded-[8px] border border-black/[0.11] dark:border-white/[0.13] bg-white/85 dark:bg-[#1A1A1D] flex-row items-center px-1 gap-0.5 focus-within:border-[#007AFF] dark:focus-within:border-[#0A84FF]">
-                  <UiMenu
-                    align="start"
-                    placement="bottom"
-                    popupClass="min-w-[116px]"
-                    trigger={
-                      <View
-                        role="button"
-                        accessible
-                        accessibilityLabel="选择请求方法"
-                        class="h-[26px] px-1.5 rounded-[6px] flex-row items-center gap-1 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] shrink-0"
-                      >
-                        <Text
-                          class="text-[11.5px] font-bold"
-                          style={{ color: apiMethodColor(draft().method, dark()) }}
-                        >
-                          {draft().method}
-                        </Text>
-                        <Icon name="chevronDown" size={11} color={dark() ? "#98989D" : "#5C5C62"} />
-                      </View>
-                    }
-                  >
-                    {METHODS.map((m) => (
-                      <UiMenuItem
-                        label={m}
-                        checked={draft().method === m}
-                        onSelect={() => updateActiveDraft((prev) => ({ ...prev, method: m }))}
-                      />
-                    ))}
-                  </UiMenu>
-
-                  <View class="w-[1px] h-[16px] bg-black/[0.10] dark:bg-white/[0.12] shrink-0" />
-
-                  <GridCellInput
-                    testID="api-url-input"
-                    value={draft().url}
-                    mono
-                    placeholder={t("apiUrlPlaceholder")}
-                    accessibilityLabel={t("apiUrlPlaceholder")}
-                    onChange={(nextUrl) => updateActiveUrlWithParamSync(nextUrl)}
-                  />
-
-                  <UiToolbarIconButton
-                    icon="activity"
-                    active={apiRecordToCapture()}
-                    tone={apiRecordToCapture() ? "accent" : undefined}
-                    accessibilityLabel="接口请求同步到抓包流"
-                    tooltip={apiRecordToCapture() ? "已开启：发包同步记入抓包流" : "已关闭：不记入抓包流"}
-                    onPress={() => updateApiUiPrefs({ recordToCapture: !apiRecordToCapture() })}
-                  />
-
-                  <UiToolbarIconButton
-                    testID="api-save-btn"
-                    icon="check"
-                    accessibilityLabel="保存请求"
-                    tooltip="保存请求 (Ctrl+S)"
-                    onPress={saveActiveTabToCollection}
-                  />
-
-                  <UiMenu
-                    align="end"
-                    placement="bottom"
-                    popupClass="min-w-[220px]"
-                    trigger={
-                      <View
-                        role="button"
-                        accessible
-                        accessibilityLabel="更多接口与超时设置"
-                        tooltip={<UiTooltip text="更多操作与请求选项" placement="bottom" />}
-                        class="w-[24px] h-[24px] rounded-[5px] items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.09] shrink-0"
-                      >
-                        <Icon name="moreHorizontal" size={13} color={dark() ? "#AEAEB2" : "#515156"} />
-                      </View>
-                    }
-                  >
-                    <UiMenuItem label="另存到集合…" icon="folder" onSelect={openSaveDialogForActiveTab} />
-                    <UiMenuItem label="复制标签页" icon="plus" onSelect={() => duplicateApiTab(tab().tabId)} />
-                    <UiMenuSeparator />
-                    <UiMenuItem
-                      label={`超时限制：${draft().options.timeoutMs / 1000}s（点击切换）`}
-                      icon="clock"
-                      onSelect={() =>
-                        updateActiveDraft((prev) => ({
-                          ...prev,
-                          options: {
-                            ...prev.options,
-                            timeoutMs: prev.options.timeoutMs >= 30_000 ? 10_000 : 30_000,
-                          },
-                        }))
-                      }
-                    />
-                    <UiMenuItem
-                      label="自动跟随重定向 (3xx)"
-                      checked={draft().options.followRedirects}
-                      onSelect={() =>
-                        updateActiveDraft((prev) => ({
-                          ...prev,
-                          options: {
-                            ...prev.options,
-                            followRedirects: !prev.options.followRedirects,
-                          },
-                        }))
-                      }
-                    />
-                    <UiMenuItem
-                      label="验证 HTTPS 服务端证书"
-                      checked={draft().options.verifyTls}
-                      onSelect={() =>
-                        updateActiveDraft((prev) => ({
-                          ...prev,
-                          options: {
-                            ...prev.options,
-                            verifyTls: !prev.options.verifyTls,
-                          },
-                        }))
-                      }
-                    />
-                    <UiMenuSeparator />
-                    <UiMenuItem label="复制为 cURL" icon="copy" onSelect={() => void copyActiveAsCurl()} />
-                    <UiMenuItem label="生成请求代码…" icon="code" onSelect={() => apiCodeGenDialogOpen.set(true)} />
-                    <UiMenuItem
-                      label="对此域名注入弱网"
-                      icon="filter"
-                      onSelect={() => shapeHostFromApiLab(draft().url)}
-                    />
-                  </UiMenu>
-                </View>
-
-                {isWs() ? (
-                  <UiButton
-                    testID="api-ws-connect-btn"
-                    size="sm"
-                    variant={tab().wsView?.connected ? "destructive" : "primary"}
-                    icon={tab().wsView?.connected ? "square" : "play"}
-                    disabled={tab().sending}
-                    label={
-                      tab().sending
-                        ? "连接中…"
-                        : tab().wsView?.connected
-                          ? t("apiWsDisconnectBtn")
-                          : t("apiWsConnectBtn")
-                    }
-                    accessibilityLabel={tab().wsView?.connected ? t("apiWsDisconnectBtn") : t("apiWsConnectBtn")}
-                    onPress={() => void toggleActiveWsConnection()}
-                  />
-                ) : tab().sending ? (
-                  <UiButton
-                    testID="api-cancel-btn"
-                    size="sm"
-                    variant="destructive"
-                    icon="x"
-                    label={t("apiCancelBtn")}
-                    onPress={cancelActiveApiRequest}
-                  />
-                ) : (
-                  <UiButton
-                    testID="api-send-btn"
-                    size="sm"
-                    variant="primary"
-                    icon="send"
-                    label={t("apiSendBtn")}
-                    accessibilityLabel="发送请求"
-                    onPress={() => void sendActiveApiRequest()}
-                  />
-                )}
+      {/* Row 2 (Full-Width Above Split, Reqable style): Editable Title + Unified Hero URL Omnibox + Standalone Send */}
+      <View class={`border-b ${borderCls} bg-black/[0.01] dark:bg-white/[0.015] flex-col shrink-0`}>
+        {/* Sub-row A: Folder chip + Inline Request Title + Compact Save Icon + Overflow Menu */}
+        <View class={`h-[32px] px-3 border-b ${borderCls} flex-row items-center justify-between gap-2`}>
+          <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+            {activeFolderName() && (
+              <View class="flex-row items-center gap-1 px-1.5 py-0.5 rounded-[4px] bg-black/[0.04] dark:bg-white/[0.06] shrink-0">
+                <Icon name="folder" size={11} color={dark() ? "#98989D" : "#5C5C62"} />
+                <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D] shrink-0">
+                  {activeFolderName()}
+                </Text>
               </View>
+            )}
+            <GridCellInput
+              value={draft().name}
+              placeholder="未命名接口（点击输入标题）"
+              accessibilityLabel="请求名称"
+              onChange={(name) => updateActiveDraft((prev) => ({ ...prev, name }))}
+            />
+          </View>
 
-              {urlPreview() && (
+          <View class="flex-row items-center gap-0.5 shrink-0">
+            <UiToolbarIconButton
+              testID="api-save-btn"
+              icon="save"
+              active={tab().dirty}
+              tone={tab().dirty ? "accent" : undefined}
+              accessibilityLabel="保存请求"
+              tooltip={tab().dirty ? "保存修改 (Ctrl+S)" : "保存请求 (Ctrl+S)"}
+              onPress={saveActiveTabToCollection}
+            />
+            <UiMenu
+              align="end"
+              placement="bottom"
+              popupClass="min-w-[220px]"
+              trigger={
                 <View
                   role="button"
                   accessible
-                  accessibilityLabel="查看或修改环境变量解析"
-                  onPress={() => {
-                    apiEnvDialogSection.set("env");
-                    apiEnvDialogOpen.set(true);
-                  }}
-                  class="px-2 py-0.5 rounded-[6px] bg-black/[0.025] dark:bg-white/[0.035] flex-row items-center justify-between gap-2"
+                  accessibilityLabel="更多接口与超时设置"
+                  tooltip={<UiTooltip text="更多操作与请求选项" placement="bottom" />}
+                  class="w-[24px] h-[24px] rounded-[5px] items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.09] shrink-0"
                 >
-                  <Text class="text-[11px] font-mono text-[#5C5C62] dark:text-[#98989D] truncate flex-1 min-w-0">
-                    {urlPreview()!.resolved}
-                  </Text>
-                  {urlPreview()!.unresolved.length > 0 && (
-                    <UiBadge
-                      label={`未定义变量: ${urlPreview()!.unresolved.join(", ")}`}
-                      tone="warning"
-                    />
-                  )}
+                  <Icon name="moreHorizontal" size={13} color={dark() ? "#AEAEB2" : "#515156"} />
                 </View>
-              )}
-            </View>
+              }
+            >
+              <UiMenuItem label="另存到集合…" icon="folder" onSelect={openSaveDialogForActiveTab} />
+              <UiMenuItem label="复制标签页" icon="plus" onSelect={() => duplicateApiTab(tab().tabId)} />
+              <UiMenuSeparator />
+              <UiMenuItem
+                label={`超时限制：${draft().options.timeoutMs / 1000}s（点击切换）`}
+                icon="clock"
+                onSelect={() =>
+                  updateActiveDraft((prev) => ({
+                    ...prev,
+                    options: {
+                      ...prev.options,
+                      timeoutMs: prev.options.timeoutMs >= 30_000 ? 10_000 : 30_000,
+                    },
+                  }))
+                }
+              />
+              <UiMenuItem
+                label="自动跟随重定向 (3xx)"
+                checked={draft().options.followRedirects}
+                onSelect={() =>
+                  updateActiveDraft((prev) => ({
+                    ...prev,
+                    options: {
+                      ...prev.options,
+                      followRedirects: !prev.options.followRedirects,
+                    },
+                  }))
+                }
+              />
+              <UiMenuItem
+                label="验证 HTTPS 服务端证书"
+                checked={draft().options.verifyTls}
+                onSelect={() =>
+                  updateActiveDraft((prev) => ({
+                    ...prev,
+                    options: {
+                      ...prev.options,
+                      verifyTls: !prev.options.verifyTls,
+                    },
+                  }))
+                }
+              />
+              <UiMenuSeparator />
+              <UiMenuItem label="复制为 cURL" icon="copy" onSelect={() => void copyActiveAsCurl()} />
+              <UiMenuItem label="生成请求代码…" icon="code" onSelect={() => apiCodeGenDialogOpen.set(true)} />
+              <UiMenuItem
+                label="对此域名注入弱网"
+                icon="filter"
+                onSelect={() => shapeHostFromApiLab(draft().url)}
+              />
+            </UiMenu>
+          </View>
+        </View>
 
-            {/* Row 3 (Aligned 34px): Underline Request Sub-Tabs */}
+        {/* Sub-row B: Full-Width Method + URL + Capture-Sync Toggle Capsule + Standalone Send CTA */}
+        <View class="px-3 py-1.5 flex-row items-center gap-2">
+          <View class="flex-1 min-w-0 h-[36px] rounded-[8px] border border-black/[0.11] dark:border-white/[0.13] bg-white/90 dark:bg-[#1A1A1D] flex-row items-center px-1.5 gap-1 focus-within:border-[#007AFF] dark:focus-within:border-[#0A84FF]">
+            <UiMenu
+              align="start"
+              placement="bottom"
+              popupClass="min-w-[116px]"
+              trigger={
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel="选择请求方法"
+                  class="h-[26px] px-1.5 rounded-[6px] flex-row items-center gap-1 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] shrink-0"
+                >
+                  <Text
+                    class="text-[12px] font-bold"
+                    style={{ color: apiMethodColor(draft().method, dark()) }}
+                  >
+                    {draft().method}
+                  </Text>
+                  <Icon name="chevronDown" size={11} color={dark() ? "#98989D" : "#5C5C62"} />
+                </View>
+              }
+            >
+              {METHODS.map((m) => (
+                <UiMenuItem
+                  label={m}
+                  checked={draft().method === m}
+                  onSelect={() => updateActiveDraft((prev) => ({ ...prev, method: m }))}
+                />
+              ))}
+            </UiMenu>
+
+            <View class="w-[1px] h-[16px] bg-black/[0.10] dark:bg-white/[0.12] shrink-0" />
+
+            <GridCellInput
+              testID="api-url-input"
+              value={draft().url}
+              mono
+              placeholder={t("apiUrlPlaceholder")}
+              accessibilityLabel={t("apiUrlPlaceholder")}
+              onChange={(nextUrl) => updateActiveUrlWithParamSync(nextUrl)}
+            />
+
+            <UiToolbarIconButton
+              icon="activity"
+              active={apiRecordToCapture()}
+              tone={apiRecordToCapture() ? "accent" : undefined}
+              accessibilityLabel="接口请求同步到抓包流"
+              tooltip={apiRecordToCapture() ? "已开启：发包同步记入抓包流" : "已关闭：不记入抓包流"}
+              onPress={() => updateApiUiPrefs({ recordToCapture: !apiRecordToCapture() })}
+            />
+          </View>
+
+          {isWs() ? (
+            <UiButton
+              testID="api-ws-connect-btn"
+              size="md"
+              class="h-[36px] px-4 shrink-0"
+              variant={tab().wsView?.connected ? "destructive" : "primary"}
+              icon={tab().wsView?.connected ? "square" : "play"}
+              disabled={tab().sending}
+              label={
+                tab().sending
+                  ? "连接中…"
+                  : tab().wsView?.connected
+                    ? t("apiWsDisconnectBtn")
+                    : t("apiWsConnectBtn")
+              }
+              accessibilityLabel={tab().wsView?.connected ? t("apiWsDisconnectBtn") : t("apiWsConnectBtn")}
+              onPress={() => void toggleActiveWsConnection()}
+            />
+          ) : tab().sending ? (
+            <UiButton
+              testID="api-cancel-btn"
+              size="md"
+              class="h-[36px] px-4 shrink-0"
+              variant="destructive"
+              icon="x"
+              label={t("apiCancelBtn")}
+              onPress={cancelActiveApiRequest}
+            />
+          ) : (
+            <UiButton
+              testID="api-send-btn"
+              size="md"
+              class="h-[36px] px-4 shrink-0"
+              variant="primary"
+              icon="send"
+              label={t("apiSendBtn")}
+              accessibilityLabel="发送请求"
+              onPress={() => void sendActiveApiRequest()}
+            />
+          )}
+        </View>
+
+        {urlPreview() && (
+          <View
+            role="button"
+            accessible
+            accessibilityLabel="查看或修改环境变量解析"
+            onPress={() => {
+              apiEnvDialogSection.set("env");
+              apiEnvDialogOpen.set(true);
+            }}
+            class="mx-3 mb-1.5 px-2.5 py-0.5 rounded-[6px] bg-black/[0.025] dark:bg-white/[0.035] flex-row items-center justify-between gap-2"
+          >
+            <Text class="text-[11px] font-mono text-[#5C5C62] dark:text-[#98989D] truncate flex-1 min-w-0">
+              {urlPreview()!.resolved}
+            </Text>
+            {urlPreview()!.unresolved.length > 0 && (
+              <UiBadge
+                label={`未定义变量: ${urlPreview()!.unresolved.join(", ")}`}
+                tone="warning"
+              />
+            )}
+          </View>
+        )}
+      </View>
+
+      {/* Split Request & Response Workbench Starting Below URL Bar */}
+      <View class="flex-1 min-h-0">
+        {[apiSplitAxis()].map((axis) => (
+          <UiSplitPaneGroup
+            hairline
+            axis={axis}
+            class="flex-1 min-h-0"
+            onResize={({ sizes }) => {
+              if (typeof sizes[0] === "number" && Number.isFinite(sizes[0])) {
+                updateApiUiPrefs({ requestPaneSize: Math.round(sizes[0]) });
+              }
+            }}
+          >
+            <UiSplitPane
+              size={tab().responseCollapsed ? undefined : (apiRequestPaneSize() ?? undefined)}
+              minSize={220}
+              class="flex-col min-w-0 min-h-0 overflow-hidden"
+            >
+            {/* Request Underline Sub-Tabs (Aligned 34px across divider with Response Sub-Tabs) */}
             <Scroll
               horizontal
               class={`h-[34px] border-b ${borderCls} shrink-0`}
@@ -2233,15 +2361,22 @@ export function ApiLabPage() {
                     onPress={() => activeApiRequestTab.set(item.id)}
                     class="h-[34px] px-2.5 flex-col items-center justify-center relative shrink-0 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
                   >
-                    <Text
-                      class={`text-[11.5px] ${
-                        active()
-                          ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
-                          : "font-medium text-[#5C5C62] dark:text-[#98989D]"
-                      }`}
-                    >
-                      {item.count !== undefined ? `${item.label} (${item.count})` : item.label}
-                    </Text>
+                    <View class="flex-row items-center gap-0.5">
+                      <Text
+                        class={`text-[11.5px] ${
+                          active()
+                            ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                            : "font-medium text-[#5C5C62] dark:text-[#98989D]"
+                        }`}
+                      >
+                        {item.label}
+                      </Text>
+                      {item.count !== undefined && (
+                        <Text class="text-[11px] font-semibold text-[#248A3D] dark:text-[#30D158]">
+                          ({item.count})
+                        </Text>
+                      )}
+                    </View>
                     {active() && (
                       <View
                         class="h-[2px] left-1.5 right-1.5 bottom-0 absolute rounded-full"
@@ -2278,6 +2413,7 @@ export function ApiLabPage() {
                 </View>
               ) : (
                 <ApiKvGrid
+                  title="参数列表"
                   rows={() => draft().params}
                   onChange={updateActiveParamsWithUrlSync}
                   keyPlaceholder="Query 参数名"
@@ -2364,7 +2500,8 @@ export function ApiLabPage() {
 
           <UiSplitPane
             size={tab().responseCollapsed ? 38 : undefined}
-            minSize={tab().responseCollapsed ? 38 : 380}
+            fixed={tab().responseCollapsed}
+            minSize={tab().responseCollapsed ? 38 : 220}
             class="flex-col min-w-0 min-h-0 overflow-hidden"
           >
             {tab().responseCollapsed ? (
@@ -2382,13 +2519,15 @@ export function ApiLabPage() {
               renderHttpResponsePane()
             )}
           </UiSplitPane>
-        </UiSplitPaneGroup>
+          </UiSplitPaneGroup>
+        ))}
       </View>
 
       <ApiImportDialog />
       <ApiEnvAndCookieDialog />
       <ApiCodeGenDialog />
       <ApiSaveRequestDialog />
+      <ApiUnsavedCloseConfirmDialog />
       <ApiProdConfirmDialog />
       <ApiResponseDiffDialog />
       <ApiCommandPaletteDialog />

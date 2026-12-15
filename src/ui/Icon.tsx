@@ -45,6 +45,7 @@ export type IconName =
   | "edit"
   | "download"
   | "upload"
+  | "save"
   | "wrapText"
   | "image"
   | "globe"
@@ -263,6 +264,11 @@ const ICON_SHAPES: Record<IconName, ShapeSpec[]> = {
   ],
   square: [
     { kind: "rect", x: 6, y: 6, w: 12, h: 12, rx: 2, fill: true },
+  ],
+  save: [
+    { kind: "path", d: "M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" },
+    { kind: "path", d: "M17 21v-8H7v8" },
+    { kind: "path", d: "M7 3v5h8" },
   ],
 };
 

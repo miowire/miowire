@@ -233,7 +233,7 @@ export const apiSidebarSection = signal<ApiSidebarSection>("collections");
 export const apiSidebarSearch = signal<string>("");
 
 export const apiSplitAxis = signal<ApiSplitAxis>("horizontal");
-export const apiRequestPaneSize = signal<number>(520);
+export const apiRequestPaneSize = signal<number | null>(null);
 export const apiRecordToCapture = signal<boolean>(true);
 export const apiAutoCookies = signal<boolean>(true);
 
@@ -253,9 +253,13 @@ export const apiCodeGenDialogOpen = signal<boolean>(false);
 export const apiCodeGenLang = signal<"curl" | "fetch" | "python" | "rust">("curl");
 
 export const apiSaveDialogOpen = signal<boolean>(false);
+export const apiSaveAsNew = signal<boolean>(false);
 export const apiSaveDraftName = signal<string>("");
 export const apiSaveTargetFolderId = signal<string>("__root__");
 export const apiSaveNewFolderName = signal<string>("");
+
+export const apiUnsavedCloseConfirmOpen = signal<boolean>(false);
+export const apiPendingCloseTabIds = signal<string[]>([]);
 
 export const apiProdConfirmOpen = signal<boolean>(false);
 export const apiProdBypassSession = signal<boolean>(false);
@@ -435,7 +439,9 @@ export async function hydrateApiWorkspace(): Promise<void> {
     const { locals, mutatedKeys } = await hydrateLocals();
     if (!mutatedKeys.has("apiUi")) {
       apiSplitAxis.set(locals.apiUi.splitAxis);
-      apiRequestPaneSize.set(locals.apiUi.requestPaneSize);
+      apiRequestPaneSize.set(
+        locals.apiUi.requestPaneSize > 0 ? locals.apiUi.requestPaneSize : null,
+      );
       apiRecordToCapture.set(locals.apiUi.recordToCapture);
       apiAutoCookies.set(locals.apiUi.autoCookies);
     }
@@ -450,16 +456,40 @@ export async function hydrateApiWorkspace(): Promise<void> {
 export function updateApiUiPrefs(
   patch: Partial<{
     splitAxis: ApiSplitAxis;
-    requestPaneSize: number;
+    requestPaneSize: number | null;
     recordToCapture: boolean;
     autoCookies: boolean;
   }>,
 ): void {
-  if (patch.splitAxis !== undefined) apiSplitAxis.set(patch.splitAxis);
-  if (patch.requestPaneSize !== undefined) apiRequestPaneSize.set(patch.requestPaneSize);
-  if (patch.recordToCapture !== undefined) apiRecordToCapture.set(patch.recordToCapture);
-  if (patch.autoCookies !== undefined) apiAutoCookies.set(patch.autoCookies);
-  updateLocals({ apiUi: patch });
+  const localsPatch: Partial<{
+    splitAxis: ApiSplitAxis;
+    requestPaneSize: number;
+    recordToCapture: boolean;
+    autoCookies: boolean;
+  }> = {};
+  if (patch.splitAxis !== undefined) {
+    const axisChanged = patch.splitAxis !== apiSplitAxis();
+    apiSplitAxis.set(patch.splitAxis);
+    localsPatch.splitAxis = patch.splitAxis;
+    if (axisChanged && patch.requestPaneSize === undefined) {
+      apiRequestPaneSize.set(null);
+      localsPatch.requestPaneSize = 0;
+    }
+  }
+  if (patch.requestPaneSize !== undefined) {
+    const norm = patch.requestPaneSize && patch.requestPaneSize > 0 ? Math.round(patch.requestPaneSize) : 0;
+    apiRequestPaneSize.set(norm > 0 ? norm : null);
+    localsPatch.requestPaneSize = norm;
+  }
+  if (patch.recordToCapture !== undefined) {
+    apiRecordToCapture.set(patch.recordToCapture);
+    localsPatch.recordToCapture = patch.recordToCapture;
+  }
+  if (patch.autoCookies !== undefined) {
+    apiAutoCookies.set(patch.autoCookies);
+    localsPatch.autoCookies = patch.autoCookies;
+  }
+  updateLocals({ apiUi: localsPatch });
 }
 
 // ============================================================================
@@ -535,25 +565,81 @@ export function openResponseDiffModal(leftId?: string, rightId?: string): void {
   apiDiffDialogOpen.set(true);
 }
 
-export function closeApiTab(tabId: string): void {
+export function isApiTabUnsavedDirty(t: ApiTabItem): boolean {
+  return (
+    Boolean(t.dirty) &&
+    (Boolean(t.savedId) ||
+      Boolean(t.draft.url.trim()) ||
+      t.draft.params.some((r) => Boolean(r.key.trim() || r.value.trim())) ||
+      t.draft.body.mode !== "none")
+  );
+}
+
+export function closeApiTabsImmediate(tabIds: string[]): void {
+  if (tabIds.length === 0) return;
+  const idSet = new Set(tabIds);
   const list = apiTabs();
-  const target = list.find((t) => t.tabId === tabId);
-  if (target?.wsSessionId) {
-    void ApiRunner.wsDisconnect(target.wsSessionId);
+  for (const t of list) {
+    if (idSet.has(t.tabId) && t.wsSessionId) {
+      void ApiRunner.wsDisconnect(t.wsSessionId);
+    }
   }
-  if (list.length <= 1) {
+  const activeIdx = list.findIndex((t) => t.tabId === activeApiTabId());
+  const remaining = list.filter((t) => !idSet.has(t.tabId));
+  if (remaining.length === 0) {
     const fresh = makeTabFromDraft(createDefaultRequestDraft(), null);
     apiTabs.set([fresh]);
     activeApiTabId.set(fresh.tabId);
     return;
   }
-  const idx = list.findIndex((t) => t.tabId === tabId);
-  const nextList = list.filter((t) => t.tabId !== tabId);
-  apiTabs.set(nextList);
-  if (activeApiTabId() === tabId) {
-    const fallback = nextList[Math.max(0, idx - 1)] ?? nextList[0]!;
+  apiTabs.set(remaining);
+  if (idSet.has(activeApiTabId())) {
+    const fallback = remaining[Math.max(0, Math.min(remaining.length - 1, activeIdx))] ?? remaining[0]!;
     activeApiTabId.set(fallback.tabId);
   }
+}
+
+export function requestCloseApiTabs(tabIds: string[], force = false): void {
+  const existing = new Set(apiTabs().map((t) => t.tabId));
+  const targets = tabIds.filter((id) => existing.has(id));
+  if (targets.length === 0) return;
+  if (force) {
+    closeApiTabsImmediate(targets);
+    return;
+  }
+  const dirty = apiTabs().filter((t) => targets.includes(t.tabId) && isApiTabUnsavedDirty(t));
+  if (dirty.length === 0) {
+    closeApiTabsImmediate(targets);
+    return;
+  }
+  apiPendingCloseTabIds.set(targets);
+  apiUnsavedCloseConfirmOpen.set(true);
+}
+
+export function closeApiTab(tabId: string, force = false): void {
+  requestCloseApiTabs([tabId], force);
+}
+
+export function closeOtherApiTabs(keepTabId: string, force = false): void {
+  const targets = apiTabs()
+    .filter((t) => t.tabId !== keepTabId)
+    .map((t) => t.tabId);
+  requestCloseApiTabs(targets, force);
+}
+
+export function closeRightApiTabs(fromTabId: string, force = false): void {
+  const list = apiTabs();
+  const idx = list.findIndex((t) => t.tabId === fromTabId);
+  if (idx < 0) return;
+  const targets = list.slice(idx + 1).map((t) => t.tabId);
+  requestCloseApiTabs(targets, force);
+}
+
+export function closeAllApiTabs(force = false): void {
+  requestCloseApiTabs(
+    apiTabs().map((t) => t.tabId),
+    force,
+  );
 }
 
 export function duplicateApiTab(tabId: string): void {
@@ -799,14 +885,17 @@ export function duplicateSavedApiRequest(requestId: string): void {
   openSavedRequestInTab(copy.id);
 }
 
-export function saveActiveTabToCollection(): void {
-  const tab = activeApiTab();
+export function saveTabToCollection(tabId: string): void {
+  const tab = apiTabs().find((t) => t.tabId === tabId);
+  if (!tab) return;
   if (!tab.savedId) {
+    activeApiTabId.set(tabId);
     openSaveDialogForActiveTab();
     return;
   }
   const existing = apiSavedRequests().find((r) => r.id === tab.savedId);
   if (!existing) {
+    activeApiTabId.set(tabId);
     openSaveDialogForActiveTab();
     return;
   }
@@ -821,8 +910,11 @@ export function saveActiveTabToCollection(): void {
   pushToast({ title: `已保存「${cloned.name}」`, tone: "success" });
 }
 
-export function openSaveDialogForActiveTab(): void {
-  const tab = activeApiTab();
+export function saveActiveTabToCollection(): void {
+  saveTabToCollection(activeApiTabId());
+}
+
+function initSaveDialogFieldsForTab(tab: ApiTabItem, asNew: boolean): void {
   let defaultName = tab.draft.name.trim();
   if (!defaultName || defaultName === "未命名请求") {
     const clean = tab.draft.url.replace(/\{\{[^}]+\}\}/g, "var").trim();
@@ -836,7 +928,10 @@ export function openSaveDialogForActiveTab(): void {
     } else {
       defaultName = `${tab.draft.method} 新请求`;
     }
+  } else if (asNew && tab.savedId) {
+    defaultName = `${defaultName} 副本`;
   }
+  apiSaveAsNew.set(asNew);
   apiSaveDraftName.set(defaultName);
   const existing = tab.savedId ? apiSavedRequests().find((r) => r.id === tab.savedId) : null;
   apiSaveTargetFolderId.set(existing?.folderId ?? apiFolders()[0]?.id ?? "__root__");
@@ -844,8 +939,20 @@ export function openSaveDialogForActiveTab(): void {
   apiSaveDialogOpen.set(true);
 }
 
+export function openSaveDialogForActiveTab(): void {
+  initSaveDialogFieldsForTab(activeApiTab(), false);
+}
+
+export function openSaveAsDialogForTab(tabId: string): void {
+  const tab = apiTabs().find((t) => t.tabId === tabId);
+  if (!tab) return;
+  activeApiTabId.set(tabId);
+  initSaveDialogFieldsForTab(tab, true);
+}
+
 export function confirmSaveActiveTabDialog(): boolean {
   const tab = activeApiTab();
+  const asNew = apiSaveAsNew();
   const name = apiSaveDraftName().trim() || "未命名请求";
   let folderId: string | null =
     apiSaveTargetFolderId() === "__root__" ? null : apiSaveTargetFolderId();
@@ -855,9 +962,10 @@ export function confirmSaveActiveTabDialog(): boolean {
     folderId = created.id;
   }
 
-  const savedId = tab.savedId && apiSavedRequests().some((r) => r.id === tab.savedId)
-    ? tab.savedId
-    : nextApiId("req");
+  const savedId =
+    !asNew && tab.savedId && apiSavedRequests().some((r) => r.id === tab.savedId)
+      ? tab.savedId
+      : nextApiId("req");
   const nextDraft = createDefaultRequestDraft({ ...cloneRequestDraft(tab.draft), name });
 
   const exists = apiSavedRequests().some((r) => r.id === savedId);
@@ -880,6 +988,7 @@ export function confirmSaveActiveTabDialog(): boolean {
     draft: nextDraft,
   }));
   schedulePersistApi();
+  apiSaveAsNew.set(false);
   apiSaveDialogOpen.set(false);
   pushToast({ title: `已保存到接口集合「${name}」`, tone: "success" });
   return true;
@@ -1453,11 +1562,16 @@ export function startApiWorkspacePolling(): void {
 // Copy Code / Cross-Module Handoffs (Capture <-> API Lab <-> Shaping)
 // ============================================================================
 
-export async function copyActiveAsCurl(): Promise<void> {
-  const tab = activeApiTab();
+export async function copyTabAsCurl(tabId: string): Promise<void> {
+  const tab = apiTabs().find((t) => t.tabId === tabId);
+  if (!tab) return;
   const curl = generateCodeSnippet(tab.draft, getEnvMap(), getGlobalsMap(), "curl");
   await Clipboard.writeText(curl);
   pushToast({ title: "已复制为 cURL 命令", tone: "success" });
+}
+
+export async function copyActiveAsCurl(): Promise<void> {
+  await copyTabAsCurl(activeApiTabId());
 }
 
 export function openCapturedFlowInApiLab(detail: CaptureFlowDetail): void {

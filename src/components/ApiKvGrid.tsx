@@ -281,101 +281,103 @@ export function ApiKvGrid(props: ApiKvGridProps) {
           />
         </View>
       ) : (
-        <View class="flex-1 min-h-0 flex-col">
-          {/* Contiguous 1px Table Column Header */}
-          <View class={`h-[26px] flex-row items-center bg-black/[0.025] dark:bg-white/[0.03] border-b ${borderCls} shrink-0`}>
-            <View class={`w-[30px] h-full items-center justify-center border-r ${borderCls}`}>
-              <Icon name="check" size={10.5} color={dark() ? "#636366" : "#8E8E93"} />
+        <View class="flex-1 min-h-0 px-2.5 py-2 flex-col">
+          <View class={`flex-1 min-h-0 flex-col rounded-[6px] border ${borderCls} overflow-hidden`}>
+            {/* Contiguous 1px Table Column Header */}
+            <View class={`h-[26px] flex-row items-center bg-black/[0.025] dark:bg-white/[0.03] border-b ${borderCls} shrink-0`}>
+              <View class={`w-[30px] h-full items-center justify-center border-r ${borderCls}`}>
+                <Icon name="check" size={10.5} color={dark() ? "#636366" : "#8E8E93"} />
+              </View>
+              <View class={`w-[28%] h-full justify-center px-2 border-r ${borderCls}`}>
+                <Text class="text-[10.5px] font-semibold text-[#5C5C62] dark:text-[#8E8E93] truncate">
+                  {props.keyPlaceholder}
+                </Text>
+              </View>
+              <View class={`flex-1 min-w-0 h-full justify-center px-2 border-r ${borderCls}`}>
+                <Text class="text-[10.5px] font-semibold text-[#5C5C62] dark:text-[#8E8E93] truncate">
+                  {props.valuePlaceholder}
+                </Text>
+              </View>
+              <View class={`w-[24%] h-full justify-center px-2 border-r ${borderCls}`}>
+                <Text class="text-[10.5px] font-semibold text-[#5C5C62] dark:text-[#8E8E93] truncate">
+                  {props.descPlaceholder ?? "说明"}
+                </Text>
+              </View>
+              <View class="w-[30px] h-full" />
             </View>
-            <View class={`w-[28%] h-full justify-center px-2 border-r ${borderCls}`}>
-              <Text class="text-[10.5px] font-semibold text-[#5C5C62] dark:text-[#8E8E93] truncate">
-                {props.keyPlaceholder}
-              </Text>
-            </View>
-            <View class={`flex-1 min-w-0 h-full justify-center px-2 border-r ${borderCls}`}>
-              <Text class="text-[10.5px] font-semibold text-[#5C5C62] dark:text-[#8E8E93] truncate">
-                {props.valuePlaceholder}
-              </Text>
-            </View>
-            <View class={`w-[24%] h-full justify-center px-2 border-r ${borderCls}`}>
-              <Text class="text-[10.5px] font-semibold text-[#5C5C62] dark:text-[#8E8E93] truncate">
-                {props.descPlaceholder ?? "说明"}
-              </Text>
-            </View>
-            <View class="w-[30px] h-full" />
-          </View>
 
-          <Scroll class="flex-1 min-h-0" contentClass="flex-col">
-            {rowsWithTrailingBlank().map((row, idx) => {
-              const isBlank = row.id === "__blank__";
-              const rowDisabled = !isBlank && !row.enabled;
-              return (
-                <View
-                  class={`h-[30px] flex-row items-center border-b ${borderCls} ${
-                    rowDisabled ? "opacity-45" : ""
-                  }`}
-                >
-                  <View class={`w-[30px] h-full items-center justify-center border-r ${borderCls} shrink-0`}>
-                    {isBlank ? (
-                      <Icon name="plus" size={11} color={dark() ? "#636366" : "#AEAEB2"} />
-                    ) : (
-                      <UiCheckbox
-                        checked={row.enabled}
-                        accessibilityLabel={`启用 ${row.key || `第 ${idx + 1} 项`}`}
-                        onChange={(enabled) => updateRowAt(idx, { enabled })}
+            <Scroll class="flex-1 min-h-0" contentClass="flex-col">
+              {rowsWithTrailingBlank().map((row, idx) => {
+                const isBlank = row.id === "__blank__";
+                const rowDisabled = !isBlank && !row.enabled;
+                return (
+                  <View
+                    class={`h-[30px] flex-row items-center border-b ${borderCls} ${
+                      rowDisabled ? "opacity-45" : ""
+                    }`}
+                  >
+                    <View class={`w-[30px] h-full items-center justify-center border-r ${borderCls} shrink-0`}>
+                      {isBlank ? (
+                        <Icon name="plus" size={11} color={dark() ? "#636366" : "#AEAEB2"} />
+                      ) : (
+                        <UiCheckbox
+                          checked={row.enabled}
+                          accessibilityLabel={`启用 ${row.key || `第 ${idx + 1} 项`}`}
+                          onChange={(enabled) => updateRowAt(idx, { enabled })}
+                        />
+                      )}
+                    </View>
+
+                    <View class={`w-[28%] h-full flex-row items-center border-r ${borderCls} min-w-0`}>
+                      <GridCellInput
+                        value={row.key}
+                        readOnly={props.lockedKeys}
+                        mono
+                        placeholder={isBlank ? `${props.keyPlaceholder} ${idx + 1}` : props.keyPlaceholder}
+                        accessibilityLabel={`${props.keyPlaceholder} ${idx + 1}`}
+                        onChange={(key) => updateRowAt(idx, { key })}
                       />
-                    )}
-                  </View>
+                    </View>
 
-                  <View class={`w-[28%] h-full flex-row items-center border-r ${borderCls} min-w-0`}>
-                    <GridCellInput
-                      value={row.key}
-                      readOnly={props.lockedKeys}
-                      mono
-                      placeholder={isBlank ? `${props.keyPlaceholder} ${idx + 1}` : props.keyPlaceholder}
-                      accessibilityLabel={`${props.keyPlaceholder} ${idx + 1}`}
-                      onChange={(key) => updateRowAt(idx, { key })}
-                    />
-                  </View>
+                    <View class={`flex-1 min-w-0 h-full flex-row items-center border-r ${borderCls}`}>
+                      <GridCellInput
+                        value={row.value}
+                        mono
+                        placeholder={isBlank ? `${props.valuePlaceholder} ${idx + 1}` : props.valuePlaceholder}
+                        accessibilityLabel={`${props.valuePlaceholder} ${idx + 1}`}
+                        onChange={(value) => updateRowAt(idx, { value })}
+                      />
+                    </View>
 
-                  <View class={`flex-1 min-w-0 h-full flex-row items-center border-r ${borderCls}`}>
-                    <GridCellInput
-                      value={row.value}
-                      mono
-                      placeholder={isBlank ? `${props.valuePlaceholder} ${idx + 1}` : props.valuePlaceholder}
-                      accessibilityLabel={`${props.valuePlaceholder} ${idx + 1}`}
-                      onChange={(value) => updateRowAt(idx, { value })}
-                    />
-                  </View>
+                    <View class={`w-[24%] h-full flex-row items-center border-r ${borderCls} min-w-0`}>
+                      <GridCellInput
+                        value={row.description ?? ""}
+                        placeholder="说明…"
+                        accessibilityLabel={`说明 ${idx + 1}`}
+                        onChange={(description) => updateRowAt(idx, { description })}
+                      />
+                    </View>
 
-                  <View class={`w-[24%] h-full flex-row items-center border-r ${borderCls} min-w-0`}>
-                    <GridCellInput
-                      value={row.description ?? ""}
-                      placeholder="说明…"
-                      accessibilityLabel={`说明 ${idx + 1}`}
-                      onChange={(description) => updateRowAt(idx, { description })}
-                    />
+                    <View class="w-[30px] h-full items-center justify-center shrink-0">
+                      {!isBlank && !props.lockedKeys && (
+                        <View
+                          role="button"
+                          accessible
+                          accessibilityLabel={`删除 ${row.key || `第 ${idx + 1} 行`}`}
+                          onPress={() => {
+                            props.onChange(props.rows().filter((_, i) => i !== idx));
+                          }}
+                          class="w-[22px] h-[22px] rounded-[4px] items-center justify-center opacity-50 hover:opacity-100 hover:bg-black/[0.06] dark:hover:bg-white/[0.10]"
+                        >
+                          <Icon name="trash" size={11} color={dark() ? "#98989D" : "#5C5C62"} />
+                        </View>
+                      )}
+                    </View>
                   </View>
-
-                  <View class="w-[30px] h-full items-center justify-center shrink-0">
-                    {!isBlank && !props.lockedKeys && (
-                      <View
-                        role="button"
-                        accessible
-                        accessibilityLabel={`删除 ${row.key || `第 ${idx + 1} 行`}`}
-                        onPress={() => {
-                          props.onChange(props.rows().filter((_, i) => i !== idx));
-                        }}
-                        class="w-[22px] h-[22px] rounded-[4px] items-center justify-center opacity-50 hover:opacity-100 hover:bg-black/[0.06] dark:hover:bg-white/[0.10]"
-                      >
-                        <Icon name="trash" size={11} color={dark() ? "#98989D" : "#5C5C62"} />
-                      </View>
-                    )}
-                  </View>
-                </View>
-              );
-            })}
-          </Scroll>
+                );
+              })}
+            </Scroll>
+          </View>
         </View>
       )}
     </View>

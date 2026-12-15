@@ -201,7 +201,7 @@
 
 - **多协议一等公民**：请求类型直接支持 `HTTP/1.1`、`HTTP/2`、`HTTP/3`（可选）、`WebSocket`（交互式发帧/收帧控制台）、`SSE`（实时事件流 + 自动重连检测）。
 - **轻量实用功能集**：
-  - **平铺双基线工作台（CyberAPI × Reqable 风格）**：取消多层卡片边框嵌套，左侧 Omnibox URL 胶囊（`Method | URL | 抓包镜像 | 保存 | 发送`）与右侧响应状态栏保持同一水平基线对齐，下方 `Params / Body / Headers / Auth / 断言 / 脚本 / 文档` 与 `响应体 / Headers / Cookies / 实际请求 / 断言与控制台 / 耗时` 下划线页签对齐。
+  - **平铺通栏地址 + 下方分栏双基线工作台（CyberAPI × Reqable 风格）**：取消多层卡片边框嵌套，顶栏标签下方首先铺开**通栏可编辑请求标题与统一 URL Omnibox**（`Method | 全宽 URL | 抓包镜像 | 独立发送按钮`），确保长 URL 一览无余；其下方才开始 `UiSplitPaneGroup` 请求/响应分栏，两侧的 `Params / Body / Headers / Auth / 断言 / 脚本 / 文档` 与 `响应体 / Headers / Cookies / 实际请求 / 控制台 / 耗时`（含空态栏）同处 `34px` 水平基线对齐。
   - **零代码声明式断言与 JSON Tree 提取**：支持 `Status` / `JSONPath` / `Header` / `Body` / `耗时` 实时断言，以及 **JSON Tree 树形视图**（右键或行内一键复制 JSONPath、添加断言或提取至会话级运行时变量 `apiRuntimeVars`）；请求体支持 `//` 行注释并在发包时自动剥离。
   - **环境变量体系、矩阵对比与生产防误触**：Global + Environment（Dev / Staging / Prod 语义色点 + `矩阵对比`）+ 会话级运行时变量隔离 + 生产环境写请求确认保护 + Postman Environment JSON 一键导入。
   - **实际发出报文（Wire）与历史 Diff**：`实际请求` 视图展示合并变量/Auth/Cookie/脚本修改后的真实报文（含远端 IP、TLS 套件与敏感头遮罩显隐）；单接口响应历史快照与按行 Diff 对比。

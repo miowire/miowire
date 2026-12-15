@@ -36,16 +36,21 @@ import {
   apiImportDialogMode,
   apiImportDialogOpen,
   apiImportInputText,
+  apiPendingCloseTabIds,
   apiProdBypassSession,
   apiProdConfirmOpen,
   apiRuntimeVars,
+  apiSaveAsNew,
   apiSaveDialogOpen,
   apiSaveDraftName,
   apiSaveNewFolderName,
   apiSaveTargetFolderId,
   apiSavedRequests,
+  apiTabs,
+  apiUnsavedCloseConfirmOpen,
   clearAllApiCookies,
   clearAllRuntimeVars,
+  closeApiTabsImmediate,
   confirmSaveActiveTabDialog,
   createApiEnvironment,
   createNewApiTab,
@@ -56,8 +61,10 @@ import {
   getGlobalsMap,
   importIntoApiLab,
   importPostmanEnvironmentIntoStore,
+  isApiTabUnsavedDirty,
   openApiImportDialog,
   openSavedRequestInTab,
+  saveTabToCollection,
   sendActiveApiRequest,
   setActiveApiEnv,
   updateApiUiPrefs,
@@ -808,8 +815,11 @@ export function ApiSaveRequestDialog() {
   return (
     <UiDialog
       open={apiSaveDialogOpen()}
-      onOpenChange={(open) => apiSaveDialogOpen.set(open)}
-      title={t("apiSaveDialogTitle")}
+      onOpenChange={(open) => {
+        if (!open) apiSaveAsNew.set(false);
+        apiSaveDialogOpen.set(open);
+      }}
+      title={apiSaveAsNew() ? "另存为新接口" : t("apiSaveDialogTitle")}
       widthClass="w-[440px] max-w-[92%]"
     >
       <View class="flex-col gap-3">
@@ -909,6 +919,94 @@ export function ApiProdConfirmDialog() {
             onPress={() => {
               apiProdConfirmOpen.set(false);
               void sendActiveApiRequest({ skipProdConfirm: true });
+            }}
+          />
+        </View>
+      </View>
+    </UiDialog>
+  );
+}
+
+export function ApiUnsavedCloseConfirmDialog() {
+  const pendingIds = () => apiPendingCloseTabIds();
+  const pendingTabs = () => {
+    const idSet = new Set(pendingIds());
+    return apiTabs().filter((t) => idSet.has(t.tabId));
+  };
+  const dirtyTabs = () => pendingTabs().filter((t) => isApiTabUnsavedDirty(t));
+  const cleanIds = () =>
+    pendingTabs()
+      .filter((t) => !isApiTabUnsavedDirty(t))
+      .map((t) => t.tabId);
+
+  return (
+    <UiDialog
+      open={apiUnsavedCloseConfirmOpen()}
+      onOpenChange={(open) => apiUnsavedCloseConfirmOpen.set(open)}
+      title="未保存的请求修改"
+      widthClass="w-[460px] max-w-[92%]"
+    >
+      <View class="flex-col gap-3">
+        <Text class="text-[12.5px] leading-[18px] text-[#5C5C62] dark:text-[#AEAEB2]">
+          以下 {dirtyTabs().length} 个标签页包含尚未保存的改动，关闭后草稿修改将丢失（可选择先保存或强制关闭）：
+        </Text>
+
+        <Scroll class="max-h-[160px] min-h-0" contentClass="flex-col gap-1">
+          {dirtyTabs().map((tItem) => (
+            <View class="px-2.5 py-1.5 rounded-[7px] bg-black/[0.03] dark:bg-white/[0.04] border border-black/[0.06] dark:border-white/[0.08] flex-row items-center gap-2">
+              <Text
+                class="w-[38px] text-[10.5px] font-bold shrink-0"
+                style={{ color: apiMethodColor(tItem.draft.method, isDark()) }}
+              >
+                {tItem.draft.method}
+              </Text>
+              <Text class="text-[12px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
+                {tItem.draft.name || tItem.draft.url || "未命名请求"}
+              </Text>
+            </View>
+          ))}
+        </Scroll>
+
+        <View class="flex-row items-center justify-end gap-2 pt-1 flex-wrap">
+          <UiButton
+            size="sm"
+            variant="secondary"
+            label="取消"
+            onPress={() => apiUnsavedCloseConfirmOpen.set(false)}
+          />
+          {cleanIds().length > 0 && (
+            <UiButton
+              size="sm"
+              variant="secondary"
+              label={`仅关闭已保存 (${cleanIds().length})`}
+              onPress={() => {
+                apiUnsavedCloseConfirmOpen.set(false);
+                closeApiTabsImmediate(cleanIds());
+              }}
+            />
+          )}
+          {dirtyTabs().length === 1 && Boolean(dirtyTabs()[0]!.savedId) && (
+            <UiButton
+              size="sm"
+              variant="primary"
+              icon="save"
+              label="保存并关闭"
+              onPress={() => {
+                const target = dirtyTabs()[0]!;
+                apiUnsavedCloseConfirmOpen.set(false);
+                saveTabToCollection(target.tabId);
+                closeApiTabsImmediate(pendingIds());
+              }}
+            />
+          )}
+          <UiButton
+            size="sm"
+            variant="destructive"
+            icon="x"
+            label="强制关闭"
+            onPress={() => {
+              apiUnsavedCloseConfirmOpen.set(false);
+              closeApiTabsImmediate(pendingIds());
             }}
           />
         </View>

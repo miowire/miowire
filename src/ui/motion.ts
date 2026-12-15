@@ -14,7 +14,7 @@ export const MOTION_SPRING = {
 } as const;
 
 export const POPUP_SURFACE_CLASS =
-  "rounded-[11px] bg-white/95 dark:bg-[#2C2C2E]/95 border border-black/[0.09] dark:border-white/[0.12] shadow-[0_10px_28px_rgba(0,0,0,0.16)] p-1";
+  "rounded-[11px] bg-white dark:bg-[#28282B] border border-black/[0.10] dark:border-white/[0.14] shadow-[0_10px_28px_rgba(0,0,0,0.22)] dark:shadow-[0_14px_34px_rgba(0,0,0,0.55)] p-1";
 
 export const POPUP_TRANSITION_CLASS =
   "transition-all duration-150 motion-reduce:transition-none";

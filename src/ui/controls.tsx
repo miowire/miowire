@@ -1669,17 +1669,44 @@ export type {
   TreeRef,
 };
 
-export function UiSplitPaneGroup(props: ResizablePanelGroupProps) {
+export function UiSplitPaneGroup(props: ResizablePanelGroupProps & { hairline?: boolean }) {
   const isVertical = () => props.axis === "vertical";
   return (
     <ResizablePanelGroup
+      {...props}
       handleClass={
-        isVertical()
-          ? "h-[9px] bg-black/[0.03] dark:bg-white/[0.03] group-hover:bg-[#007AFF]/14 group-active:bg-[#007AFF]/22 transition-colors"
-          : "w-[9px] bg-black/[0.03] dark:bg-white/[0.03] group-hover:bg-[#007AFF]/14 group-active:bg-[#007AFF]/22 transition-colors"
+        props.hairline
+          ? isVertical()
+            ? "h-[5px] bg-transparent hover:bg-[#007AFF]/14 active:bg-[#007AFF]/22 transition-colors"
+            : "w-[5px] bg-transparent hover:bg-[#007AFF]/14 active:bg-[#007AFF]/22 transition-colors"
+          : isVertical()
+            ? "h-[9px] bg-black/[0.03] dark:bg-white/[0.03] group-hover:bg-[#007AFF]/14 group-active:bg-[#007AFF]/22 transition-colors"
+            : "w-[9px] bg-black/[0.03] dark:bg-white/[0.03] group-hover:bg-[#007AFF]/14 group-active:bg-[#007AFF]/22 transition-colors"
       }
       renderHandle={(ctx) => {
         const active = ctx.state !== "idle";
+        if (props.hairline) {
+          if (ctx.axis === "vertical") {
+            return (
+              <View class="h-[5px] w-full items-center justify-center">
+                <View
+                  class={`w-full h-[1px] transition-colors ${
+                    active ? "bg-[#007AFF] dark:bg-[#0A84FF]" : "bg-black/[0.08] dark:bg-white/[0.10]"
+                  }`}
+                />
+              </View>
+            );
+          }
+          return (
+            <View class="w-[5px] h-full items-center justify-center">
+              <View
+                class={`h-full w-[1px] flex-1 transition-colors ${
+                  active ? "bg-[#007AFF] dark:bg-[#0A84FF]" : "bg-black/[0.08] dark:bg-white/[0.10]"
+                }`}
+              />
+            </View>
+          );
+        }
         if (ctx.axis === "vertical") {
           return (
             <View class="h-[9px] w-full items-center justify-center">
@@ -1705,7 +1732,6 @@ export function UiSplitPaneGroup(props: ResizablePanelGroupProps) {
           </View>
         );
       }}
-      {...props}
     />
   );
 }

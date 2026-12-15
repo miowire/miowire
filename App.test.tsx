@@ -891,6 +891,7 @@ test("Capture UI v3 workbench interactive & visual QA", async () => {
     width: 1280,
     height: 820,
     colorScheme: "light",
+    platform: "windows",
   });
 
   const snap = async (filename: string) => {
@@ -1097,6 +1098,7 @@ test("API Lab workbench: cURL/OpenAPI import, env variables, quickjs-jit scripts
     width: 1280,
     height: 820,
     colorScheme: "light",
+    platform: "windows",
   });
 
   await switchModeViaDropdown(app, "接口调试");
@@ -1125,6 +1127,19 @@ test("API Lab workbench: cURL/OpenAPI import, env variables, quickjs-jit scripts
   await app.waitFor("声明式断言（无需编写 JS，收到响应后实时判定）");
   await app.press("label:添加声明式断言");
   await app.press("label:请求 Params");
+
+  // Top Tab Right-Click Menu (Reqable style) + Unsaved Close Confirm Guard
+  await app.rightClick("label:/^\\/v1\\/echo\\/:user_id$/");
+  await app.waitFor("强制关闭");
+  expect(app.texts()).toContain("复制新建");
+  expect(app.texts()).toContain("强制关闭其他");
+  expect(app.texts()).toContain("关闭所有");
+  await app.press("复制新建");
+  await app.waitFor("label:关闭标签 /v1/echo/:user_id 副本");
+  await app.press("label:关闭标签 /v1/echo/:user_id 副本");
+  await app.waitFor("未保存的请求修改");
+  await app.press("强制关闭");
+  await app.waitUntil(() => !app.texts().includes("未保存的请求修改"));
 
   await app.press("label:删除接口 查询与变量演示");
   await app.waitFor("label:撤销删除");
