@@ -201,10 +201,11 @@
 
 - **多协议一等公民**：请求类型直接支持 `HTTP/1.1`、`HTTP/2`、`HTTP/3`（可选）、`WebSocket`（交互式发帧/收帧控制台）、`SSE`（实时事件流 + 自动重连检测）。
 - **轻量实用功能集**：
-  - **环境变量体系**：Global（全局）+ Environment（Dev / Staging / Prod 切换）+ `{{variable}}` 语法高亮提示与悬浮预览；
-  - **Authentication 预设**：None / Bearer Token / Basic Auth / API Key（Header 或 Query）；
-  - **导入导出**：粘贴 `curl` 秒级解析为完整请求；支持 **OpenAPI 3.0 / 3.1 (JSON/YAML)** 一键导入生成集合目录树，支持 **HAR 1.2** 导出；
-  - **与流控联动**：可在接口调试窗口选择「经过 MioWire 弱网/抓包通道」或「直连网络」，测弱网下的超时与重连。
+  - **平铺双基线工作台（CyberAPI × Reqable 风格）**：取消多层卡片边框嵌套，左侧 Omnibox URL 胶囊（`Method | URL | 抓包镜像 | 保存 | 发送`）与右侧响应状态栏保持同一水平基线对齐，下方 `Params / Body / Headers / Auth / 断言 / 脚本 / 文档` 与 `响应体 / Headers / Cookies / 实际请求 / 断言与控制台 / 耗时` 下划线页签对齐。
+  - **零代码声明式断言与 JSON Tree 提取**：支持 `Status` / `JSONPath` / `Header` / `Body` / `耗时` 实时断言，以及 **JSON Tree 树形视图**（右键或行内一键复制 JSONPath、添加断言或提取至会话级运行时变量 `apiRuntimeVars`）；请求体支持 `//` 行注释并在发包时自动剥离。
+  - **环境变量体系、矩阵对比与生产防误触**：Global + Environment（Dev / Staging / Prod 语义色点 + `矩阵对比`）+ 会话级运行时变量隔离 + 生产环境写请求确认保护 + Postman Environment JSON 一键导入。
+  - **实际发出报文（Wire）与历史 Diff**：`实际请求` 视图展示合并变量/Auth/Cookie/脚本修改后的真实报文（含远端 IP、TLS 套件与敏感头遮罩显隐）；单接口响应历史快照与按行 Diff 对比。
+  - **导入导出与安全导航**：粘贴 `curl` 秒级解析为完整请求；支持 **OpenAPI 3.0 / 3.1** 与 **Postman v2.1** 导入，支持 `Ctrl+K` 命令面板、10 秒删改撤销，以及抓包通道联动。
 
 ### 3.3.1 「接口调试」动效清单（Motion Inventory）
 

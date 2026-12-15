@@ -87,6 +87,9 @@ pub struct ApiExecuteOutput {
     pub redirect_count: u8,
     pub request_method_sent: String,
     pub request_headers_sent: Vec<HeaderEntry>,
+    pub request_body_sent: String,
+    pub remote_addr: String,
+    pub tls_cipher: String,
     pub response_headers: Vec<HeaderEntry>,
     pub response_cookies: Vec<HeaderEntry>,
     pub response_body: BodyPayloadView,
@@ -247,10 +250,30 @@ fn status_reason_phrase(code: u16) -> String {
         .to_owned()
 }
 
+fn truncate_utf8_preview(bytes: &[u8], max_bytes: usize) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let slice = if bytes.len() > max_bytes {
+        &bytes[..max_bytes]
+    } else {
+        bytes
+    };
+    let s = String::from_utf8_lossy(slice);
+    if bytes.len() > max_bytes {
+        format!("{s}\n... (truncated, {} bytes total)", bytes.len())
+    } else {
+        s.into_owned()
+    }
+}
+
 struct HopResponse {
     status: u16,
     protocol: String,
+    remote_addr: String,
+    tls_cipher: String,
     req_headers_sent: Vec<HeaderEntry>,
+    req_body_sent: String,
     resp_headers: Vec<HeaderEntry>,
     raw_body: Vec<u8>,
     total_bytes: u64,
@@ -315,6 +338,9 @@ impl ProxyController {
                     redirect_count: 0,
                     request_method_sent: input.method,
                     request_headers_sent: input.headers,
+                    request_body_sent: input.body,
+                    remote_addr: String::new(),
+                    tls_cipher: String::new(),
                     response_headers: Vec::new(),
                     response_cookies: Vec::new(),
                     response_body: empty_body_view(),
@@ -365,6 +391,9 @@ impl ProxyController {
                 redirect_count: 0,
                 request_method_sent: resolved_method,
                 request_headers_sent: resolved_headers,
+                request_body_sent: resolved_body,
+                remote_addr: String::new(),
+                tls_cipher: String::new(),
                 response_headers: Vec::new(),
                 response_cookies: Vec::new(),
                 response_body: empty_body_view(),
@@ -482,6 +511,9 @@ impl ProxyController {
                     redirect_count: 0,
                     request_method_sent: resolved_method,
                     request_headers_sent: resolved_headers,
+                    request_body_sent: resolved_body,
+                    remote_addr: String::new(),
+                    tls_cipher: String::new(),
                     response_headers: Vec::new(),
                     response_cookies: Vec::new(),
                     response_body: empty_body_view(),
@@ -564,6 +596,9 @@ impl ProxyController {
             redirect_count,
             request_method_sent: final_method,
             request_headers_sent: hop.req_headers_sent,
+            request_body_sent: hop.req_body_sent,
+            remote_addr: hop.remote_addr,
+            tls_cipher: hop.tls_cipher,
             response_headers: hop.resp_headers,
             response_cookies,
             response_body,
@@ -685,8 +720,12 @@ async fn send_single_http_hop(
     let total_started = Instant::now();
     let tcp_stream = dial_upstream_tcp(&target_host, target_port, cfg, listen_port).await?;
     let dns_tcp_ms = total_started.elapsed().as_millis() as u32;
+    let remote_addr = tcp_stream
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_default();
 
-    let (tls_ms, negotiated_h2, resp) = if is_https {
+    let (tls_ms, negotiated_h2, tls_cipher, resp) = if is_https {
         let tls_started = Instant::now();
         let server_name = rustls::pki_types::ServerName::try_from(target_host.clone())
             .map_err(|e| format!("无效 TLS 主机名 `{target_host}`: {e}"))?;
@@ -701,6 +740,12 @@ async fn send_single_http_hop(
             .map_err(|e| format!("TLS 握手失败: {e}"))?;
         let tls_ms = tls_started.elapsed().as_millis() as u32;
         let h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+        let cipher = tls_stream
+            .get_ref()
+            .1
+            .negotiated_cipher_suite()
+            .map(|c| format!("{:?}", c.suite()))
+            .unwrap_or_default();
 
         let resp = if h2 {
             let clean_auth = authority.strip_suffix(":443").unwrap_or(&authority);
@@ -713,11 +758,11 @@ async fn send_single_http_hop(
             *out_req.version_mut() = hyper::Version::HTTP_11;
             send_over_h1(TokioIo::new(tls_stream), out_req).await?
         };
-        (tls_ms, h2, resp)
+        (tls_ms, h2, cipher, resp)
     } else {
         *out_req.version_mut() = hyper::Version::HTTP_11;
         let resp = send_over_h1(TokioIo::new(tcp_stream), out_req).await?;
-        (0u32, false, resp)
+        (0u32, false, String::new(), resp)
     };
 
     let ttfb_ms = total_started.elapsed().as_millis() as u32;
@@ -764,7 +809,10 @@ async fn send_single_http_hop(
     Ok(HopResponse {
         status,
         protocol,
+        remote_addr,
+        tls_cipher,
         req_headers_sent: stored_headers,
+        req_body_sent: truncate_utf8_preview(body_bytes, 65_536),
         resp_headers,
         raw_body,
         total_bytes,

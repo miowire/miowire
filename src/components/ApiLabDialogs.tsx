@@ -17,11 +17,16 @@ import {
 import { t } from "../i18n";
 import {
   activeApiTab,
+  activeEnvironment,
   apiActiveEnvId,
   apiAutoCookies,
   apiCodeGenDialogOpen,
   apiCodeGenLang,
+  apiCommandPaletteOpen,
   apiCookies,
+  apiDiffDialogOpen,
+  apiDiffLeftId,
+  apiDiffRightId,
   apiEnvDialogOpen,
   apiEnvDialogSection,
   apiEnvSelectedId,
@@ -31,34 +36,58 @@ import {
   apiImportDialogMode,
   apiImportDialogOpen,
   apiImportInputText,
+  apiProdBypassSession,
+  apiProdConfirmOpen,
+  apiRuntimeVars,
   apiSaveDialogOpen,
   apiSaveDraftName,
   apiSaveNewFolderName,
   apiSaveTargetFolderId,
+  apiSavedRequests,
   clearAllApiCookies,
+  clearAllRuntimeVars,
   confirmSaveActiveTabDialog,
   createApiEnvironment,
+  createNewApiTab,
   deleteApiCookie,
   deleteApiEnvironment,
+  deleteRuntimeVar,
   getEnvMap,
   getGlobalsMap,
   importIntoApiLab,
+  importPostmanEnvironmentIntoStore,
+  openApiImportDialog,
+  openSavedRequestInTab,
+  sendActiveApiRequest,
   setActiveApiEnv,
   updateApiUiPrefs,
+  updateEnvironmentMeta,
   updateEnvironmentVariables,
 } from "../store/apiStore";
 import {
+  apiMethodColor,
   generateCodeSnippet,
   importOpenApiOrPostmanJson,
   looksLikeCurlCommand,
   nextApiId,
   parseCurlCommand,
 } from "../store/apiParsers";
+import { buildResponseLineDiff, envColorHex } from "../store/apiJsonTools";
 import { pushToast } from "../store/miowireStore";
-import type { ApiEnvVarRow } from "../types/api";
+import type { ApiEnvColor, ApiEnvVarRow } from "../types/api";
 
 const newEnvNameInput = signal<string>("");
 const importInlineError = signal<string | null>(null);
+const paletteQuery = signal<string>("");
+
+const ENV_COLOR_OPTIONS: Array<{ id: ApiEnvColor; label: string }> = [
+  { id: "green", label: "绿" },
+  { id: "blue", label: "蓝" },
+  { id: "orange", label: "橙" },
+  { id: "red", label: "红" },
+  { id: "purple", label: "紫" },
+  { id: "cyan", label: "青" },
+];
 
 export function ApiImportDialog() {
   const dark = () => isDark();
@@ -187,6 +216,9 @@ export function ApiImportDialog() {
 }
 
 export function ApiEnvAndCookieDialog() {
+  const dark = () => isDark();
+  const revealedRuntime = signal<Set<string>>(new Set());
+
   const currentVarRows = (): ApiEnvVarRow[] => {
     const sel = apiEnvSelectedId();
     if (sel === "__globals__") return apiGlobalVars();
@@ -197,28 +229,48 @@ export function ApiEnvAndCookieDialog() {
     updateEnvironmentVariables(apiEnvSelectedId(), rows);
   };
 
+  const selectedEnvObj = () =>
+    apiEnvSelectedId() === "__globals__"
+      ? null
+      : apiEnvironments().find((e) => e.id === apiEnvSelectedId()) ?? null;
+
+  const matrixKeyList = (): string[] => {
+    const seen = new Set<string>();
+    for (const v of apiGlobalVars()) {
+      if (v.key.trim()) seen.add(v.key.trim());
+    }
+    for (const env of apiEnvironments()) {
+      for (const v of env.variables) {
+        if (v.key.trim()) seen.add(v.key.trim());
+      }
+    }
+    return Array.from(seen);
+  };
+
   return (
     <UiDialog
       open={apiEnvDialogOpen()}
       onOpenChange={(open) => apiEnvDialogOpen.set(open)}
       title={t("apiEnvDialogTitle")}
-      widthClass="w-[780px] max-w-[92%]"
+      widthClass="w-[860px] max-w-[94%]"
     >
       <View class="flex-col gap-3">
         <View class="flex-row items-center justify-between gap-3">
-          <AppleSegmented<"env" | "cookies">
+          <AppleSegmented<"env" | "matrix" | "runtime" | "cookies">
             size="sm"
-            class="w-[260px]"
+            class="w-[460px] max-w-full"
             value={apiEnvDialogSection()}
             options={[
               { value: "env", label: "环境变量 (Env)" },
+              { value: "matrix", label: "矩阵对比" },
+              { value: "runtime", label: `运行时 (${apiRuntimeVars().length})` },
               { value: "cookies", label: `Cookie (${apiCookies().length})` },
             ]}
             onChange={(sec) => apiEnvDialogSection.set(sec)}
           />
 
           {apiEnvDialogSection() === "cookies" ? (
-            <View class="flex-row items-center gap-3">
+            <View class="flex-row items-center gap-3 shrink-0">
               <View class="flex-row items-center gap-1.5">
                 <Text class="text-[12px] text-[#5C5C62] dark:text-[#98989D]">
                   自动携带与保存 Set-Cookie
@@ -238,26 +290,59 @@ export function ApiEnvAndCookieDialog() {
                 onPress={clearAllApiCookies}
               />
             </View>
-          ) : (
+          ) : apiEnvDialogSection() === "runtime" ? (
             <UiButton
               size="sm"
-              variant="secondary"
-              icon="plus"
-              label="添加变量行"
-              onPress={() => {
-                commitRows([
-                  ...currentVarRows(),
-                  { id: nextApiId("var"), enabled: true, key: "", value: "", secret: false },
-                ]);
-              }}
+              variant="destructive"
+              icon="trash"
+              label="清空运行时变量"
+              disabled={apiRuntimeVars().length === 0}
+              onPress={clearAllRuntimeVars}
             />
+          ) : apiEnvDialogSection() === "matrix" ? (
+            <Text class="text-[11.5px] text-[#8E8E93]">
+              对比全局与各环境的变量覆盖情况（琥珀色为未配置项）
+            </Text>
+          ) : (
+            <View class="flex-row items-center gap-1.5 shrink-0">
+              <UiButton
+                size="sm"
+                variant="secondary"
+                icon="download"
+                label="导入 Postman 环境"
+                accessibilityLabel="从剪贴板导入 Postman 环境 JSON"
+                onPress={async () => {
+                  const clip = (await Clipboard.readText()) ?? "";
+                  if (!clip.trim()) {
+                    pushToast({ title: "请先复制 Postman Environment JSON 到剪贴板", tone: "info" });
+                    return;
+                  }
+                  const res = importPostmanEnvironmentIntoStore(clip);
+                  if (!res.ok) {
+                    pushToast({ title: "导入失败", description: res.message, tone: "warning" });
+                  }
+                }}
+              />
+              <UiButton
+                size="sm"
+                variant="secondary"
+                icon="plus"
+                label="添加变量行"
+                onPress={() => {
+                  commitRows([
+                    ...currentVarRows(),
+                    { id: nextApiId("var"), enabled: true, key: "", value: "", secret: false },
+                  ]);
+                }}
+              />
+            </View>
           )}
         </View>
 
         {apiEnvDialogSection() === "env" ? (
-          <View class="h-[340px] flex-row gap-3 min-h-0">
+          <View class="h-[360px] flex-row gap-3 min-h-0">
             {/* Left: Globals + Named Environments */}
-            <View class="w-[210px] shrink-0 flex-col rounded-[10px] border border-black/[0.06] dark:border-white/[0.08] bg-black/[0.02] dark:bg-white/[0.03] p-2 gap-1.5">
+            <View class="w-[220px] shrink-0 flex-col rounded-[10px] border border-black/[0.06] dark:border-white/[0.08] bg-black/[0.02] dark:bg-white/[0.03] p-2 gap-1.5">
               <View
                 role="button"
                 accessible
@@ -295,13 +380,21 @@ export function ApiEnvAndCookieDialog() {
                     >
                       <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
                         <View
-                          class={`w-[6px] h-[6px] rounded-full shrink-0 ${
-                            isActive() ? "bg-[#34C759] dark:bg-[#30D158]" : "bg-[#AEAEB2]/40"
-                          }`}
+                          class="w-[7px] h-[7px] rounded-full shrink-0"
+                          style={{
+                            backgroundColor: envColorHex(
+                              env.color ?? (env.isProduction ? "red" : "green"),
+                              dark(),
+                            ),
+                          }}
                         />
                         <Text class="text-[12px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
                           {env.name}
                         </Text>
+                        {env.isProduction && <UiBadge label="PROD" tone="destructive" />}
+                        {isActive() && !env.isProduction && (
+                          <Icon name="check" size={11} color={dark() ? "#30D158" : "#248A3D"} />
+                        )}
                       </View>
                       <UiToolbarIconButton
                         icon="trash"
@@ -335,22 +428,62 @@ export function ApiEnvAndCookieDialog() {
               </View>
             </View>
 
-            {/* Right: Variable Key-Value Table */}
+            {/* Right: Env Color / Prod Guard + Variable Key-Value Table */}
             <View class="flex-1 min-w-0 flex-col rounded-[10px] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden">
-              <View class="h-[32px] px-3 bg-black/[0.03] dark:bg-white/[0.04] border-b border-black/[0.06] dark:border-white/[0.08] flex-row items-center justify-between">
-                <Text class="text-[12px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+              <View class="h-[36px] px-3 bg-black/[0.03] dark:bg-white/[0.04] border-b border-black/[0.06] dark:border-white/[0.08] flex-row items-center justify-between gap-2">
+                <Text class="text-[12px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
                   {apiEnvSelectedId() === "__globals__"
                     ? "全局变量（所有环境共享，同名时由当前环境覆盖）"
-                    : apiEnvironments().find((e) => e.id === apiEnvSelectedId())?.name ?? ""}
+                    : selectedEnvObj()?.name ?? ""}
                 </Text>
-                {apiEnvSelectedId() !== "__globals__" && (
-                  <UiButton
-                    size="sm"
-                    variant={apiActiveEnvId() === apiEnvSelectedId() ? "secondary" : "primary"}
-                    label={apiActiveEnvId() === apiEnvSelectedId() ? "当前使用中" : "设为当前环境"}
-                    disabled={apiActiveEnvId() === apiEnvSelectedId()}
-                    onPress={() => setActiveApiEnv(apiEnvSelectedId())}
-                  />
+                {selectedEnvObj() && (
+                  <View class="flex-row items-center gap-2 shrink-0">
+                    {/* Color Dot Picker */}
+                    <View class="flex-row items-center gap-1">
+                      {ENV_COLOR_OPTIONS.map((c) => {
+                        const activeColor =
+                          (selectedEnvObj()!.color ??
+                            (selectedEnvObj()!.isProduction ? "red" : "green")) === c.id;
+                        return (
+                          <View
+                            role="button"
+                            accessible
+                            accessibilityLabel={`环境颜色 ${c.label}`}
+                            onPress={() =>
+                              updateEnvironmentMeta(selectedEnvObj()!.id, { color: c.id })
+                            }
+                            class={`w-[16px] h-[16px] rounded-full items-center justify-center ${
+                              activeColor ? "border border-[#1D1D1F] dark:border-white" : ""
+                            }`}
+                          >
+                            <View
+                              class="w-[10px] h-[10px] rounded-full"
+                              style={{ backgroundColor: envColorHex(c.id, dark()) }}
+                            />
+                          </View>
+                        );
+                      })}
+                    </View>
+
+                    <View class="flex-row items-center gap-1.5">
+                      <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D]">生产保护</Text>
+                      <UiSwitch
+                        checked={Boolean(selectedEnvObj()!.isProduction)}
+                        accessibilityLabel="标记为生产环境（修改类请求发包前确认）"
+                        onChange={(isProduction) =>
+                          updateEnvironmentMeta(selectedEnvObj()!.id, { isProduction })
+                        }
+                      />
+                    </View>
+
+                    <UiButton
+                      size="sm"
+                      variant={apiActiveEnvId() === apiEnvSelectedId() ? "secondary" : "primary"}
+                      label={apiActiveEnvId() === apiEnvSelectedId() ? "使用中" : "设为当前"}
+                      disabled={apiActiveEnvId() === apiEnvSelectedId()}
+                      onPress={() => setActiveApiEnv(apiEnvSelectedId())}
+                    />
+                  </View>
                 )}
               </View>
 
@@ -400,7 +533,7 @@ export function ApiEnvAndCookieDialog() {
                         icon={row.secret ? "lock" : "unlock"}
                         active={row.secret}
                         accessibilityLabel={`切换变量密文标记 ${row.key || idx}`}
-                        tooltip={row.secret ? "密文（对 AI 掩码）" : "普通文本"}
+                        tooltip={row.secret ? "密文（预览及 AI 脱敏遮罩）" : "普通文本"}
                         onPress={() => {
                           const next = currentVarRows().map((r) =>
                             r.id === row.id ? { ...r, secret: !r.secret } : r,
@@ -422,8 +555,131 @@ export function ApiEnvAndCookieDialog() {
               </Scroll>
             </View>
           </View>
+        ) : apiEnvDialogSection() === "matrix" ? (
+          <View class="h-[360px] rounded-[10px] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden flex-col">
+            <View class="h-[30px] px-3 bg-black/[0.03] dark:bg-white/[0.04] border-b border-black/[0.06] dark:border-white/[0.08] flex-row items-center gap-2 shrink-0">
+              <Text class="w-[150px] text-[11px] font-semibold text-[#5C5C62] dark:text-[#98989D] shrink-0">
+                变量名
+              </Text>
+              <Text class="flex-1 min-w-0 text-[11px] font-semibold text-[#5C5C62] dark:text-[#98989D]">
+                全局 (Globals)
+              </Text>
+              {apiEnvironments().map((env) => (
+                <View class="flex-1 min-w-0 flex-row items-center gap-1">
+                  <View
+                    class="w-[6px] h-[6px] rounded-full shrink-0"
+                    style={{ backgroundColor: envColorHex(env.color, dark()) }}
+                  />
+                  <Text class="text-[11px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                    {env.name}
+                  </Text>
+                </View>
+              ))}
+            </View>
+            <Scroll class="flex-1 min-h-0" contentClass="flex-col">
+              {matrixKeyList().map((keyName, idx) => {
+                const gRow = apiGlobalVars().find((v) => v.key.trim() === keyName);
+                return (
+                  <View
+                    class={`px-3 py-2 flex-row items-center gap-2 border-b border-black/[0.04] dark:border-white/[0.05] ${
+                      idx % 2 === 1 ? "bg-black/[0.015] dark:bg-white/[0.02]" : ""
+                    }`}
+                  >
+                    <Text class="w-[150px] text-[11.5px] font-mono font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate shrink-0">
+                      {keyName}
+                    </Text>
+                    <Text class="flex-1 min-w-0 text-[11.5px] font-mono text-[#5C5C62] dark:text-[#98989D] truncate">
+                      {gRow ? (gRow.secret ? "••••••" : gRow.value || "(空)") : "—"}
+                    </Text>
+                    {apiEnvironments().map((env) => {
+                      const eRow = env.variables.find((v) => v.key.trim() === keyName);
+                      const hasVal = Boolean(eRow && eRow.enabled && eRow.value.trim() !== "");
+                      const inheritsGlobal = !eRow && Boolean(gRow && gRow.enabled && gRow.value.trim() !== "");
+                      return (
+                        <View class="flex-1 min-w-0">
+                          {eRow ? (
+                            <Text
+                              class={`text-[11.5px] font-mono truncate ${
+                                hasVal
+                                  ? "text-[#1D1D1F] dark:text-[#F5F5F7]"
+                                  : "text-[#C96400] dark:text-[#FF9F0A]"
+                              }`}
+                            >
+                              {!hasVal ? (eRow.enabled ? "未填写" : "已禁用") : eRow.secret ? "••••••" : eRow.value}
+                            </Text>
+                          ) : inheritsGlobal ? (
+                            <Text class="text-[11px] text-[#8E8E93] truncate">
+                              继承全局
+                            </Text>
+                          ) : (
+                            <Text class="text-[11px] font-medium text-[#C96400] dark:text-[#FF9F0A] truncate">
+                              未覆盖
+                            </Text>
+                          )}
+                        </View>
+                      );
+                    })}
+                  </View>
+                );
+              })}
+            </Scroll>
+          </View>
+        ) : apiEnvDialogSection() === "runtime" ? (
+          <View class="h-[360px] rounded-[10px] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden flex-col">
+            {apiRuntimeVars().length === 0 ? (
+              <View class="flex-1 items-center justify-center p-6">
+                <Text class="text-[12px] text-[#8E8E93]">
+                  暂无会话级运行时变量；通过断言提取或脚本 ctx.env.set 写入的值会存放在这里，避免污染静态环境配置。
+                </Text>
+              </View>
+            ) : (
+              <Scroll class="flex-1 min-h-0" contentClass="flex-col">
+                {apiRuntimeVars().map((rt, idx) => {
+                  const shown = revealedRuntime().has(rt.key);
+                  return (
+                    <View
+                      class={`px-3 py-2 flex-row items-center justify-between gap-2 border-b border-black/[0.04] dark:border-white/[0.05] ${
+                        idx % 2 === 1 ? "bg-black/[0.015] dark:bg-white/[0.02]" : ""
+                      }`}
+                    >
+                      <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                        <Text class="w-[150px] text-[12px] font-mono font-semibold text-[#007AFF] dark:text-[#64D2FF] truncate shrink-0">
+                          {rt.key}
+                        </Text>
+                        <Text class="flex-1 min-w-0 text-[12px] font-mono text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                          {rt.secret && !shown ? "••••••" : rt.value}
+                        </Text>
+                        {rt.sourceLabel && <UiBadge label={rt.sourceLabel} tone="neutral" />}
+                      </View>
+                      <View class="flex-row items-center gap-1 shrink-0">
+                        {rt.secret && (
+                          <UiToolbarIconButton
+                            icon={shown ? "unlock" : "lock"}
+                            accessibilityLabel={shown ? "隐藏敏感值" : "显示敏感值"}
+                            tooltip={shown ? "隐藏" : "显示"}
+                            onPress={() => {
+                              const next = new Set(revealedRuntime());
+                              if (next.has(rt.key)) next.delete(rt.key);
+                              else next.add(rt.key);
+                              revealedRuntime.set(next);
+                            }}
+                          />
+                        )}
+                        <UiToolbarIconButton
+                          icon="trash"
+                          accessibilityLabel={`删除运行时变量 ${rt.key}`}
+                          tooltip="删除"
+                          onPress={() => deleteRuntimeVar(rt.key)}
+                        />
+                      </View>
+                    </View>
+                  );
+                })}
+              </Scroll>
+            )}
+          </View>
         ) : (
-          <View class="h-[340px] rounded-[10px] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden">
+          <View class="h-[360px] rounded-[10px] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden">
             {apiCookies().length === 0 ? (
               <View class="flex-1 items-center justify-center p-6">
                 <Text class="text-[12px] text-[#8E8E93]">
@@ -601,6 +857,331 @@ export function ApiSaveRequestDialog() {
             onPress={() => confirmSaveActiveTabDialog()}
           />
         </View>
+      </View>
+    </UiDialog>
+  );
+}
+
+export function ApiProdConfirmDialog() {
+  const env = () => activeEnvironment();
+  const tab = () => activeApiTab();
+
+  return (
+    <UiDialog
+      open={apiProdConfirmOpen()}
+      onOpenChange={(open) => apiProdConfirmOpen.set(open)}
+      title="生产环境写操作确认"
+      widthClass="w-[460px] max-w-[92%]"
+    >
+      <View class="flex-col gap-3">
+        <View class="rounded-[9px] p-3 bg-[#FF3B30]/10 border border-[#FF3B30]/30 flex-col gap-1">
+          <Text class="text-[12.5px] font-semibold text-[#FF3B30] dark:text-[#FF453A]">
+            当前环境「{env()?.name ?? "Prod"}」已开启生产环境保护
+          </Text>
+          <Text class="text-[12px] font-mono text-[#1D1D1F] dark:text-[#F5F5F7]">
+            {tab().draft.method} {tab().draft.url}
+          </Text>
+        </View>
+
+        <View class="flex-row items-center gap-2">
+          <UiCheckbox
+            checked={apiProdBypassSession()}
+            accessibilityLabel="本次会话不再提醒生产环境发送确认"
+            onChange={(v) => apiProdBypassSession.set(v)}
+          />
+          <Text class="text-[12px] text-[#5C5C62] dark:text-[#AEAEB2]">
+            本次会话内不再对此提示确认
+          </Text>
+        </View>
+
+        <View class="flex-row justify-end gap-2 pt-1">
+          <UiButton
+            size="sm"
+            variant="secondary"
+            label="取消"
+            onPress={() => apiProdConfirmOpen.set(false)}
+          />
+          <UiButton
+            size="sm"
+            variant="destructive"
+            icon="send"
+            label={`确认发送 ${tab().draft.method}`}
+            onPress={() => {
+              apiProdConfirmOpen.set(false);
+              void sendActiveApiRequest({ skipProdConfirm: true });
+            }}
+          />
+        </View>
+      </View>
+    </UiDialog>
+  );
+}
+
+export function ApiResponseDiffDialog() {
+  const snaps = () => activeApiTab().recentResponses;
+  const snapItems = () =>
+    snaps().map((s, idx) => ({
+      value: s.id,
+      title: `#${snaps().length - idx} · ${s.result.status} · ${s.result.timing.totalMs}ms`,
+    }));
+
+  const formatSnapBody = (id: string) => {
+    const s = snaps().find((x) => x.id === id) ?? snaps()[0];
+    if (!s) return "";
+    return s.result.responseBody.prettyJson ?? s.result.responseBody.text ?? "";
+  };
+
+  const diffRows = computed(() =>
+    buildResponseLineDiff(formatSnapBody(apiDiffLeftId()), formatSnapBody(apiDiffRightId())),
+  );
+
+  return (
+    <UiDialog
+      open={apiDiffDialogOpen()}
+      onOpenChange={(open) => apiDiffDialogOpen.set(open)}
+      title="响应体对比 (Diff)"
+      widthClass="w-[820px] max-w-[94%]"
+    >
+      <View class="flex-col gap-3">
+        <View class="flex-row items-center gap-3">
+          <View class="flex-1 min-w-0 flex-row items-center gap-2">
+            <Text class="text-[11.5px] text-[#FF3B30] dark:text-[#FF453A] font-semibold shrink-0">
+              基准 (-):
+            </Text>
+            <View class="flex-1 min-w-0">
+              <AppleSelect
+                value={apiDiffLeftId()}
+                items={snapItems()}
+                onChange={(v) => apiDiffLeftId.set(v)}
+              />
+            </View>
+          </View>
+          <View class="flex-1 min-w-0 flex-row items-center gap-2">
+            <Text class="text-[11.5px] text-[#248A3D] dark:text-[#30D158] font-semibold shrink-0">
+              对比 (+):
+            </Text>
+            <View class="flex-1 min-w-0">
+              <AppleSelect
+                value={apiDiffRightId()}
+                items={snapItems()}
+                onChange={(v) => apiDiffRightId.set(v)}
+              />
+            </View>
+          </View>
+        </View>
+
+        <View class="h-[360px] rounded-[9px] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden">
+          <Scroll class="flex-1 min-h-0" contentClass="py-1 flex-col">
+            {diffRows().map((row) => (
+              <View
+                class={`px-3 py-0.5 flex-row items-start gap-2 ${
+                  row.kind === "add"
+                    ? "bg-[#34C759]/14"
+                    : row.kind === "del"
+                      ? "bg-[#FF3B30]/14"
+                      : ""
+                }`}
+              >
+                <Text
+                  class={`w-[12px] text-[11.5px] font-mono font-bold shrink-0 ${
+                    row.kind === "add"
+                      ? "text-[#248A3D] dark:text-[#30D158]"
+                      : row.kind === "del"
+                        ? "text-[#FF3B30] dark:text-[#FF453A]"
+                        : "text-[#8E8E93]"
+                  }`}
+                >
+                  {row.kind === "add" ? "+" : row.kind === "del" ? "-" : " "}
+                </Text>
+                <Text class="text-[11.5px] font-mono text-[#1D1D1F] dark:text-[#F5F5F7] flex-1 min-w-0">
+                  {row.line || " "}
+                </Text>
+              </View>
+            ))}
+          </Scroll>
+        </View>
+
+        <View class="flex-row justify-end">
+          <UiButton
+            size="sm"
+            variant="primary"
+            label="关闭"
+            onPress={() => apiDiffDialogOpen.set(false)}
+          />
+        </View>
+      </View>
+    </UiDialog>
+  );
+}
+
+export function ApiCommandPaletteDialog() {
+  const dark = () => isDark();
+  const kw = () => paletteQuery().trim().toLowerCase();
+
+  const matchedRequests = () =>
+    apiSavedRequests()
+      .filter(
+        (r) =>
+          !kw() ||
+          r.draft.name.toLowerCase().includes(kw()) ||
+          r.draft.url.toLowerCase().includes(kw()) ||
+          r.draft.method.toLowerCase().includes(kw()),
+      )
+      .slice(0, 12);
+
+  const matchedEnvs = () =>
+    apiEnvironments().filter((e) => !kw() || e.name.toLowerCase().includes(kw()));
+
+  const quickCommands = [
+    {
+      id: "cmd_new_http",
+      label: "新建 HTTP 请求标签页",
+      shortcut: "Ctrl+T",
+      icon: "plus" as const,
+      run: () => createNewApiTab(),
+    },
+    {
+      id: "cmd_import",
+      label: "导入 cURL / OpenAPI / Postman",
+      icon: "download" as const,
+      run: () => openApiImportDialog("curl"),
+    },
+    {
+      id: "cmd_env",
+      label: "管理环境变量与矩阵对比",
+      icon: "globe" as const,
+      run: () => {
+        apiEnvDialogSection.set("env");
+        apiEnvDialogOpen.set(true);
+      },
+    },
+    {
+      id: "cmd_send",
+      label: "发送当前请求",
+      shortcut: "Ctrl+Enter",
+      icon: "send" as const,
+      run: () => void sendActiveApiRequest(),
+    },
+  ].filter((c) => !kw() || c.label.toLowerCase().includes(kw()));
+
+  return (
+    <UiDialog
+      open={apiCommandPaletteOpen()}
+      onOpenChange={(open) => {
+        if (!open) paletteQuery.set("");
+        apiCommandPaletteOpen.set(open);
+      }}
+      title="快速命令面板 (Ctrl+K)"
+      widthClass="w-[540px] max-w-[92%]"
+    >
+      <View class="flex-col gap-2.5">
+        <UiInput
+          icon="search"
+          clearable
+          value={paletteQuery()}
+          placeholder="搜索已保存接口、环境或快捷操作…"
+          accessibilityLabel="命令面板搜索"
+          onChange={(v) => paletteQuery.set(v)}
+        />
+
+        <Scroll class="h-[310px] min-h-0" contentClass="flex-col gap-1 pr-1">
+          {matchedRequests().length > 0 && (
+            <View class="flex-col gap-0.5">
+              <Text class="px-2 py-0.5 text-[10.5px] font-semibold text-[#8E8E93]">
+                接口集合
+              </Text>
+              {matchedRequests().map((r) => (
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel={`命令打开接口 ${r.draft.name}`}
+                  onPress={() => {
+                    openSavedRequestInTab(r.id);
+                    apiCommandPaletteOpen.set(false);
+                    paletteQuery.set("");
+                  }}
+                  class="px-2.5 py-1.5 rounded-[7px] flex-row items-center justify-between gap-2 hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+                >
+                  <View class="flex-row items-center gap-2 min-w-0 flex-1">
+                    <Text
+                      class="w-[36px] text-[10px] font-bold shrink-0"
+                      style={{ color: apiMethodColor(r.draft.method, dark()) }}
+                    >
+                      {r.draft.method}
+                    </Text>
+                    <Text class="text-[12px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                      {r.draft.name}
+                    </Text>
+                  </View>
+                  <Text class="text-[11px] font-mono text-[#8E8E93] truncate max-w-[200px]">
+                    {r.draft.url}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          )}
+
+          {matchedEnvs().length > 0 && (
+            <View class="flex-col gap-0.5 pt-1">
+              <Text class="px-2 py-0.5 text-[10.5px] font-semibold text-[#8E8E93]">
+                切换环境变量
+              </Text>
+              {matchedEnvs().map((e) => (
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel={`命令切换环境 ${e.name}`}
+                  onPress={() => {
+                    setActiveApiEnv(e.id);
+                    apiCommandPaletteOpen.set(false);
+                    paletteQuery.set("");
+                  }}
+                  class="px-2.5 py-1.5 rounded-[7px] flex-row items-center justify-between gap-2 hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+                >
+                  <View class="flex-row items-center gap-2">
+                    <View
+                      class="w-[7px] h-[7px] rounded-full"
+                      style={{ backgroundColor: envColorHex(e.color, dark()) }}
+                    />
+                    <Text class="text-[12px] text-[#1D1D1F] dark:text-[#F5F5F7]">{e.name}</Text>
+                  </View>
+                  {apiActiveEnvId() === e.id && (
+                    <Icon name="check" size={12} color={dark() ? "#30D158" : "#248A3D"} />
+                  )}
+                </View>
+              ))}
+            </View>
+          )}
+
+          {quickCommands.length > 0 && (
+            <View class="flex-col gap-0.5 pt-1">
+              <Text class="px-2 py-0.5 text-[10.5px] font-semibold text-[#8E8E93]">
+                快捷动作
+              </Text>
+              {quickCommands.map((cmd) => (
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel={cmd.label}
+                  onPress={() => {
+                    apiCommandPaletteOpen.set(false);
+                    paletteQuery.set("");
+                    cmd.run();
+                  }}
+                  class="px-2.5 py-1.5 rounded-[7px] flex-row items-center justify-between gap-2 hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+                >
+                  <View class="flex-row items-center gap-2">
+                    <Icon name={cmd.icon} size={13} color={dark() ? "#AEAEB2" : "#515156"} />
+                    <Text class="text-[12px] text-[#1D1D1F] dark:text-[#F5F5F7]">{cmd.label}</Text>
+                  </View>
+                  {cmd.shortcut && (
+                    <Text class="text-[10.5px] text-[#8E8E93]">{cmd.shortcut}</Text>
+                  )}
+                </View>
+              ))}
+            </View>
+          )}
+        </Scroll>
       </View>
     </UiDialog>
   );

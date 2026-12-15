@@ -62,6 +62,12 @@ pub struct ApiRunResult {
     pub request_method_sent: String,
     /// Final HTTP headers sent on the wire.
     pub request_headers_sent: Vec<CaptureHeaderEntry>,
+    /// Final HTTP request body sent on the wire (UTF-8 preview up to 64 KB).
+    pub request_body_sent: String,
+    /// Connected upstream socket address (`ip:port`).
+    pub remote_addr: String,
+    /// Negotiated TLS cipher suite name (empty for plain HTTP).
+    pub tls_cipher: String,
     /// HTTP response headers received.
     pub response_headers: Vec<CaptureHeaderEntry>,
     /// Parsed `Set-Cookie` entries returned by the server.
@@ -167,6 +173,9 @@ fn error_run_result(phase: &str, msg: String) -> ApiRunResult {
         redirect_count: 0,
         request_method_sent: String::new(),
         request_headers_sent: Vec::new(),
+        request_body_sent: String::new(),
+        remote_addr: String::new(),
+        tls_cipher: String::new(),
         response_headers: Vec::new(),
         response_cookies: Vec::new(),
         response_body: empty_body_view(),
@@ -216,6 +225,9 @@ impl ApiRunner {
                 redirect_count: out.redirect_count as u32,
                 request_method_sent: out.request_method_sent,
                 request_headers_sent: map_headers(out.request_headers_sent),
+                request_body_sent: out.request_body_sent,
+                remote_addr: out.remote_addr,
+                tls_cipher: out.tls_cipher,
                 response_headers: map_headers(out.response_headers),
                 response_cookies: map_headers(out.response_cookies),
                 response_body: map_body_view(out.response_body),

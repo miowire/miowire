@@ -6,21 +6,33 @@ import {
   type CaptureFlowDetail,
 } from "miowire-native";
 import type {
+  ApiAssertionRule,
   ApiCollectionFolder,
   ApiCookieEntry,
+  ApiEnvColor,
   ApiEnvVarRow,
   ApiEnvironment,
+  ApiExtractSource,
+  ApiExtractionRule,
   ApiHistoryEntryItem,
   ApiHttpMethod,
   ApiKeyValueRow,
   ApiRequestDraft,
   ApiRequestTabId,
+  ApiResponseSnapshot,
   ApiResponseTabId,
+  ApiResponseViewMode,
+  ApiRuntimeVarEntry,
   ApiSavedRequest,
   ApiSidebarSection,
   ApiSplitAxis,
   ApiTabItem,
 } from "../types/api";
+import {
+  applyPathParamsToUrl,
+  evaluateDeclarativeExtractions,
+  stripJsonCommentsAndTrailingCommas,
+} from "./apiJsonTools";
 import {
   cloneRequestDraft,
   createDefaultAuth,
@@ -29,11 +41,13 @@ import {
   createEmptyKvRow,
   generateCodeSnippet,
   importOpenApiOrPostmanJson,
+  importPostmanEnvironmentJson,
   interpolateTemplatePreview,
   looksLikeCurlCommand,
   nextApiId,
   parseCurlCommand,
   parseQueryRowsFromUrl,
+  syncPathParamRows,
   syncUrlWithQueryRows,
 } from "./apiParsers";
 import { hydrateLocals, updateLocals } from "./localsStore";
@@ -59,6 +73,7 @@ interface PersistedApiWorkspace {
   requests: ApiSavedRequest[];
   environments: ApiEnvironment[];
   globalVars: ApiEnvVarRow[];
+  runtimeVars?: ApiRuntimeVarEntry[];
   cookies: ApiCookieEntry[];
   history: ApiHistoryEntryItem[];
 }
@@ -144,6 +159,8 @@ function buildStarterWorkspace(): {
   const envLocal: ApiEnvironment = {
     id: "env_local",
     name: "本地开发 · httpbin",
+    color: "green",
+    isProduction: false,
     variables: [
       { id: "v_base_local", enabled: true, key: "base_url", value: "https://httpbin.org", secret: false },
       { id: "v_token_local", enabled: true, key: "token", value: "demo_token_dev", secret: true },
@@ -153,6 +170,8 @@ function buildStarterWorkspace(): {
   const envProd: ApiEnvironment = {
     id: "env_prod",
     name: "生产环境 · Prod",
+    color: "red",
+    isProduction: true,
     variables: [
       { id: "v_base_prod", enabled: true, key: "base_url", value: "https://api.example.com", secret: false },
       { id: "v_token_prod", enabled: true, key: "token", value: "", secret: true },
@@ -172,7 +191,11 @@ function buildStarterWorkspace(): {
 
 const starter = buildStarterWorkspace();
 
-function makeTabFromDraft(draft: ApiRequestDraft, savedId: string | null = null): ApiTabItem {
+function makeTabFromDraft(
+  draft: ApiRequestDraft,
+  savedId: string | null = null,
+  initialResponse: ApiRunResult | null = null,
+): ApiTabItem {
   return {
     tabId: nextApiId("tab"),
     savedId,
@@ -182,7 +205,13 @@ function makeTabFromDraft(draft: ApiRequestDraft, savedId: string | null = null)
     wsSessionId: null,
     wsView: null,
     draft: cloneRequestDraft(draft),
-    response: null,
+    response: initialResponse,
+    respBodyMode: "pretty",
+    scriptPhase: "pre",
+    responseCollapsed: false,
+    recentResponses: initialResponse
+      ? [{ id: nextApiId("snap"), timestampMs: Date.now(), result: initialResponse }]
+      : [],
   };
 }
 
@@ -191,6 +220,7 @@ export const apiSavedRequests = signal<ApiSavedRequest[]>(starter.requests);
 export const apiEnvironments = signal<ApiEnvironment[]>(starter.environments);
 export const apiActiveEnvId = signal<string | null>(starter.activeEnvId);
 export const apiGlobalVars = signal<ApiEnvVarRow[]>(starter.globalVars);
+export const apiRuntimeVars = signal<ApiRuntimeVarEntry[]>([]);
 export const apiCookies = signal<ApiCookieEntry[]>([]);
 export const apiHistory = signal<ApiHistoryEntryItem[]>([]);
 
@@ -203,7 +233,7 @@ export const apiSidebarSection = signal<ApiSidebarSection>("collections");
 export const apiSidebarSearch = signal<string>("");
 
 export const apiSplitAxis = signal<ApiSplitAxis>("horizontal");
-export const apiRequestPaneSize = signal<number>(480);
+export const apiRequestPaneSize = signal<number>(520);
 export const apiRecordToCapture = signal<boolean>(true);
 export const apiAutoCookies = signal<boolean>(true);
 
@@ -216,7 +246,7 @@ export const apiImportDialogMode = signal<"curl" | "openapi" | "postman">("curl"
 export const apiImportInputText = signal<string>("");
 
 export const apiEnvDialogOpen = signal<boolean>(false);
-export const apiEnvDialogSection = signal<"env" | "cookies">("env");
+export const apiEnvDialogSection = signal<"env" | "matrix" | "runtime" | "cookies">("env");
 export const apiEnvSelectedId = signal<string>("__globals__");
 
 export const apiCodeGenDialogOpen = signal<boolean>(false);
@@ -227,12 +257,27 @@ export const apiSaveDraftName = signal<string>("");
 export const apiSaveTargetFolderId = signal<string>("__root__");
 export const apiSaveNewFolderName = signal<string>("");
 
+export const apiProdConfirmOpen = signal<boolean>(false);
+export const apiProdBypassSession = signal<boolean>(false);
+export const apiCommandPaletteOpen = signal<boolean>(false);
+export const apiDiffDialogOpen = signal<boolean>(false);
+export const apiDiffLeftId = signal<string>("");
+export const apiDiffRightId = signal<string>("");
+
+export interface ApiDeletedUndoSnapshot {
+  label: string;
+  folders: ApiCollectionFolder[];
+  requests: ApiSavedRequest[];
+}
+export const apiDeletedUndoState = signal<ApiDeletedUndoSnapshot | null>(null);
+
 export const apiWsComposeText = signal<string>('{"ping":"miowire"}');
 export const apiWsComposeMode = signal<"text" | "binary">("text");
 
 let hydrated = false;
 let mutatedBeforeHydration = false;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let undoExpireTimer: ReturnType<typeof setTimeout> | null = null;
 let wsPollStarted = false;
 
 export function activeApiTab(): ApiTabItem {
@@ -247,12 +292,23 @@ export function activeEnvironment(): ApiEnvironment | null {
   return apiEnvironments().find((e) => e.id === id) ?? null;
 }
 
-export function getEnvMap(env: ApiEnvironment | null = activeEnvironment()): Record<string, string> {
+export function getEnvMap(
+  env: ApiEnvironment | null = activeEnvironment(),
+  includeRuntime = true,
+): Record<string, string> {
   const out: Record<string, string> = {};
-  if (!env) return out;
-  for (const row of env.variables) {
-    if (row.enabled && row.key.trim()) {
-      out[row.key.trim()] = row.value;
+  if (env) {
+    for (const row of env.variables) {
+      if (row.enabled && row.key.trim()) {
+        out[row.key.trim()] = row.value;
+      }
+    }
+  }
+  if (includeRuntime) {
+    for (const rt of apiRuntimeVars()) {
+      if (rt.key.trim()) {
+        out[rt.key.trim()] = rt.value;
+      }
     }
   }
   return out;
@@ -268,6 +324,43 @@ export function getGlobalsMap(): Record<string, string> {
   return out;
 }
 
+export function getSecretVarKeySet(): Set<string> {
+  const set = new Set<string>();
+  for (const row of apiGlobalVars()) {
+    if (row.enabled && row.secret && row.key.trim()) set.add(row.key.trim());
+  }
+  const env = activeEnvironment();
+  if (env) {
+    for (const row of env.variables) {
+      if (row.enabled && row.secret && row.key.trim()) set.add(row.key.trim());
+    }
+  }
+  for (const rt of apiRuntimeVars()) {
+    if (rt.secret && rt.key.trim()) set.add(rt.key.trim());
+  }
+  return set;
+}
+
+export function getSecretValuesList(): string[] {
+  const vals: string[] = [];
+  const pushVal = (v: string) => {
+    if (v && v.length >= 2 && !vals.includes(v)) vals.push(v);
+  };
+  for (const row of apiGlobalVars()) {
+    if (row.enabled && row.secret) pushVal(row.value);
+  }
+  const env = activeEnvironment();
+  if (env) {
+    for (const row of env.variables) {
+      if (row.enabled && row.secret) pushVal(row.value);
+    }
+  }
+  for (const rt of apiRuntimeVars()) {
+    if (rt.secret) pushVal(rt.value);
+  }
+  return vals;
+}
+
 function persistApiWorkspaceNow(): void {
   if (!hydrated && !mutatedBeforeHydration) return;
   try {
@@ -279,8 +372,9 @@ function persistApiWorkspaceNow(): void {
       requests: apiSavedRequests(),
       environments: apiEnvironments(),
       globalVars: apiGlobalVars(),
+      runtimeVars: apiRuntimeVars().slice(0, 100),
       cookies: apiCookies(),
-      history: apiHistory().slice(0, 80),
+      history: apiHistory().slice(0, 60),
     };
     void Storage.setItem(API_STORAGE_KEY, JSON.stringify(snap)).catch(() => undefined);
   } catch {
@@ -315,11 +409,27 @@ export async function hydrateApiWorkspace(): Promise<void> {
           activeApiTabId.set(firstTab.tabId);
         }
       }
-      if (Array.isArray(parsed.environments)) apiEnvironments.set(parsed.environments);
+      if (Array.isArray(parsed.environments)) {
+        apiEnvironments.set(
+          parsed.environments.map((e) => ({
+            ...e,
+            color: e.color ?? (e.id === "env_prod" ? "red" : "green"),
+            isProduction: e.isProduction ?? e.id === "env_prod",
+          })),
+        );
+      }
       if (parsed.activeEnvId !== undefined) apiActiveEnvId.set(parsed.activeEnvId);
       if (Array.isArray(parsed.globalVars)) apiGlobalVars.set(parsed.globalVars);
+      if (Array.isArray(parsed.runtimeVars)) apiRuntimeVars.set(parsed.runtimeVars);
       if (Array.isArray(parsed.cookies)) apiCookies.set(parsed.cookies);
-      if (Array.isArray(parsed.history)) apiHistory.set(parsed.history);
+      if (Array.isArray(parsed.history)) {
+        apiHistory.set(
+          parsed.history.map((h) => ({
+            ...h,
+            draft: createDefaultRequestDraft(h.draft),
+          })),
+        );
+      }
     }
 
     const { locals, mutatedKeys } = await hydrateLocals();
@@ -383,9 +493,46 @@ export function openSavedRequestInTab(savedId: string): void {
 export function openHistoryEntryInTab(historyId: string): void {
   const entry = apiHistory().find((h) => h.id === historyId);
   if (!entry) return;
-  const tab = makeTabFromDraft(entry.draft, null);
+  const tab = makeTabFromDraft(entry.draft, null, entry.responseSnapshot?.result ?? null);
   apiTabs.update((list) => [...list, tab]);
   activeApiTabId.set(tab.tabId);
+}
+
+export function setActiveTabRespBodyMode(mode: ApiResponseViewMode): void {
+  const tab = activeApiTab();
+  mutateTab(tab.tabId, (prev) => ({ ...prev, respBodyMode: mode }));
+}
+
+export function setActiveTabScriptPhase(phase: "pre" | "post"): void {
+  const tab = activeApiTab();
+  mutateTab(tab.tabId, (prev) => ({ ...prev, scriptPhase: phase }));
+}
+
+export function toggleActiveResponseCollapsed(): void {
+  const tab = activeApiTab();
+  mutateTab(tab.tabId, (prev) => ({ ...prev, responseCollapsed: !prev.responseCollapsed }));
+}
+
+export function restoreTabResponseSnapshot(snapshotId: string): void {
+  const tab = activeApiTab();
+  const snap = tab.recentResponses.find((s) => s.id === snapshotId);
+  if (!snap) return;
+  mutateTab(tab.tabId, (prev) => ({
+    ...prev,
+    response: snap.result,
+    responseCollapsed: false,
+  }));
+}
+
+export function openResponseDiffModal(leftId?: string, rightId?: string): void {
+  const snaps = activeApiTab().recentResponses;
+  if (snaps.length < 2) {
+    pushToast({ title: "需至少发送 2 次请求才能对比响应差异", tone: "info" });
+    return;
+  }
+  apiDiffLeftId.set(leftId || snaps[1]!.id);
+  apiDiffRightId.set(rightId || snaps[0]!.id);
+  apiDiffDialogOpen.set(true);
 }
 
 export function closeApiTab(tabId: string): void {
@@ -456,6 +603,7 @@ export function updateActiveUrlWithParamSync(nextUrl: string): void {
       ...prev,
       method,
       url: nextUrl,
+      pathParams: syncPathParamRows(nextUrl, prev.pathParams),
       params: parseQueryRowsFromUrl(nextUrl, prev.params),
     };
   });
@@ -469,12 +617,20 @@ export function updateActiveParamsWithUrlSync(nextParams: ApiKeyValueRow[]): voi
   }));
 }
 
+export function updateActivePathParams(nextPathParams: ApiKeyValueRow[]): void {
+  updateActiveDraft((prev) => ({
+    ...prev,
+    pathParams: nextPathParams,
+  }));
+}
+
 export function formatActiveJsonBody(): void {
   const tab = activeApiTab();
   const raw = tab.draft.body.rawText.trim();
   if (!raw) return;
   try {
-    const formatted = JSON.stringify(JSON.parse(raw), null, 2);
+    const clean = stripJsonCommentsAndTrailingCommas(raw);
+    const formatted = JSON.stringify(JSON.parse(clean), null, 2);
     updateActiveDraft((prev) => ({
       ...prev,
       body: { ...prev.body, mode: "json", rawText: formatted },
@@ -486,6 +642,52 @@ export function formatActiveJsonBody(): void {
       tone: "warning",
     });
   }
+}
+
+export function addQuickAssertionFromTree(
+  path: string,
+  valuePreview: string,
+  leafName?: string,
+): void {
+  const rule: ApiAssertionRule = {
+    id: nextApiId("ast"),
+    enabled: true,
+    name: `${leafName || path} == ${valuePreview.slice(0, 20)}`,
+    target: "jsonpath",
+    expression: path,
+    op: "eq",
+    expected: valuePreview,
+  };
+  updateActiveDraft((prev) => ({
+    ...prev,
+    assertions: [...prev.assertions, rule],
+  }));
+  activeApiRequestTab.set("assert");
+  pushToast({ title: `已添加 JSONPath 断言 (${path})`, tone: "success" });
+}
+
+export function addQuickExtractionFromTree(
+  path: string,
+  suggestedKey: string,
+  extractedPreview?: string,
+): void {
+  const key = suggestedKey.replace(/[^A-Za-z0-9_]/g, "_").replace(/^_+|_+$/g, "") || "extracted_var";
+  const rule: ApiExtractionRule = {
+    id: nextApiId("ext"),
+    enabled: true,
+    variableKey: key,
+    source: "jsonpath" as ApiExtractSource,
+    expression: path,
+  };
+  updateActiveDraft((prev) => ({
+    ...prev,
+    extractions: [...prev.extractions, rule],
+  }));
+  if (extractedPreview !== undefined) {
+    upsertRuntimeVar(key, extractedPreview, `提取 (${path})`);
+  }
+  activeApiRequestTab.set("assert");
+  pushToast({ title: `已提取到运行时变量 {{${key}}}`, tone: "success" });
 }
 
 // ============================================================================
@@ -511,7 +713,43 @@ export function createApiFolder(name: string, parentId: string | null = null): A
   return folder;
 }
 
+function pushUndoSnapshot(label: string, folders: ApiCollectionFolder[], requests: ApiSavedRequest[]): void {
+  if (undoExpireTimer !== null) {
+    clearTimeout(undoExpireTimer);
+  }
+  apiDeletedUndoState.set({ label, folders, requests });
+  undoExpireTimer = setTimeout(() => {
+    undoExpireTimer = null;
+    apiDeletedUndoState.set(null);
+  }, 10_000);
+}
+
+export function undoLastApiDelete(): void {
+  const snap = apiDeletedUndoState();
+  if (!snap) return;
+  if (undoExpireTimer !== null) {
+    clearTimeout(undoExpireTimer);
+    undoExpireTimer = null;
+  }
+  apiDeletedUndoState.set(null);
+  if (snap.folders.length > 0) {
+    apiFolders.update((list) => {
+      const ids = new Set(list.map((f) => f.id));
+      return [...list, ...snap.folders.filter((f) => !ids.has(f.id))];
+    });
+  }
+  if (snap.requests.length > 0) {
+    apiSavedRequests.update((list) => {
+      const ids = new Set(list.map((r) => r.id));
+      return [...snap.requests.filter((r) => !ids.has(r.id)), ...list];
+    });
+  }
+  schedulePersistApi();
+  pushToast({ title: `已撤销删除「${snap.label}」`, tone: "success" });
+}
+
 export function deleteApiFolder(folderId: string): void {
+  const targetFolder = apiFolders().find((f) => f.id === folderId);
   const toDelete = new Set<string>([folderId]);
   let changed = true;
   while (changed) {
@@ -523,17 +761,42 @@ export function deleteApiFolder(folderId: string): void {
       }
     }
   }
+  const removedFolders = apiFolders().filter((f) => toDelete.has(f.id));
+  const removedReqs = apiSavedRequests().filter((r) => r.folderId && toDelete.has(r.folderId));
   apiFolders.update((list) => list.filter((f) => !toDelete.has(f.id)));
   apiSavedRequests.update((list) => list.filter((r) => !r.folderId || !toDelete.has(r.folderId)));
+  if (targetFolder) {
+    pushUndoSnapshot(`${targetFolder.name} (${removedReqs.length})`, removedFolders, removedReqs);
+  }
   schedulePersistApi();
 }
 
 export function deleteSavedApiRequest(requestId: string): void {
+  const removed = apiSavedRequests().find((r) => r.id === requestId);
   apiSavedRequests.update((list) => list.filter((r) => r.id !== requestId));
   apiTabs.update((list) =>
     list.map((t) => (t.savedId === requestId ? { ...t, savedId: null, dirty: true } : t)),
   );
+  if (removed) {
+    pushUndoSnapshot(removed.draft.name, [], [removed]);
+  }
   schedulePersistApi();
+}
+
+export function duplicateSavedApiRequest(requestId: string): void {
+  const src = apiSavedRequests().find((r) => r.id === requestId);
+  if (!src) return;
+  const copyDraft = cloneRequestDraft(src.draft);
+  copyDraft.name = `${src.draft.name} 副本`;
+  const copy: ApiSavedRequest = {
+    id: nextApiId("req"),
+    folderId: src.folderId,
+    updatedAt: Date.now(),
+    draft: copyDraft,
+  };
+  apiSavedRequests.update((list) => [copy, ...list]);
+  schedulePersistApi();
+  openSavedRequestInTab(copy.id);
 }
 
 export function saveActiveTabToCollection(): void {
@@ -676,9 +939,12 @@ export function setActiveApiEnv(envId: string | null): void {
 }
 
 export function createApiEnvironment(name: string): ApiEnvironment {
+  const trimmed = name.trim() || "新环境";
   const env: ApiEnvironment = {
     id: nextApiId("env"),
-    name: name.trim() || "新环境",
+    name: trimmed,
+    color: /prod/i.test(trimmed) ? "red" : "blue",
+    isProduction: /prod/i.test(trimmed),
     variables: [{ id: nextApiId("var"), enabled: true, key: "base_url", value: "", secret: false }],
   };
   apiEnvironments.update((list) => [...list, env]);
@@ -686,6 +952,61 @@ export function createApiEnvironment(name: string): ApiEnvironment {
   apiEnvSelectedId.set(env.id);
   schedulePersistApi();
   return env;
+}
+
+export function updateEnvironmentMeta(
+  envId: string,
+  patch: Partial<Pick<ApiEnvironment, "name" | "color" | "isProduction">>,
+): void {
+  apiEnvironments.update((list) =>
+    list.map((e) => (e.id === envId ? { ...e, ...patch } : e)),
+  );
+  schedulePersistApi();
+}
+
+export function importPostmanEnvironmentIntoStore(rawText: string): { ok: boolean; message: string } {
+  const env = importPostmanEnvironmentJson(rawText);
+  if (!env) {
+    return { ok: false, message: "未识别为有效的 Postman Environment JSON (需含 values 数组)" };
+  }
+  apiEnvironments.update((list) => [...list, env]);
+  apiActiveEnvId.set(env.id);
+  apiEnvSelectedId.set(env.id);
+  schedulePersistApi();
+  pushToast({ title: `已导入环境「${env.name}」(${env.variables.length} 项变量)`, tone: "success" });
+  return { ok: true, message: `已导入环境「${env.name}」` };
+}
+
+export function upsertRuntimeVar(key: string, value: string, sourceLabel = "runtime"): void {
+  const k = key.trim();
+  if (!k) return;
+  const isSecret = getSecretVarKeySet().has(k);
+  apiRuntimeVars.update((list) => {
+    const next = [...list];
+    const idx = next.findIndex((x) => x.key === k);
+    const entry: ApiRuntimeVarEntry = {
+      key: k,
+      value,
+      secret: idx >= 0 ? next[idx]!.secret || isSecret : isSecret,
+      updatedAt: Date.now(),
+      sourceLabel,
+    };
+    if (idx >= 0) next[idx] = entry;
+    else next.unshift(entry);
+    return next.slice(0, 120);
+  });
+  schedulePersistApi();
+}
+
+export function deleteRuntimeVar(key: string): void {
+  apiRuntimeVars.update((list) => list.filter((x) => x.key !== key));
+  schedulePersistApi();
+}
+
+export function clearAllRuntimeVars(): void {
+  apiRuntimeVars.set([]);
+  schedulePersistApi();
+  pushToast({ title: "已清空会话级运行时变量", tone: "info" });
 }
 
 export function deleteApiEnvironment(envId: string): void {
@@ -726,28 +1047,12 @@ function applyVarPatchesToStore(
   globalPatches: Array<{ key: string; value?: string | null }>,
 ): void {
   if (envPatches.length > 0) {
-    const activeId = apiActiveEnvId();
-    const targetId = activeId ?? apiEnvironments()[0]?.id ?? null;
-    if (targetId) {
-      apiEnvironments.update((list) =>
-        list.map((env) => {
-          if (env.id !== targetId) return env;
-          const vars = [...env.variables];
-          for (const p of envPatches) {
-            const idx = vars.findIndex((v) => v.key === p.key);
-            if (p.value === null || p.value === undefined) {
-              if (idx >= 0) vars.splice(idx, 1);
-            } else if (idx >= 0) {
-              vars[idx] = { ...vars[idx]!, enabled: true, value: p.value };
-            } else {
-              vars.push({ id: nextApiId("var"), enabled: true, key: p.key, value: p.value, secret: false });
-            }
-          }
-          return { ...env, variables: vars };
-        }),
-      );
-    } else {
-      globalPatches = [...globalPatches, ...envPatches];
+    for (const p of envPatches) {
+      if (p.value === null || p.value === undefined) {
+        apiRuntimeVars.update((list) => list.filter((x) => x.key !== p.key));
+      } else {
+        upsertRuntimeVar(p.key, p.value, "脚本 ctx.env.set");
+      }
     }
   }
   if (globalPatches.length > 0) {
@@ -853,7 +1158,7 @@ function buildExecutionPayload(
   envMap: Record<string, string>,
   globalsMap: Record<string, string>,
 ): string {
-  let finalUrl = draft.url.trim();
+  let finalUrl = applyPathParamsToUrl(draft.url.trim(), draft.pathParams);
   const headers = draft.headers
     .filter((h) => h.enabled && h.key.trim())
     .map((h) => ({ name: h.key.trim(), value: h.value }));
@@ -894,7 +1199,10 @@ function buildExecutionPayload(
 
   let bodyText = "";
   if (draft.body.mode === "json" || draft.body.mode === "raw") {
-    bodyText = draft.body.rawText;
+    bodyText =
+      draft.body.mode === "json"
+        ? stripJsonCommentsAndTrailingCommas(draft.body.rawText)
+        : draft.body.rawText;
     if (
       draft.body.mode === "json" &&
       bodyText.trim() &&
@@ -939,6 +1247,11 @@ export async function executeDraftHeadless(draft: ApiRequestDraft): Promise<ApiR
   const payload = buildExecutionPayload(draft, token, envMap, globalsMap);
   const res = await ApiRunner.executeRequest(payload);
   applyVarPatchesToStore(res.envUpdates, res.globalUpdates);
+  for (const ext of evaluateDeclarativeExtractions(draft.extractions, res)) {
+    if (ext.value !== null) {
+      upsertRuntimeVar(ext.variableKey, ext.value, `规则提取 (${ext.expression})`);
+    }
+  }
   if (res.finalUrl && res.responseHeaders.length > 0) {
     storeResponseCookies(res.finalUrl, res.responseHeaders);
   }
@@ -948,7 +1261,9 @@ export async function executeDraftHeadless(draft: ApiRequestDraft): Promise<ApiR
   return res;
 }
 
-export async function sendActiveApiRequest(): Promise<void> {
+const MUTATING_METHODS = new Set<ApiHttpMethod>(["POST", "PUT", "PATCH", "DELETE"]);
+
+export async function sendActiveApiRequest(opts?: { skipProdConfirm?: boolean }): Promise<void> {
   const tab = activeApiTab();
   if (tab.draft.method === "WS") {
     await toggleActiveWsConnection();
@@ -960,16 +1275,37 @@ export async function sendActiveApiRequest(): Promise<void> {
     return;
   }
 
+  const env = activeEnvironment();
+  if (
+    !opts?.skipProdConfirm &&
+    !apiProdBypassSession() &&
+    env?.isProduction &&
+    MUTATING_METHODS.has(tab.draft.method)
+  ) {
+    apiProdConfirmOpen.set(true);
+    return;
+  }
+
   const token = nextApiId("run");
   const envMap = getEnvMap();
   const globalsMap = getGlobalsMap();
   const payload = buildExecutionPayload(tab.draft, token, envMap, globalsMap);
 
-  mutateTab(tab.tabId, (prev) => ({ ...prev, sending: true, requestToken: token }));
+  mutateTab(tab.tabId, (prev) => ({
+    ...prev,
+    sending: true,
+    requestToken: token,
+    responseCollapsed: false,
+  }));
 
   try {
     const res = await ApiRunner.executeRequest(payload);
     applyVarPatchesToStore(res.envUpdates, res.globalUpdates);
+    for (const ext of evaluateDeclarativeExtractions(tab.draft.extractions, res)) {
+      if (ext.value !== null) {
+        upsertRuntimeVar(ext.variableKey, ext.value, `提取 (${ext.expression})`);
+      }
+    }
     if (res.finalUrl && res.responseHeaders.length > 0) {
       storeResponseCookies(res.finalUrl, res.responseHeaders);
     }
@@ -977,11 +1313,18 @@ export async function sendActiveApiRequest(): Promise<void> {
       refreshCaptureFlowsNow(true);
     }
 
+    const snap: ApiResponseSnapshot = {
+      id: nextApiId("snap"),
+      timestampMs: Date.now(),
+      result: res,
+    };
+
     mutateTab(tab.tabId, (prev) => ({
       ...prev,
       sending: false,
       requestToken: null,
       response: res,
+      recentResponses: [snap, ...prev.recentResponses].slice(0, 8),
     }));
 
     if (res.phase === "pre_script_error" || (res.error && res.status === 0)) {
@@ -998,8 +1341,9 @@ export async function sendActiveApiRequest(): Promise<void> {
         durationMs: res.timing.totalMs,
         ok: res.ok,
         draft: cloneRequestDraft(tab.draft),
+        responseSnapshot: snap,
       },
-      ...list.slice(0, 79),
+      ...list.slice(0, 59),
     ]);
     schedulePersistApi();
   } catch (err) {

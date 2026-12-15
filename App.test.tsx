@@ -1109,11 +1109,27 @@ test("API Lab workbench: cURL/OpenAPI import, env variables, quickjs-jit scripts
   await app.waitFor("导入接口 (cURL / OpenAPI / Postman)");
   await app.clear("label:导入接口内容输入框");
   await app.paste("label:导入接口内容输入框", {
-    text: 'curl -X POST "https://demo.example.com/v1/echo?lang=zh" -H "X-Client: MioWire" -d \'{"hello":"world"}\'',
+    text: 'curl -X POST "https://demo.example.com/v1/echo/:user_id?lang=zh" -H "X-Client: MioWire" -d \'{"hello":"world"}\'',
   });
   await app.press("label:确认导入接口");
-  await app.waitFor("/v1/echo");
-  await app.waitFor("text:https://demo.example.com/v1/echo?lang=zh");
+  await app.waitFor("/v1/echo/:user_id");
+  await app.waitFor("路径参数 (Path Params)");
+  await app.waitFor("user_id");
+
+  // 1b. Command Palette (Ctrl+K) + Declarative Assertions + 10s Undo Delete
+  await app.press("id:api-palette-btn");
+  await app.waitFor("快速命令面板 (Ctrl+K)");
+  await app.press("label:关闭对话框");
+
+  await app.press("label:请求 断言");
+  await app.waitFor("声明式断言（无需编写 JS，收到响应后实时判定）");
+  await app.press("label:添加声明式断言");
+  await app.press("label:请求 Params");
+
+  await app.press("label:删除接口 查询与变量演示");
+  await app.waitFor("label:撤销删除");
+  await app.press("label:撤销删除");
+  await app.waitFor("查询与变量演示");
 
   await app.press("id:api-import-btn");
   await app.waitFor("导入接口 (cURL / OpenAPI / Postman)");
@@ -1138,9 +1154,13 @@ test("API Lab workbench: cURL/OpenAPI import, env variables, quickjs-jit scripts
   await app.waitFor("Health");
   await app.waitFor("AI Health");
 
-  // 2. Environment & Cookie dialog + CodeGen dialog
+  // 2. Environment, Matrix, Runtime Vars & Cookie dialog + CodeGen dialog
   await app.press("id:api-env-btn");
   await app.waitFor("环境变量与 Cookie 管理");
+  await app.press("矩阵对比");
+  await app.waitFor("本地开发 · httpbin");
+  await app.press("运行时 (0)");
+  await app.waitFor("暂无会话级运行时变量；通过断言提取或脚本 ctx.env.set 写入的值会存放在这里，避免污染静态环境配置。");
   await app.press("Cookie (0)");
   await app.waitFor("自动携带与保存 Set-Cookie");
   await app.press("环境变量 (Env)");
@@ -1204,6 +1224,8 @@ test("API Lab workbench: cURL/OpenAPI import, env variables, quickjs-jit scripts
       await app.waitFor("text:https://handoff.example.com/v1/check?env=staging");
       await app.press("返回抓包");
       await app.waitFor("handoff.example.com/v1/check?env=staging");
+      await app.press("label:关闭详情");
+      await app.waitUntil(() => !app.texts().includes("双栏对比"));
     } finally {
       CaptureProxy.clearFlows();
     }
@@ -1281,6 +1303,29 @@ test("API Lab workbench: cURL/OpenAPI import, env variables, quickjs-jit scripts
       expect(assertions.every((a) => a.passed)).toBe(true);
       const envUpdates = runRes.body.data.envUpdates as Array<{ key: string; value?: string | null }>;
       expect(envUpdates.find((u) => u.key === "svc_name")?.value).toBe("miowire");
+
+      // Send via live UI against local AI health endpoint -> verify Tree view & Wire view
+      await switchModeViaDropdown(app, "接口调试");
+      await app.press("id:api-import-btn");
+      await app.waitFor("导入接口 (cURL / OpenAPI / Postman)");
+      await app.clear("label:导入接口内容输入框");
+      await app.paste("label:导入接口内容输入框", {
+        text: `curl -X GET "http://127.0.0.1:${apiPort}/api/ai/health" -H "Authorization: Bearer super_secret_999"`,
+      });
+      await app.press("label:确认导入接口");
+      await app.waitFor("/api/ai/health");
+      await app.press("label:请求 断言");
+      await app.press("label:添加声明式断言");
+      await app.press("label:发送请求");
+      await app.waitUntil(() => app.texts().some((s) => s.includes("200 OK")), { timeout: 6000 });
+      await app.waitFor("断言 1/1");
+      await app.press("Tree");
+      await app.waitFor("右键或点击右侧操作可复制 JSONPath、一键添加断言或提取变量");
+      await app.press("Pretty");
+      await app.press("实际请求");
+      await app.waitFor("••••••");
+      await app.press("耗时");
+      await app.waitFor("服务端处理 (TTFB)");
     } finally {
       AgentApi.stopEphemeral();
       AgentApi.clearHistory();

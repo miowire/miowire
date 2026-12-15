@@ -10,6 +10,11 @@ import type {
   ApiRequestDraft,
   ApiSavedRequest,
 } from "../types/api";
+import {
+  applyPathParamsToUrl,
+  extractPathParamKeys,
+  stripJsonCommentsAndTrailingCommas,
+} from "./apiJsonTools";
 
 let parserSeq = 1;
 export function nextApiId(prefix: string): string {
@@ -41,11 +46,33 @@ export function createDefaultBody(mode: ApiBodyConfig["mode"] = "none", rawText 
   };
 }
 
+export function syncPathParamRows(
+  url: string,
+  existingRows: ApiKeyValueRow[] = [],
+): ApiKeyValueRow[] {
+  const keys = extractPathParamKeys(url);
+  if (keys.length === 0) return [];
+  const prevByKey = new Map<string, ApiKeyValueRow>();
+  for (const r of existingRows) {
+    if (r.key.trim()) prevByKey.set(r.key.trim(), r);
+  }
+  return keys.map((k) => {
+    const prev = prevByKey.get(k);
+    if (prev) return { ...prev, key: k };
+    return createEmptyKvRow(k, "", true);
+  });
+}
+
 export function createDefaultRequestDraft(partial?: Partial<ApiRequestDraft>): ApiRequestDraft {
+  const rawUrl = partial?.url ?? "";
   return {
     name: partial?.name ?? "未命名请求",
     method: partial?.method ?? "GET",
-    url: partial?.url ?? "",
+    url: rawUrl,
+    docs: partial?.docs ?? "",
+    pathParams: partial?.pathParams
+      ? syncPathParamRows(rawUrl, partial.pathParams)
+      : syncPathParamRows(rawUrl, []),
     params: partial?.params ? partial.params.map((r) => ({ ...r })) : [],
     headers: partial?.headers ? partial.headers.map((r) => ({ ...r })) : [],
     auth: partial?.auth ? { ...createDefaultAuth(), ...partial.auth } : createDefaultAuth(),
@@ -56,6 +83,8 @@ export function createDefaultRequestDraft(partial?: Partial<ApiRequestDraft>): A
           formRows: (partial.body.formRows ?? []).map((r) => ({ ...r })),
         }
       : createDefaultBody(),
+    assertions: partial?.assertions ? partial.assertions.map((a) => ({ ...a })) : [],
+    extractions: partial?.extractions ? partial.extractions.map((e) => ({ ...e })) : [],
     preScript: partial?.preScript ?? "",
     postScript: partial?.postScript ?? "",
     options: {
@@ -138,13 +167,19 @@ export function interpolateTemplatePreview(
   input: string,
   envMap: Record<string, string>,
   globalsMap: Record<string, string>,
+  opts?: { secretKeys?: Set<string> },
 ): { resolved: string; unresolved: string[] } {
   const unresolvedSet = new Set<string>();
   const resolved = input.replace(/\{\{([^}]+)\}\}/g, (full, rawKey: string) => {
     const k = rawKey.trim();
     if (!k) return full;
-    if (Object.prototype.hasOwnProperty.call(envMap, k)) return envMap[k]!;
-    if (Object.prototype.hasOwnProperty.call(globalsMap, k)) return globalsMap[k]!;
+    const isSecret = Boolean(opts?.secretKeys?.has(k));
+    if (Object.prototype.hasOwnProperty.call(envMap, k)) {
+      return isSecret ? "••••••" : envMap[k]!;
+    }
+    if (Object.prototype.hasOwnProperty.call(globalsMap, k)) {
+      return isSecret ? "••••••" : globalsMap[k]!;
+    }
     if (k === "$timestamp") return String(Math.floor(Date.now() / 1000));
     if (k === "$timestampMs") return String(Date.now());
     if (k === "$isoTimestamp") return new Date().toISOString();
@@ -721,6 +756,39 @@ export function importOpenApiOrPostmanJson(rawText: string): ImportedApiWorkspac
   return null;
 }
 
+export function importPostmanEnvironmentJson(rawText: string): ApiEnvironment | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (!Array.isArray(obj.values)) return null;
+  const name = String(obj.name ?? "Postman 环境").trim() || "Postman 环境";
+  const vars: ApiEnvVarRow[] = [];
+  for (const row of obj.values as Array<Record<string, unknown>>) {
+    if (!row || typeof row !== "object") continue;
+    const key = String(row.key ?? "").trim();
+    if (!key) continue;
+    vars.push({
+      id: nextApiId("var"),
+      enabled: row.enabled !== false,
+      key,
+      value: String(row.value ?? ""),
+      secret: String(row.type ?? "").toLowerCase() === "secret",
+    });
+  }
+  return {
+    id: nextApiId("env"),
+    name,
+    color: "orange",
+    isProduction: /prod/i.test(name),
+    variables: vars,
+  };
+}
+
 // ============================================================================
 // Code Snippet Generator (cURL / Fetch / Python / Rust)
 // ============================================================================
@@ -734,7 +802,8 @@ export function materializeDraftPayload(
   envMap: Record<string, string>,
   globalsMap: Record<string, string>,
 ): { url: string; method: string; headers: Array<{ name: string; value: string }>; body: string } {
-  let url = interpolateTemplatePreview(draft.url.trim(), envMap, globalsMap).resolved;
+  const urlWithPath = applyPathParamsToUrl(draft.url.trim(), draft.pathParams);
+  let url = interpolateTemplatePreview(urlWithPath, envMap, globalsMap).resolved;
   const headers: Array<{ name: string; value: string }> = draft.headers
     .filter((h) => h.enabled && h.key.trim())
     .map((h) => ({
@@ -767,7 +836,11 @@ export function materializeDraftPayload(
 
   let body = "";
   if (draft.body.mode === "json" || draft.body.mode === "raw") {
-    body = interpolateTemplatePreview(draft.body.rawText, envMap, globalsMap).resolved;
+    const rawInterpolated = interpolateTemplatePreview(draft.body.rawText, envMap, globalsMap).resolved;
+    body =
+      draft.body.mode === "json"
+        ? stripJsonCommentsAndTrailingCommas(rawInterpolated)
+        : rawInterpolated;
     if (
       draft.body.mode === "json" &&
       body.trim() &&

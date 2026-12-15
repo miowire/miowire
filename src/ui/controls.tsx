@@ -305,7 +305,7 @@ export function UiBadge(props: {
     >
       {props.icon && <Icon name={props.icon} size={10.5} color={iconCol()} />}
       <Text
-        class={`text-[10.5px] font-semibold truncate ${textCls()}`}
+        class={`text-[10.5px] font-semibold whitespace-nowrap shrink-0 ${textCls()}`}
         style={isAccent() ? { ...TABULAR_NUMS_STYLE, color: accent().icon } : TABULAR_NUMS_STYLE}
       >
         {props.label}
