@@ -446,9 +446,145 @@ test("MioWire preserves scroll position on edits and supports bandwidth toggle +
         ).status,
       ).toBe(200);
 
-      // Verify recorded API requests live in ApiHistoryDialog
+      // Capture AI capabilities + default credential redaction + toggle in Settings -> AI
+      CaptureProxy.clearFlows();
+      const aiSampleHar = JSON.stringify({
+        log: {
+          version: "1.2",
+          entries: [
+            {
+              startedDateTime: "2026-12-15T12:00:00.000Z",
+              time: 33,
+              request: {
+                method: "POST",
+                url: "https://capture-ai.example.com/v1/login?token=qs_secret_777&ok=1",
+                httpVersion: "HTTP/2.0",
+                headers: [
+                  { name: "Authorization", value: "Bearer secret_jwt_token_999" },
+                  { name: "Cookie", value: "session_id=super_secret_cookie_888" },
+                  { name: "Content-Type", value: "application/json" },
+                ],
+                postData: {
+                  mimeType: "application/json",
+                  text: '{"username":"alice"}',
+                },
+              },
+              response: {
+                status: 502,
+                httpVersion: "HTTP/2.0",
+                headers: [
+                  { name: "Content-Type", value: "application/json" },
+                  { name: "Set-Cookie", value: "sid=resp_secret_cookie_555; HttpOnly" },
+                ],
+                content: {
+                  mimeType: "application/json",
+                  text: '{"error":"bad_gateway"}',
+                },
+              },
+              timings: { connect: 5, ssl: 8, wait: 15, receive: 5 },
+            },
+          ],
+        },
+      });
+      expect(CaptureProxy.importHar(aiSampleHar).ok).toBe(true);
+
+      const scopeWithCap = await apiCall("GET", "/api/ai/scope");
+      expect(scopeWithCap.status).toBe(200);
+      expect((scopeWithCap.body.data.counts as { capture_flows: number }).capture_flows).toBe(1);
+      expect((scopeWithCap.body.data.capture as { credentials_redacted: boolean }).credentials_redacted).toBe(true);
+
+      const capRec = await apiCall("GET", "/api/ai/capabilities/recommend?intent=%E6%8A%93%E5%8C%85");
+      expect(capRec.status).toBe(200);
+      const capRecList = capRec.body.data.capabilities as Array<{ name: string }>;
+      expect(capRecList.some((c) => c.name === "list_capture_flows" || c.name === "get_capture_status")).toBe(true);
+
+      const capStatusRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "get_capture_status",
+        arguments: {},
+      });
+      expect(capStatusRes.status).toBe(200);
+      expect(capStatusRes.body.data.credentials_redacted).toBe(true);
+
+      const flowsRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "list_capture_flows",
+        arguments: { host: "capture-ai.example.com", only_errors: true },
+      });
+      expect(flowsRes.status).toBe(200);
+      const listedFlows = flowsRes.body.data.flows as Array<{ id: number }>;
+      expect(listedFlows.length).toBe(1);
+      const capturedFlowId = listedFlows[0].id;
+
+      const redactedDetailRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "get_capture_flow_detail",
+        arguments: { flow_id: capturedFlowId },
+      });
+      expect(redactedDetailRes.status).toBe(200);
+      expect(redactedDetailRes.body.data.redacted).toBe(true);
+      const redactedDetailJson = JSON.stringify(redactedDetailRes.body.data);
+      expect(redactedDetailJson).not.toContain("secret_jwt_token_999");
+      expect(redactedDetailJson).not.toContain("super_secret_cookie_888");
+      expect(redactedDetailJson).not.toContain("resp_secret_cookie_555");
+      expect(redactedDetailJson).not.toContain("qs_secret_777");
+      expect(redactedDetailJson).toContain("Bearer [REDACTED]");
+
+      const redactedCurlRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "export_capture_curl",
+        arguments: { flow_id: capturedFlowId },
+      });
+      expect(redactedCurlRes.status).toBe(200);
+      expect(redactedCurlRes.body.data.redacted).toBe(true);
+      const curlStr = String(redactedCurlRes.body.data.curl ?? "");
+      expect(curlStr).not.toContain("secret_jwt_token_999");
+      expect(curlStr).not.toContain("super_secret_cookie_888");
+      expect(curlStr).not.toContain("qs_secret_777");
+
+      // Verify Settings -> AI redaction toggle & recorded API requests live in ApiHistoryDialog
       await app.press("label:设置");
       await app.press("AI 代理与 Skill");
+      await app.waitFor("label:切换抓包凭证自动脱敏");
+      await app.press("label:切换抓包凭证自动脱敏");
+      await new Promise((r) => setTimeout(r, 80));
+
+      const unredactedDetailRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "get_capture_flow_detail",
+        arguments: { flow_id: capturedFlowId },
+      });
+      expect(unredactedDetailRes.status).toBe(200);
+      expect(unredactedDetailRes.body.data.redacted).toBe(false);
+      expect(JSON.stringify(unredactedDetailRes.body.data)).toContain("Bearer secret_jwt_token_999");
+
+      await app.press("label:切换抓包凭证自动脱敏");
+      await new Promise((r) => setTimeout(r, 80));
+      const reRedactedDetailRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "get_capture_flow_detail",
+        arguments: { flow_id: capturedFlowId },
+      });
+      expect(reRedactedDetailRes.status).toBe(200);
+      expect(reRedactedDetailRes.body.data.redacted).toBe(true);
+      expect(JSON.stringify(reRedactedDetailRes.body.data)).not.toContain("secret_jwt_token_999");
+
+      const clearDryRes = await apiCall("POST", "/api/ai/invoke?mode=dryRun", {
+        instance_id: instanceId,
+        capability: "clear_capture_flows",
+        arguments: { all: true },
+      });
+      expect(clearDryRes.status).toBe(200);
+      expect(clearDryRes.body.data.dangerous).toBe(true);
+
+      const clearExecRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "clear_capture_flows",
+        arguments: { all: true },
+      });
+      expect(clearExecRes.status).toBe(200);
+      expect(clearExecRes.body.data.remaining_flows).toBe(0);
+
       await app.waitFor("label:查看 API 请求历史");
       await app.press("label:查看 API 请求历史");
       await app.waitFor("单条详情上限 16 KB");
@@ -471,6 +607,7 @@ test("MioWire preserves scroll position on edits and supports bandwidth toggle +
       expect(drvStatus.driverSignatureValid).toBe(true);
       expect(drvStatus.daemonAvailable).toBe(true);
     } finally {
+      CaptureProxy.clearFlows();
       AgentApi.stopEphemeral();
       AgentApi.clearHistory();
     }

@@ -288,6 +288,9 @@ const zhCN = {
   settingsAiRunningBadge: "运行中 · 127.0.0.1:{port}",
   settingsAiStoppedBadge: "未开启",
   settingsAiEnableTitle: "启用本地 AI HTTP API 服务",
+  settingsAiRedactCaptureTitle: "抓包凭证自动脱敏",
+  settingsAiRedactCaptureDesc:
+    "向 AI 返回抓包详情与 cURL 命令时，自动掩码 Authorization、Cookie、Set-Cookie、API Key 等敏感凭证（默认开启，仅可在此手动开关）。",
   settingsAiRunningAddr: "实际地址：{baseUrl} · 实例 {inst}",
   settingsAiPortRange: "自动端口范围：127.0.0.1:{range}（支持环境变量 MIOWIRE_AI_API_PORT）",
   settingsAiProtocolHint: "支持 /api/ai/health 服务发现、能力自省与 mode=dryRun 预检，不保存外部访问密码",
@@ -797,6 +800,9 @@ const enUS: Record<TranslationKey, string> = {
   settingsAiRunningBadge: "Running · 127.0.0.1:{port}",
   settingsAiStoppedBadge: "Disabled",
   settingsAiEnableTitle: "Enable Local AI HTTP API Server",
+  settingsAiRedactCaptureTitle: "Redact Capture Credentials",
+  settingsAiRedactCaptureDesc:
+    "Automatically masks Authorization, Cookie, Set-Cookie, and API Key credentials in capture details and cURL returned to AI (enabled by default; can only be toggled here).",
   settingsAiRunningAddr: "Listening: {baseUrl} · Instance {inst}",
   settingsAiPortRange: "Port range: 127.0.0.1:{range} (override via MIOWIRE_AI_API_PORT)",
   settingsAiProtocolHint: "Supports /api/ai/health discovery, capability introspection & mode=dryRun preflight",

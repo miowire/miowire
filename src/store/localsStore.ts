@@ -27,6 +27,7 @@ export interface LocalsSnapshot {
   windowBackdrop: WindowBackdrop;
   minimizeToTray: boolean;
   updateMirror: UpdateMirrorId;
+  aiRedactCaptureSecrets: boolean;
   captureUi: CaptureUiLocals;
 }
 
@@ -57,6 +58,7 @@ export const DEFAULT_LOCALS: LocalsSnapshot = {
   windowBackdrop: "mica",
   minimizeToTray: true,
   updateMirror: "ghproxy",
+  aiRedactCaptureSecrets: true,
   captureUi: { ...DEFAULT_CAPTURE_UI_LOCALS },
 };
 
@@ -140,6 +142,9 @@ export function sanitizeLocals(
   }
   if (isUpdateMirror(obj.updateMirror)) {
     out.updateMirror = obj.updateMirror;
+  }
+  if (typeof obj.aiRedactCaptureSecrets === "boolean") {
+    out.aiRedactCaptureSecrets = obj.aiRedactCaptureSecrets;
   }
   if (obj.captureUi && typeof obj.captureUi === "object" && !Array.isArray(obj.captureUi)) {
     const cap = sanitizeCaptureUi(obj.captureUi);
@@ -248,6 +253,9 @@ export function updateLocals(
     ...(patch.windowBackdrop !== undefined ? { windowBackdrop: patch.windowBackdrop } : {}),
     ...(patch.minimizeToTray !== undefined ? { minimizeToTray: patch.minimizeToTray } : {}),
     ...(patch.updateMirror !== undefined ? { updateMirror: patch.updateMirror } : {}),
+    ...(patch.aiRedactCaptureSecrets !== undefined
+      ? { aiRedactCaptureSecrets: patch.aiRedactCaptureSecrets }
+      : {}),
     captureUi: patch.captureUi
       ? { ...currentLocals.captureUi, ...sanitizeCaptureUi(patch.captureUi) }
       : currentLocals.captureUi,
@@ -320,6 +328,10 @@ export async function hydrateLocals(): Promise<{
             : {}),
           ...(!mutatedKeys.has("updateMirror") && parsedPartial.updateMirror !== undefined
             ? { updateMirror: parsedPartial.updateMirror }
+            : {}),
+          ...(!mutatedKeys.has("aiRedactCaptureSecrets") &&
+          parsedPartial.aiRedactCaptureSecrets !== undefined
+            ? { aiRedactCaptureSecrets: parsedPartial.aiRedactCaptureSecrets }
             : {}),
           captureUi:
             !mutatedKeys.has("captureUi") && parsedPartial.captureUi

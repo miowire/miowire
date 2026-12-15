@@ -89,13 +89,13 @@ pub struct AgentApiStatus {
     pub skill_installed: bool,
     /// Whether installed `SKILL.md` matches the built-in template byte-for-byte.
     pub skill_current: bool,
-    /// Whether the `.miopipe-skill` marker confirms MioPipe owns the primary directory.
+    /// Whether the `.miowire-skill` marker confirms MioWire owns the primary directory.
     pub skill_managed: bool,
     /// One of `"current" | "outdated" | "not_installed" | "unmanaged"`.
     pub skill_state: String,
     /// Human-readable Skill installation status description.
     pub skill_message: String,
-    /// Directory holding primary `SKILL.md` (`%USERPROFILE%\.agents\skills\miopipe`).
+    /// Directory holding primary `SKILL.md` (`%USERPROFILE%\.agents\skills\miowire`).
     pub skill_dir: String,
     /// Full filesystem path to primary `SKILL.md`.
     pub skill_path: String,
@@ -169,7 +169,7 @@ impl AgentApi {
         current_status()
     }
 
-    /// Enables or disables the local AI HTTP server across candidate ports `47320..=47329` (or `MIOPIPE_AI_API_PORT`).
+    /// Enables or disables the local AI HTTP server across candidate ports `47320..=47329` (or `MIOWIRE_AI_API_PORT`).
     pub fn set_enabled(enabled: bool, persist: bool) -> AgentApiActionResult {
         set_enabled_internal(enabled, persist)
     }
@@ -189,12 +189,12 @@ impl AgentApi {
         render_skill_markdown()
     }
 
-    /// Atomically writes `SKILL.md` and `.miopipe-skill` into `%USERPROFILE%\.agents\skills\miopipe`.
+    /// Atomically writes `SKILL.md` and `.miowire-skill` into `%USERPROFILE%\.agents\skills\miowire`.
     pub fn install_skill() -> AgentApiActionResult {
         install_skill_internal()
     }
 
-    /// Removes managed `SKILL.md` and `.miopipe-skill` from `%USERPROFILE%\.agents\skills\miopipe`.
+    /// Removes managed `SKILL.md` and `.miowire-skill` from `%USERPROFILE%\.agents\skills\miowire`.
     pub fn uninstall_skill() -> AgentApiActionResult {
         uninstall_skill_internal()
     }
@@ -209,7 +209,7 @@ impl AgentApi {
         uninstall_skill_target_internal(&target_id)
     }
 
-    /// Atomically installs/updates `SKILL.md` into a custom directory (creates `<dir>/miopipe` unless already named `miopipe`).
+    /// Atomically installs/updates `SKILL.md` into a custom directory (creates `<dir>/miowire` unless already named `miowire`).
     pub fn install_skill_to_custom_dir(base_dir: String) -> AgentApiActionResult {
         install_skill_to_custom_dir_internal(&base_dir)
     }
@@ -1201,6 +1201,11 @@ fn is_sensitive_key(key: &str) -> bool {
         "authorization",
         "api_key",
         "apikey",
+        "api-key",
+        "cookie",
+        "set-cookie",
+        "x-csrf-token",
+        "x-xsrf-token",
         "admin_key",
         "adminkey",
     ];
@@ -1214,9 +1219,32 @@ fn is_sensitive_key(key: &str) -> bool {
 fn redact_value(val: &Value) -> Value {
     match val {
         Value::Object(map) => {
+            let entry_name_sensitive = map
+                .get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(is_sensitive_key);
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                if is_sensitive_key(k) {
+                if (k == "requestCookies" || k == "responseCookies") && v.is_array() {
+                    let masked_arr = v
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|item| match item {
+                            Value::Object(cm) => {
+                                let mut c_out = cm.clone();
+                                if c_out.contains_key("value") {
+                                    c_out.insert("value".into(), Value::String("***".to_owned()));
+                                }
+                                Value::Object(c_out)
+                            }
+                            _ => redact_value(item),
+                        })
+                        .collect();
+                    out.insert(k.clone(), Value::Array(masked_arr));
+                } else if is_sensitive_key(k)
+                    || (entry_name_sensitive && k.eq_ignore_ascii_case("value"))
+                {
                     out.insert(k.clone(), Value::String("***".to_owned()));
                 } else {
                     out.insert(k.clone(), redact_value(v));
@@ -1785,6 +1813,10 @@ fn extract_target_hint(args: &Value) -> Option<String> {
         "pipe_id",
         "connection_id",
         "app_name",
+        "url",
+        "host",
+        "process",
+        "search",
         "expression",
     ] {
         if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
@@ -1793,6 +1825,9 @@ fn extract_target_hint(args: &Value) -> Option<String> {
                 return Some(trimmed.chars().take(48).collect());
             }
         }
+    }
+    if let Some(id) = obj.get("flow_id").and_then(|v| v.as_u64()) {
+        return Some(format!("#{id}"));
     }
     None
 }
@@ -2284,6 +2319,130 @@ fn capabilities() -> &'static [CapDef] {
             parameters: || json!({}),
             examples: || json!([{}]),
         },
+        CapDef {
+            name: "get_capture_status",
+            category: "capture",
+            summary: "读取网络抓包代理运行状态、监听端口、系统代理开关、Root CA 信任状态、二级上游代理（Clash/v2rayN）、QUIC 降级开关及已抓包总数。",
+            mutating: false,
+            dangerous: false,
+            tags: &["capture", "proxy", "status", "ca", "upstream"],
+            keywords: "抓包 代理 状态 端口 证书 ca 上游 clash quic capture proxy status",
+            include_dsl: false,
+            parameters: || json!({
+                "detect_upstreams": "boolean (可选，是否顺带扫描本机常见代理端口如 7890/10808)"
+            }),
+            examples: || json!([{ "detect_upstreams": true }]),
+        },
+        CapDef {
+            name: "set_capture_state",
+            category: "capture",
+            summary: "启停网络抓包代理、暂停/继续录制，或修改监听端口、系统代理接管、HTTPS 解密、QUIC 自动降级、二级上游代理与透传白名单（不会静默安装根证书）。",
+            mutating: true,
+            dangerous: false,
+            tags: &["capture", "proxy", "start", "stop", "upstream", "quic"],
+            keywords: "开启 启动 停止 抓包 暂停 录制 代理 端口 上游 clash socks5 quic 降级 白名单 start stop capture proxy",
+            include_dsl: false,
+            parameters: || json!({
+                "running": "boolean (可选，true 启动抓包代理，false 停止抓包并恢复系统代理)",
+                "recording": "boolean (可选，true 继续录制，false 暂停录制)",
+                "port": "integer (可选，1024..65535，默认 9080)",
+                "system_proxy": "boolean (可选，是否自动接管系统代理)",
+                "decrypt_https": "boolean (可选，是否开启 HTTPS MITM 解密；需用户已在界面安装信任 Root CA)",
+                "strip_alt_svc": "boolean (可选，剥离 Alt-Svc 响应头引导从 H3 降级为 H2)",
+                "block_quic_udp443": "boolean (可选，抓包运行期间通过驱动阻断 UDP 443 强制 QUIC 降级)",
+                "upstream_mode": "direct | http | socks5 (可选，二级上游代理模式)",
+                "upstream_host": "string (可选，如 127.0.0.1)",
+                "upstream_port": "integer (可选，如 7890 或 10808)",
+                "bypass_hosts": "string[] (可选，HTTPS 透传不解密域名通配符列表)",
+                "switch_ui": "boolean (可选，是否将 MioWire 主界面切换到网络抓包模式)"
+            }),
+            examples: || json!([{ "running": true, "system_proxy": true, "upstream_mode": "http", "upstream_host": "127.0.0.1", "upstream_port": 7890 }]),
+        },
+        CapDef {
+            name: "list_capture_flows",
+            category: "capture",
+            summary: "按关键词、域名、进程名、分类（http/json/ws/sse/error）、HTTP 方法或状态码范围检索最近抓包摘要及域名/进程统计。",
+            mutating: false,
+            dangerous: false,
+            tags: &["capture", "flows", "list", "search", "http", "ws", "sse"],
+            keywords: "抓包 列表 搜索 请求 接口 报错 状态码 域名 进程 list capture flows http https ws sse",
+            include_dsl: false,
+            parameters: || json!({
+                "search": "string (可选，匹配 URL、Host、Path、状态码或 Content-Type)",
+                "search_body": "boolean (可选，是否同时搜索请求/响应 Body 文本，默认 false)",
+                "category": "all | http | json | text | media | ws | sse | error (可选，默认 all)",
+                "host": "string (可选，按域名过滤，如 api.example.com)",
+                "process": "string (可选，按来源进程名过滤，如 chrome.exe)",
+                "method": "string (可选，按 HTTP 方法过滤，如 GET / POST)",
+                "status_min": "integer (可选，最小状态码，如 400 或 500)",
+                "status_max": "integer (可选，最大状态码，如 599)",
+                "only_errors": "boolean (可选，仅返回状态码 >=400 或传输报错的记录)",
+                "limit": "integer (可选，1..100，默认 50)"
+            }),
+            examples: || json!([{ "host": "api.example.com", "only_errors": true, "limit": 20 }]),
+        },
+        CapDef {
+            name: "get_capture_flow_detail",
+            category: "capture",
+            summary: "读取单条抓包记录的完整请求/响应头、Query、Cookie、解码后 Body 文本、WebSocket 帧、SSE 事件流与分段耗时（默认自动脱敏敏感凭证）。",
+            mutating: false,
+            dangerous: false,
+            tags: &["capture", "detail", "headers", "body", "timing", "ws", "sse"],
+            keywords: "抓包 详情 请求头 响应头 请求体 响应体 body header cookie 耗时 ws sse flow detail",
+            include_dsl: false,
+            parameters: || json!({
+                "flow_id": "integer (必填，抓包记录 ID)",
+                "max_body_chars": "integer (可选，单侧 Body 最大返回字符数，默认 16384，上限 65536)",
+                "include_frames": "boolean (可选，是否包含 WS 帧与 SSE 事件，默认 true)",
+                "select_in_ui": "boolean (可选，是否在界面中定位并打开该条详情抽屉，默认 false)"
+            }),
+            examples: || json!([{ "flow_id": 12, "max_body_chars": 16384 }]),
+        },
+        CapDef {
+            name: "clear_capture_flows",
+            category: "capture",
+            summary: "清空全部抓包记录（传 all=true）或删除指定单条抓包记录（传 flow_id）并回收本地缓存。",
+            mutating: true,
+            dangerous: true,
+            tags: &["capture", "clear", "delete"],
+            keywords: "清空 删除 抓包 记录 clear delete capture flows",
+            include_dsl: false,
+            parameters: || json!({
+                "flow_id": "integer (可选，仅删除指定记录)",
+                "all": "boolean (可选，清空全部记录时须传 true)"
+            }),
+            examples: || json!([{ "all": true }]),
+        },
+        CapDef {
+            name: "replay_capture_flow",
+            category: "capture",
+            summary: "原样重发已有抓包请求，或覆盖 Method / URL / Headers / Body 后发送调试请求，新事务自动记入抓包列表并返回新记录摘要。",
+            mutating: true,
+            dangerous: false,
+            tags: &["capture", "replay", "repeat", "request", "debug"],
+            keywords: "重发 重放 发送 调试 修改请求 replay repeat request capture",
+            include_dsl: false,
+            parameters: || json!({
+                "flow_id": "integer (可选，基于该抓包记录重发；未覆盖的原始请求头会自动保留)",
+                "method": "string (可选，HTTP 方法，如 GET / POST)",
+                "url": "string (无 flow_id 时必填，完整 http:// 或 https:// URL)",
+                "headers": "object | Array<{name, value}> (可选，附加或覆盖的请求头)",
+                "body": "string (可选，覆盖请求体文本)"
+            }),
+            examples: || json!([{ "flow_id": 12, "body": "{\"retry\":true}" }]),
+        },
+        CapDef {
+            name: "export_capture_curl",
+            category: "capture",
+            summary: "将指定抓包请求导出为 cURL 命令行字符串（遵循抓包凭证自动脱敏开关）。",
+            mutating: false,
+            dangerous: false,
+            tags: &["capture", "curl", "export"],
+            keywords: "导出 复制 curl 命令 export capture curl",
+            include_dsl: false,
+            parameters: || json!({ "flow_id": "integer (必填，抓包记录 ID)" }),
+            examples: || json!([{ "flow_id": 12 }]),
+        },
     ];
     CAPS
 }
@@ -2421,7 +2580,7 @@ fn build_dsl_reference_json() -> Value {
 pub fn render_skill_markdown() -> String {
     r##"---
 name: miowire
-description: 通过 MioWire 本地 HTTP API 发现并操作当前电脑上的网络控流管道、应用限速、Wirefilter 规则、全局策略及连接诊断。能力目录与参数规范由 API 动态发现，不在本 skill 中硬编码端口或全量参数清单。
+description: 通过 MioWire 本地 HTTP API 发现并操作当前电脑上的网络控流（管道、应用限速、Wirefilter 规则、连接诊断）与网络抓包（MITM 代理启停、二级代理、流量检索、详情分析、重放与 cURL 导出）。能力目录与参数规范由 API 动态发现，不在本 skill 中硬编码端口或全量参数清单。
 ---
 
 # MioWire AI API
@@ -2431,9 +2590,9 @@ description: 通过 MioWire 本地 HTTP API 发现并操作当前电脑上的网
 ## 能力范围概览
 
 - **全局控流与偏好**：查看/启停流量引擎、切换全局直通（Bypass）、设置临时控流倒计时、调整 LAN/DNS 绕过与安全阀配置。
-- **管道管理（Preset Pipe）**：查询、创建、修改或删除可复用的上下行限速、延迟、抖动、丢包与阻断管道预设。
-- **应用 / 进程树管理**：扫描运行中进程，增删改应用或目录通配规则（支持绑定管道、子进程继承或独立自定义限速）。
+- **管道与应用限速**：查询、增删改可复用弱网管道与进程/进程树规则（含子进程继承、阻断与目录通配）。
 - **Wirefilter 规则与诊断**：通过 Wirefilter 表达式（与 Wireshark 常用别名）增删改排优先级，校验语法、查询活跃连接并追踪分层命中链路。
+- **网络抓包与请求重放**：查询/启停抓包代理与录制、串联 Clash/v2rayN 二级代理、配置 QUIC 自动降级与透传白名单、检索 HTTP/HTTPS/WS/SSE 请求、分析头/Body/耗时详情、修改重发请求与导出 cURL，并可联动流控规则对指定进程或域名注入弱网。
 
 以上是能力范围概览，完整能力清单、参数 schema 与 DSL 参考均以 API 实时返回为准；调用前必须通过发现接口确认参数，不得猜测未提供的字段或接口。
 
@@ -2446,10 +2605,10 @@ description: 通过 MioWire 本地 HTTP API 发现并操作当前电脑上的网
 ## 固定调用流程
 
 1. `GET /api/ai/health`：确认服务健康与 `instance_id`。
-2. `GET /api/ai/scope`：读取当前 MioWire 活跃页面、引擎状态及现有管道/应用/规则摘要。
+2. `GET /api/ai/scope`：读取当前 MioWire 模式/页面、流控引擎与抓包代理状态及摘要计数。
 3. `GET /api/ai/capabilities/recommend?intent=<关键词>`（或 `GET /api/ai/capabilities`）：按意图发现候选能力名称，不凭印象猜测能力名。
 4. `GET /api/ai/capabilities/{name}`：读取参数 schema、默认值与示例；涉及表达式时同时查阅返回的 `dsl_reference` 或 `GET /api/ai/dsl`。
-5. `POST /api/ai/invoke?mode=dryRun`：对写操作先做参数与前置条件预检（校验目标是否存在、表达式语法及 `dangerous` / `would_change` 影响）。
+5. `POST /api/ai/invoke?mode=dryRun`：对写操作先做参数与前置条件预检（校验目标是否存在、表达式语法、Root CA 提示及 `dangerous` / `would_change` 影响）。
 6. `POST /api/ai/invoke`：预检通过后再正式执行（传入同一个 `instance_id`）。界面会随操作实时刷新，最后可通过只读查询确认最新状态。
 
 ## 请求与响应格式
@@ -2470,7 +2629,8 @@ Content-Type: application/json
 ## 安全边界
 
 - 修改或覆盖用户已有规则前，先调用 `scope` / 列表能力核对现网配置。
-- 当 dryRun 或能力目录标明 `dangerous: true`（例如删除管道/应用/规则、`action: "block"` 阻断、全局关闭引擎或对宽泛条件设置极高丢包）时，执行前先向用户确认意图与目标。
+- 当 dryRun 或能力目录标明 `dangerous: true`（例如删除管道/应用/规则、清空全部抓包记录、`action: "block"` 阻断或全局关闭引擎）时，执行前先向用户确认意图与目标。
+- 抓包 Root CA 证书安装必须由用户在抓包界面手动完成，API 不会静默安装；且抓包详情与导出 cURL 默认开启敏感凭证脱敏，仅可在“设置 → AI 代理访问”由用户手动开关。
 - 除非用户明确要求对局域网或 DNS 限速，否则保持 `bypassLan` 与 `bypassDns` 开启。
 "##
     .to_owned()
@@ -2544,7 +2704,46 @@ mod tests {
         let caps_v: Value = serde_json::from_str(&caps_raw).unwrap();
         assert_eq!(caps_v["status"], 200);
         let caps_arr = caps_v["body"]["data"]["capabilities"].as_array().unwrap();
-        assert_eq!(caps_arr.len(), 22);
+        assert_eq!(caps_arr.len(), 29);
+
+        let cap_rec_raw = local_http_call_sync(
+            port,
+            None,
+            "GET",
+            "/api/ai/capabilities/recommend?intent=%E6%8A%93%E5%8C%85",
+            "",
+        );
+        let cap_rec_v: Value = serde_json::from_str(&cap_rec_raw).unwrap();
+        assert_eq!(cap_rec_v["status"], 200);
+        let cap_rec_arr = cap_rec_v["body"]["data"]["capabilities"].as_array().unwrap();
+        assert!(
+            cap_rec_arr
+                .iter()
+                .any(|c| c["name"] == "list_capture_flows" || c["name"] == "get_capture_status")
+        );
+
+        let flow_detail_cap_raw = local_http_call_sync(
+            port,
+            None,
+            "GET",
+            "/api/ai/capabilities/get_capture_flow_detail",
+            "",
+        );
+        let flow_detail_cap_v: Value = serde_json::from_str(&flow_detail_cap_raw).unwrap();
+        assert_eq!(flow_detail_cap_v["status"], 200);
+
+        let redacted_header = redact_value(&json!({
+            "requestHeaders": [
+                { "name": "Authorization", "value": "Bearer super_secret_123" },
+                { "name": "Accept", "value": "application/json" }
+            ],
+            "requestCookies": [
+                { "name": "sid", "value": "cookie_val_999" }
+            ]
+        }));
+        assert_eq!(redacted_header["requestHeaders"][0]["value"], "***");
+        assert_eq!(redacted_header["requestHeaders"][1]["value"], "application/json");
+        assert_eq!(redacted_header["requestCookies"][0]["value"], "***");
 
         let rec_raw = local_http_call_sync(
             port,
@@ -2671,6 +2870,7 @@ mod tests {
         assert!(skill_md.lines().count() < 100);
         assert!(skill_md.contains("47320–47329"));
         assert!(skill_md.contains("/api/ai/health"));
+        assert!(skill_md.contains("网络抓包"));
         assert!(!skill_md.contains("Authorization: Bearer"));
 
         let stopped = set_enabled_internal(false, false);

@@ -276,6 +276,7 @@ flowchart LR
 | WebSocket | `tokio-tungstenite` / `fastwebsockets` | 支持 `Sec-WebSocket-Extensions`、压缩帧（`permessage-deflate`）及帧级双向透传 |
 | 压缩解码 | `flate2` (gzip/deflate) + `brotli` + `zstd` | 自动识别 `Content-Encoding` 用于前端 Pretty Preview，同时保留原始压缩字节用于精确字节数与重传 |
 | 上游代理 | `tokio-socks`（SOCKS5/4a）+ 自研 `CONNECT` 握手 | 支持无认证与用户名密码认证，支持复用 HTTP/HTTPS/SOCKS5 上游池 |
+| 统一脚本沙箱（Phase 2） | `quickjs-jit (=0.14.2)` | 与 NSH UI 运行时（`nsh-js 0.9.0`）锁定同版 QuickJS，Cargo 静态去重 `0` 额外引擎体积膨胀；独立懒加载 `Runtime`/`Context` 仅 ~300–600 KB 内存，带内存上限与超时中断 |
 | 原生 QUIC（Phase 3） | `quinn` + `h3` + `h3-quinn` | 配合 WinDivert UDP 重定向实现 HTTP/3 MITM 与 API Lab HTTP/3 发包 |
 
 ### 4.3 QUIC（HTTP/3）两阶段处理方案
@@ -367,32 +368,44 @@ NSH 桌面壳（GPUI）与 `miowire-proxy` 核心协议栈天然支持 **Windows
 2. **Breakpoint（交互式断点拦截）**：
    - 当请求或响应命中设定断点规则时，暂停该条 HTTP 事务并在「网络抓包」顶部出现待放行队列徽章；开发者可实时编辑 Query、Headers、状态码、JSON Body 后点击 **放行（Execute）** 或 **中止（Abort / 返回 502）**。
 
+### 5.4 统一轻量脚本引擎（`quickjs-jit` 沙箱：接口调试刚需 + 抓包进阶改包）
+
+与 Phase 2「接口调试（API Lab）」同步交付统一的轻量化 JavaScript 脚本系统，避免引入 Python/Node 外部运行时依赖：
+
+1. **80 / 20 分层职责**：
+   - **80% 高频静态改包 → 声明式 Rewrite / Local Mock**：改头、重定向 URL、返回本地 Mock JSON 或 `500/502` 状态码，直接通过可视化规则零代码配置，执行延迟接近零。
+   - **20% 动态编程场景 → 统一 JS 脚本钩子（接口调试刚需）**：
+     - **接口调试刚需场景**：`preRequest(ctx)` 在发包前动态计算时间戳、Nonce、HMAC-SHA256 / MD5 签名或加密 Payload 并写入 Header/Query/Body；`postResponse(ctx)` 解析登录/鉴权返回 Token 自动写入 `ctx.env.set("token", ...)` 串联后续请求，以及基于 `ctx.expect(...)` 编写响应断言与耗时校验。
+     - **抓包进阶改包场景**：复用同一套沙箱 API 与代码编辑器，在抓包侧提供 `onRequest(ctx)` / `onResponse(ctx)` 钩子（按域名/URL/Wirefilter 命中后执行），直接改写明文 HTTP/HTTPS 请求响应或返回本地自定义 Mock。
+2. **复用 NSH QuickJS 的编译去重与运行时严格隔离**：
+   - **编译链零膨胀**：NSH（`nsh-js 0.9.0`）底层即依赖 `quickjs-jit (=0.14.2)`；`miowire-proxy` 与接口执行器显式对齐同一版本，Cargo 在最终二进制中只保留一份 QuickJS 代码段（`0` 额外引擎二进制体积）。
+   - **实例与线程强隔离**：绝不共享主界面 UI 线程的 JS `Context`，防止死循环脚本冻结界面或访问 UI 内部模块；在后台工作线程按需懒加载独立 `quickjs-jit` 沙箱实例：
+     - **零闲置开销**：未启用脚本或未命中脚本规则时不创建 `Runtime`，`0` 常驻内存与执行损耗；启用后单沙箱仅占约 `300–600 KB` 内存。
+     - **安全与资源红线**：强制设置单实例内存上限（如 `16 MB`）与 CPU 中断超时（抓包在线 Hook 限时 `100 ms`，接口调试前置/后置脚本限时 `3000 ms`），沙箱内仅暴露受控的 `ctx.request`、`ctx.response`、`ctx.env`、`ctx.crypto`（HMAC/SHA256/MD5/AES/Base64）、`ctx.expect` 与 `console.log`，禁止访问任意文件系统或拉起子进程。
+
 ---
 
 ## 6. AI Local API + Skill 联动扩展
 
-延续 `ext/miopipe-native/src/agent_api.rs` 已建立的成熟范式（`127.0.0.1:47320-47329` 动态回环端口、防 DNS Rebinding Host 校验、操作审计历史窗口、`~/.agents/skills/miowire/SKILL.md` 超薄技能），新增三组能力：
+延续 [agent_api.rs](file:///D:/program/rust/miopipe/ext/miowire-native/src/agent_api.rs) 已建立的统一 `/api/ai/invoke` 范式（`127.0.0.1:47320-47329` 动态回环端口、防 DNS Rebinding Host 校验、`mode=dryRun` 预检、操作审计历史窗口、`~/.agents/skills/miowire/SKILL.md` 超薄技能），共规划三组能力：
 
-### 6.1 新增 HTTP 端点规划
+### 6.1 统一能力规划（22 项流控 + 7 项抓包已接入，Phase 2 扩展接口调试）
 
-| 路径 | 方法 | 作用 | 安全与脱敏边界 |
+| 模块 | 能力名称（`POST /api/ai/invoke`） | 阶段与状态 | 安全与脱敏边界 |
 | :--- | :--- | :--- | :--- |
-| `/api/ai/capture/status` | `GET` | 查询抓包代理状态、端口、CA 安装情况、上游代理、已抓数量 | 无敏感信息 |
-| `/api/ai/capture/control` | `POST` | 开启/关闭抓包录制、设置过滤范围、清空当前列表 | 不得静默安装根证书，未安装 CA 时返回明确引导错误 |
-| `/api/ai/capture/flows` | `GET` | 按 Wirefilter/关键词分页检索最近抓包摘要（URL、状态码、耗时、进程名） | 默认限制单次返回 <=100 条 |
-| `/api/ai/capture/flows/{id}` | `GET` | 读取单条抓包完整请求/响应头、Body 文本（大体积截断预览） | **脱敏开关（默认开启）**：自动掩码 `Authorization`、`Cookie`、`Set-Cookie`、`X-Api-Key` 等凭证头，需用户在设置页显式关闭才暴露给 AI |
-| `/api/ai/lab/collections` | `GET/POST` | 列出或导入 OpenAPI / cURL 到接口集合 | 只读或写入 MioWire 集合文件 |
-| `/api/ai/lab/run` | `POST` | 执行指定接口集合中的某条请求（或临时请求）并返回状态码/耗时/结构化响应 | 仅允许在显式调用时发包，记录至 API 审计历史窗 |
+| **网络流控（22 项）** | `get_status` / `set_engine_state` / `list_pipes` / `create_pipe` / `add_app` / `create_rule` / `list_connections` / `trace_connection` 等 | **已上线** | 高危删改与 `block` 标记 `dangerous: true`，默认保持 `bypassLan`/`bypassDns` |
+| **网络抓包（7 项）** | `get_capture_status` / `set_capture_state` / `list_capture_flows` / `get_capture_flow_detail` / `clear_capture_flows` / `replay_capture_flow` / `export_capture_curl` | **Phase 1 已上线** | 严禁静默安装 Root CA；`locals.json` 中 **`aiRedactCaptureSecrets` 默认开启**（自动掩码 `Authorization`/`Cookie`/`Set-Cookie`/`API Key`，且仅允许用户在设置页手动开关，AI 不可篡改）；历史环同时兜底脱敏 |
+| **接口调试（Phase 2）** | `list_api_collections` / `import_api_spec` / `run_api_request` | Phase 2 规划 | 仅在显式调用时发包，记录至 API 审计历史窗，支持带出 `preRequest`/`postResponse`（`quickjs-jit`）断言结果 |
 
 ### 6.2 AI 新工作流示例
 
 > 用户对 AI 说：*“帮我查一下刚刚 `myapp.exe` 报错 500 的那个接口，看看是不是我请求体少传了字段，然后顺便把它的网关加 300ms 延迟测一下我代码有没有超时提示。”*
 
 AI 通过 MioWire Local API 可一次性串联完成：
-1. 调用 `/api/ai/capture/flows?q=proc.name=="myapp.exe" && http.status>=500` 定位报错记录；
-2. 读取详情分析 Request/Response Body；
-3. 调用 `/api/ai/lab/run` 补全字段验证通过；
-4. 调用限速策略 API 创建针对该进程或 IP 的 `300ms` 延迟规则并启用。
+1. 调用 `list_capture_flows`（`process: "myapp.exe", only_errors: true`）定位报错记录；
+2. 调用 `get_capture_flow_detail` 读取详情分析 Request/Response Body（敏感凭证自动脱敏）；
+3. 调用 `replay_capture_flow`（或 Phase 2 `run_api_request`）补全字段验证通过；
+4. 调用 `create_rule` 创建针对该进程或目标 IP 的 `300ms` 延迟规则并启用。
 
 ---
 
@@ -403,8 +416,8 @@ AI 通过 MioWire Local API 可一次性串联完成：
 | 阶段 | 目标与交付物 | 核心验收标准 |
 | :--- | :--- | :--- |
 | **Phase 0：更名与基建重构**<br>（建议 1~2 天） | • GitHub 与仓库原地更名为 `MioWire`（版本 `v0.1.0`）<br>• Crates 重命名 + 拆分空壳 `crates/miowire-proxy`<br>• 旧 `MioPipe` 数据自动单向迁移 + 新图标/双语词条<br>• 新版 Inno Setup (`MioWire.iss`) 与 CI Release 流程适配 | • 原有所有 Rust 单测与 `nsh check` 100% 通过<br>• 旧 MioPipe 管道/规则/AI 配置无损迁移至 MioWire |
-| **Phase 1：抓包核心上线**<br>（核心里程碑） | • HTTP/1.1 + H2 + HTTPS MITM（`hyper` + `tokio-rustls` + `rcgen`）<br>• Root CA 生成/检测/一键安装卸载 + Bypass 名单<br>• WebSocket 帧捕获 & SSE 实时事件流<br>• 二级上游代理（HTTP/HTTPS/SOCKS5 + 常见端口探测）<br>• QUIC 一期智能降级（删 `Alt-Svc` + 可选 WinDivert 禁 UDP 443）<br>• 系统代理备份与异常自恢复 + `GetExtendedTcpTable` PID 反查<br>• Reqable 风格「网络抓包」界面 + HAR 导出 | • 能稳定抓取 Chrome/Edge/Electron/Node 的 HTTPS、H2、WSS、SSE 与降级后的 Google/Bilibili H2 流量<br>• 串联 Clash/Mihomo 二级代理无环路正常上网<br>• 强杀主进程后再次启动可恢复系统代理不留断网<br>• 万级抓包列表滚动帧率稳定、Body Spool 防 OOM 生效 |
-| **Phase 2：接口工作台与改包**<br>（CyberAPI 体验对标） | • 「接口调试」工作台：Collections 目录树、多标签、环境变量、Params/Headers/Auth/Body、WS/SSE 调试台<br>• 导入 cURL & OpenAPI 3.x；导出 cURL<br>• 跨模块一键联动：抓包重发、抓包直接挂载应用/域名弱网<br>• Rewrite / Local Mock + AI API 抓包/接口扩展 | • OpenAPI JSON 秒级生成集合树<br>• 能对特定抓包域名一键施加弱网并在 API Lab 中观测延时/失败重连 |
+| **Phase 1：抓包核心上线**（**已完成**） | • HTTP/1.1 + H2 + HTTPS MITM（`hyper` + `tokio-rustls` + `rcgen`）<br>• Root CA 生成/检测/一键安装卸载 + Bypass 名单<br>• WebSocket 帧捕获 & SSE 实时事件流<br>• 二级上游代理（HTTP/HTTPS/SOCKS5 + 常见端口探测）<br>• QUIC 一期智能降级（删 `Alt-Svc` + 可选 WinDivert 禁 UDP 443）<br>• 系统代理备份与异常自恢复 + `GetExtendedTcpTable` PID 反查<br>• Reqable 风格「网络抓包」工作台 + 右侧悬浮检查器抽屉 + HAR 导入导出<br>• **AI Local API + Skill 抓包联动（7 项能力 + 默认凭证脱敏）** | • 能稳定抓取 Chrome/Edge/Electron/Node 的 HTTPS、H2、WSS、SSE 与降级后的 H2 流量<br>• 串联 Clash/Mihomo 二级代理无环路正常上网<br>• AI 可检索抓包、查看脱敏详情、修改重发并联动注入弱网 |
+| **Phase 2：接口工作台、改包与统一脚本引擎**（CyberAPI + Reqable 体验） | • 「接口调试」工作台：Collections 目录树、多标签、环境变量、Params/Headers/Auth/Body、WS/SSE 调试台<br>• 导入 cURL & OpenAPI 3.x；导出 cURL<br>• 跨模块一键联动：抓包重发、抓包直接挂载应用/域名弱网<br>• **声明式 Rewrite / Local Mock（80% 静态改包）**<br>• **统一 `quickjs-jit (=0.14.2)` 沙箱脚本系统（API `preRequest`/`postResponse` 签名/变量/断言 + 抓包 `onRequest`/`onResponse` 动态改包）**<br>• AI API 接口调试能力扩展 | • OpenAPI JSON 秒级生成集合树<br>• 接口调试前置签名、响应提取环境变量与断言链跑通，且抓包脚本共享同一份零膨胀 QuickJS 引擎<br>• 能对特定抓包域名一键施加弱网并在 API Lab 中观测延时/失败重连 |
 | **Phase 3：全能进阶能力** | • WinDivert 按应用透明抓包（无需程序配置系统代理）<br>• 原生 QUIC / HTTP/3 MITM（`quinn` + `h3`）<br>• 交互式请求/响应断点（Breakpoint） | • 游戏、CLI 或忽略系统代理的程序可勾选进程直接解出 HTTPS/H3 流量 |
 
 ### 7.2 性能与安全红线

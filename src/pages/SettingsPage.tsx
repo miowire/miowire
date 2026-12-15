@@ -39,6 +39,7 @@ import {
 import { getLocalsFilePath } from "../store/localsStore";
 import {
   agentApiStatus,
+  aiRedactCaptureSecrets,
   copyAgentBaseUrl,
   copyAgentSkillMarkdown,
   installAgentSkillTarget,
@@ -46,6 +47,7 @@ import {
   openAgentSkillDir,
   refreshAgentApiStatus,
   setAgentApiEnabled,
+  setAiRedactCaptureSecrets,
   uninstallAgentSkillTarget,
 } from "../store/agentApiBridge";
 import {
@@ -692,6 +694,25 @@ export function SettingsPage() {
                     accessibilityLabel="启用本地 AI API"
                     onChange={(enabled) => {
                       setAgentApiEnabled(enabled);
+                    }}
+                  />
+                </View>
+
+                <View class="flex-row items-center justify-between gap-4 pt-2.5 border-t border-black/[0.05] dark:border-white/[0.06]">
+                  <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+                    <Text class="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                      {t("settingsAiRedactCaptureTitle")}
+                    </Text>
+                    <UiHelpPopover
+                      title={t("settingsAiRedactCaptureTitle")}
+                      content={t("settingsAiRedactCaptureDesc")}
+                    />
+                  </View>
+                  <UiSwitch
+                    checked={aiRedactCaptureSecrets()}
+                    accessibilityLabel="切换抓包凭证自动脱敏"
+                    onChange={(checked) => {
+                      setAiRedactCaptureSecrets(checked);
                     }}
                   />
                 </View>

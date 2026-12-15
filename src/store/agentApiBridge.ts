@@ -1,15 +1,22 @@
 import { Clipboard, signal } from "nsh";
 import {
   AgentApi,
+  CaptureProxy,
   type AgentApiActionResult,
   type AgentApiStatus,
   type ApiHistoryEntry,
+  type CaptureBodyView,
+  type CaptureFlowDetail,
+  type CaptureHeaderEntry,
 } from "miowire-native";
+import { hydrateLocals, updateLocals } from "./localsStore";
 import {
   activeTab,
   addAppFromProcess,
   addCustomAppPath,
+  appMode,
   apps,
+  captureQuicBlockActive,
   connections,
   createFilterRule,
   createPipeGroup,
@@ -34,6 +41,7 @@ import {
   selectedRuleId,
   setGlobalCountdown,
   setItemCountdown,
+  switchAppMode,
   systemLiveDownBps,
   systemLiveUpBps,
   updateAppRule,
@@ -41,6 +49,20 @@ import {
   updatePipeGroup,
   updatePreferences,
 } from "./miowireStore";
+import {
+  captureConfig,
+  captureStatus,
+  clearCaptureFlowsAction,
+  deleteCaptureFlowAction,
+  refreshCaptureFlowsNow,
+  refreshCaptureStatusSync,
+  selectCaptureFlowAction,
+  selectedFlowId,
+  startCaptureProxyAction,
+  stopCaptureProxyAction,
+  updateCaptureConfigAction,
+  type CaptureClientConfig,
+} from "./captureStore";
 import {
   buildExpressionFromVisual,
   cloneDirectionalPipe,
@@ -83,7 +105,13 @@ class CapabilityError extends Error {
 
 export const agentApiStatus = signal<AgentApiStatus>(AgentApi.getStatus());
 export const agentApiHistory = signal<ApiHistoryEntry[]>(AgentApi.getHistory());
+export const aiRedactCaptureSecrets = signal<boolean>(true);
 let lastHistorySeq = agentApiStatus().historySeq;
+
+export function setAiRedactCaptureSecrets(enabled: boolean): void {
+  aiRedactCaptureSecrets.set(enabled);
+  updateLocals({ aiRedactCaptureSecrets: enabled }, { immediate: true });
+}
 
 function syncStatus(st: AgentApiStatus): void {
   agentApiStatus.set(st);
@@ -248,6 +276,250 @@ function asOptNum(args: JsonObj, ...keys: string[]): number | undefined {
 
 function hasAnyKey(args: JsonObj, keys: string[]): boolean {
   return keys.some((k) => Object.prototype.hasOwnProperty.call(args, k));
+}
+
+function asOptStringArray(args: JsonObj, ...keys: string[]): string[] | undefined {
+  for (const k of keys) {
+    const v = args[k];
+    if (Array.isArray(v)) {
+      return v.filter((x): x is string => typeof x === "string").map((s) => s.trim()).filter(Boolean);
+    }
+  }
+  return undefined;
+}
+
+const EXACT_SENSITIVE_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+  "x-csrf-token",
+  "x-xsrf-token",
+]);
+
+function isSensitiveHeaderName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (EXACT_SENSITIVE_HEADERS.has(lower)) return true;
+  return (
+    lower.includes("api-key") ||
+    lower.includes("apikey") ||
+    lower.includes("token") ||
+    lower.includes("secret") ||
+    lower.includes("password") ||
+    lower.includes("passwd")
+  );
+}
+
+function maskHeaderValue(name: string, value: string): string {
+  const lower = name.trim().toLowerCase();
+  if (lower.includes("authorization")) {
+    const trimmed = value.trim();
+    const spaceIdx = trimmed.indexOf(" ");
+    if (spaceIdx > 0 && spaceIdx < 16) {
+      const scheme = trimmed.slice(0, spaceIdx);
+      return `${scheme} [REDACTED]`;
+    }
+  }
+  return "[REDACTED]";
+}
+
+function isSensitiveQueryParam(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  return (
+    lower === "auth" ||
+    lower === "sig" ||
+    lower === "signature" ||
+    lower.includes("token") ||
+    lower.includes("api_key") ||
+    lower.includes("apikey") ||
+    lower.includes("secret") ||
+    lower.includes("password") ||
+    lower.includes("passwd")
+  );
+}
+
+function redactHeadersList(headers: CaptureHeaderEntry[], redact: boolean): CaptureHeaderEntry[] {
+  if (!redact) return headers;
+  return headers.map((h) =>
+    isSensitiveHeaderName(h.name) ? { name: h.name, value: maskHeaderValue(h.name, h.value) } : h,
+  );
+}
+
+function redactCookiesList(cookies: CaptureHeaderEntry[], redact: boolean): CaptureHeaderEntry[] {
+  if (!redact) return cookies;
+  return cookies.map((c) => ({ name: c.name, value: "[REDACTED]" }));
+}
+
+function redactQueryList(params: CaptureHeaderEntry[], redact: boolean): CaptureHeaderEntry[] {
+  if (!redact) return params;
+  return params.map((p) =>
+    isSensitiveQueryParam(p.name) ? { name: p.name, value: "[REDACTED]" } : p,
+  );
+}
+
+function redactUrlQueryParams(raw: string): string {
+  const qIdx = raw.indexOf("?");
+  if (qIdx < 0) return raw;
+  const hashIdx = raw.indexOf("#", qIdx);
+  const base = raw.slice(0, qIdx + 1);
+  const query = hashIdx >= 0 ? raw.slice(qIdx + 1, hashIdx) : raw.slice(qIdx + 1);
+  const fragment = hashIdx >= 0 ? raw.slice(hashIdx) : "";
+  const redactedQuery = query
+    .split("&")
+    .map((part) => {
+      const eq = part.indexOf("=");
+      if (eq <= 0) return part;
+      const rawKey = part.slice(0, eq);
+      let decodedKey = rawKey;
+      try {
+        decodedKey = decodeURIComponent(rawKey);
+      } catch {
+        // Keep raw key if malformed percent encoding
+      }
+      if (isSensitiveQueryParam(decodedKey)) {
+        return `${rawKey}=[REDACTED]`;
+      }
+      return part;
+    })
+    .join("&");
+  return `${base}${redactedQuery}${fragment}`;
+}
+
+function formatBodyForAi(b: CaptureBodyView, maxChars: number) {
+  let aiTruncated = false;
+  const clampText = (s: string) => {
+    if (s.length <= maxChars) return s;
+    aiTruncated = true;
+    return `${s.slice(0, maxChars)}\n…[truncated at ${maxChars} chars]`;
+  };
+  const text = clampText(b.text ?? "");
+  const prettyJson =
+    typeof b.prettyJson === "string" && b.prettyJson.length > 0 ? clampText(b.prettyJson) : null;
+  const hexPreview =
+    b.isBinary && b.hexPreview
+      ? b.hexPreview.length > 2048
+        ? `${b.hexPreview.slice(0, 2048)}…`
+        : b.hexPreview
+      : "";
+  return {
+    sizeBytes: b.sizeBytes,
+    truncated: b.truncated || aiTruncated,
+    aiTruncated,
+    isBinary: b.isBinary,
+    contentEncoding: b.contentEncoding,
+    contentType: b.contentType,
+    text,
+    prettyJson,
+    hexPreview,
+    hasImagePreview: Boolean(b.imageDataUri),
+    imageWidth: b.imageWidth ?? null,
+    imageHeight: b.imageHeight ?? null,
+  };
+}
+
+function redactCurlCommand(curl: string, detail: CaptureFlowDetail | null): string {
+  let out = curl;
+  if (detail) {
+    const redactedUrl = redactUrlQueryParams(detail.summary.url);
+    if (redactedUrl !== detail.summary.url) {
+      out = out.split(detail.summary.url).join(redactedUrl);
+    }
+    for (const h of detail.requestHeaders) {
+      if (!isSensitiveHeaderName(h.name)) continue;
+      const val = h.value.trim();
+      if (val.length < 4) continue;
+      const masked = maskHeaderValue(h.name, val);
+      out = out.split(val).join(masked);
+      const sqEscaped = val.replace(/'/g, "'\\''");
+      if (sqEscaped !== val) {
+        out = out.split(sqEscaped).join(masked);
+      }
+    }
+  }
+  const redactHeaderMatch = (full: string, prefix: string, name: string, value: string, suffix: string) => {
+    if (!isSensitiveHeaderName(name)) return full;
+    return `${prefix}${name}: ${maskHeaderValue(name, value)}${suffix}`;
+  };
+  out = out.replace(
+    /((?:^|\s)(?:-H|--header)\s+')([^':\r\n]+)\s*:\s*([^']*)(')/gi,
+    redactHeaderMatch,
+  );
+  out = out.replace(
+    /((?:^|\s)(?:-H|--header)\s+")([^":\r\n]+)\s*:\s*([^"]*)(")/gi,
+    redactHeaderMatch,
+  );
+  return out;
+}
+
+function parseHeadersInput(raw: unknown): CaptureHeaderEntry[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const out: CaptureHeaderEntry[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const obj = item as JsonObj;
+        const name = typeof obj.name === "string" ? obj.name.trim() : "";
+        const value = typeof obj.value === "string" ? obj.value : String(obj.value ?? "");
+        if (name) out.push({ name, value });
+      }
+    }
+    return out;
+  }
+  if (typeof raw === "object") {
+    for (const [k, v] of Object.entries(raw as JsonObj)) {
+      const name = k.trim();
+      if (!name || v === undefined || v === null) continue;
+      out.push({ name, value: typeof v === "string" ? v : String(v) });
+    }
+    return out;
+  }
+  throw new CapabilityError(400, "validation_error", "`headers` 必须是对象或 `{ name, value }[]` 数组");
+}
+
+function sanitizeCaptureConfigForAi(cfg: CaptureClientConfig) {
+  return {
+    port: cfg.port,
+    systemProxy: cfg.systemProxy,
+    decryptHttps: cfg.decryptHttps,
+    stripAltSvc: cfg.stripAltSvc,
+    blockQuicUdp443: cfg.blockQuicUdp443,
+    upstreamMode: cfg.upstreamMode,
+    upstreamHost: cfg.upstreamHost,
+    upstreamPort: cfg.upstreamPort,
+    upstreamUsername: cfg.upstreamUsername,
+    hasUpstreamPassword: Boolean(cfg.upstreamPassword),
+    upstreamBypass: cfg.upstreamBypass,
+    bypassHosts: cfg.bypassHosts,
+    maxFlows: cfg.maxFlows,
+  };
+}
+
+function buildCaptureConfigPatch(args: JsonObj): Partial<CaptureClientConfig> {
+  const patch: Partial<CaptureClientConfig> = {};
+  const port = asOptNum(args, "port");
+  if (port !== undefined) patch.port = Math.max(1024, Math.min(65535, Math.round(port)));
+  const sysProxy = asOptBool(args, "system_proxy", "systemProxy");
+  if (sysProxy !== undefined) patch.systemProxy = sysProxy;
+  const decrypt = asOptBool(args, "decrypt_https", "decryptHttps");
+  if (decrypt !== undefined) patch.decryptHttps = decrypt;
+  const stripAltSvc = asOptBool(args, "strip_alt_svc", "stripAltSvc");
+  if (stripAltSvc !== undefined) patch.stripAltSvc = stripAltSvc;
+  const blockQuic = asOptBool(args, "block_quic_udp443", "blockQuicUdp443");
+  if (blockQuic !== undefined) patch.blockQuicUdp443 = blockQuic;
+  const upMode = asOptString(args, "upstream_mode", "upstreamMode");
+  if (upMode !== undefined) {
+    if (upMode !== "direct" && upMode !== "http" && upMode !== "socks5") {
+      throw new CapabilityError(400, "validation_error", "`upstream_mode` 仅支持 direct | http | socks5");
+    }
+    patch.upstreamMode = upMode;
+  }
+  const upHost = asOptString(args, "upstream_host", "upstreamHost");
+  if (upHost !== undefined) patch.upstreamHost = upHost.trim() || "127.0.0.1";
+  const upPort = asOptNum(args, "upstream_port", "upstreamPort");
+  if (upPort !== undefined) patch.upstreamPort = Math.max(1, Math.min(65535, Math.round(upPort)));
+  const bypassHosts = asOptStringArray(args, "bypass_hosts", "bypassHosts");
+  if (bypassHosts !== undefined) patch.bypassHosts = bypassHosts;
+  return patch;
 }
 
 const INLINE_PIPE_KEYS = [
@@ -1188,8 +1460,308 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
       };
     }
 
+    case "get_capture_status": {
+      refreshCaptureStatusSync();
+      const status = captureStatus();
+      const detectUpstreams = asOptBool(args, "detect_upstreams", "detectUpstreams") ?? false;
+      const detectedUpstreams = detectUpstreams
+        ? await CaptureProxy.detectUpstreamProxies()
+        : undefined;
+      return {
+        status,
+        config: sanitizeCaptureConfigForAi(captureConfig()),
+        quic_block_active: captureQuicBlockActive(),
+        credentials_redacted: aiRedactCaptureSecrets(),
+        ...(detectedUpstreams !== undefined ? { detected_upstreams: detectedUpstreams } : {}),
+      };
+    }
+
+    case "set_capture_state": {
+      const running = asOptBool(args, "running");
+      const recording = asOptBool(args, "recording");
+      const switchUi = asOptBool(args, "switch_ui", "switchUi") ?? false;
+      const prevCfg = captureConfig();
+      const patch = buildCaptureConfigPatch(args);
+      const hasPatch = Object.keys(patch).length > 0;
+
+      if (running === true) {
+        await startCaptureProxyAction(hasPatch ? patch : undefined);
+      } else if (running === false) {
+        if (hasPatch) updateCaptureConfigAction(patch);
+        stopCaptureProxyAction();
+      } else if (hasPatch) {
+        const needsRestart =
+          captureStatus().running &&
+          ((patch.port !== undefined && patch.port !== prevCfg.port) ||
+            (patch.systemProxy !== undefined && patch.systemProxy !== prevCfg.systemProxy) ||
+            (patch.upstreamMode !== undefined && patch.upstreamMode !== prevCfg.upstreamMode) ||
+            (patch.upstreamHost !== undefined && patch.upstreamHost !== prevCfg.upstreamHost) ||
+            (patch.upstreamPort !== undefined && patch.upstreamPort !== prevCfg.upstreamPort));
+        if (needsRestart) {
+          await startCaptureProxyAction(patch);
+        } else {
+          updateCaptureConfigAction(patch);
+        }
+      }
+
+      if (recording !== undefined) {
+        const st = CaptureProxy.setRecording(recording);
+        captureStatus.set(st);
+      }
+      if (switchUi) {
+        switchAppMode("capture");
+      }
+
+      refreshCaptureStatusSync();
+      const finalStatus = captureStatus();
+      const finalCfg = captureConfig();
+      const caWarning =
+        finalStatus.running && finalStatus.decryptHttps && !finalStatus.caTrusted
+          ? "当前尚未安装信任 MioWire Root CA，HTTPS 请求解密可能触发证书错误；请在 MioWire 抓包界面点击证书图标手动安装 Root CA。"
+          : null;
+      return {
+        status: finalStatus,
+        config: sanitizeCaptureConfigForAi(finalCfg),
+        quic_block_active: captureQuicBlockActive(),
+        credentials_redacted: aiRedactCaptureSecrets(),
+        ...(caWarning ? { ca_warning: caWarning } : {}),
+      };
+    }
+
+    case "list_capture_flows": {
+      const search = asOptString(args, "search") ?? "";
+      const searchBody = asOptBool(args, "search_body", "searchBody") ?? false;
+      const category = asOptString(args, "category") ?? "all";
+      const host = asOptString(args, "host") ?? "";
+      const process = asOptString(args, "process") ?? "";
+      const methodFilter = asOptString(args, "method")?.trim().toUpperCase();
+      const statusMin = asOptNum(args, "status_min", "statusMin");
+      const statusMax = asOptNum(args, "status_max", "statusMax");
+      const onlyErrors = asOptBool(args, "only_errors", "onlyErrors") ?? false;
+      const limit = Math.max(1, Math.min(100, Math.round(asOptNum(args, "limit") ?? 50)));
+
+      const listRes = CaptureProxy.listFlows(
+        JSON.stringify({
+          search,
+          searchBody,
+          category,
+          host,
+          process,
+          limit: 500,
+        }),
+      );
+
+      let filtered = listRes.flows;
+      if (methodFilter) {
+        filtered = filtered.filter((f) => f.method.toUpperCase() === methodFilter);
+      }
+      if (statusMin !== undefined) {
+        filtered = filtered.filter((f) => f.status >= statusMin);
+      }
+      if (statusMax !== undefined) {
+        filtered = filtered.filter((f) => f.status <= statusMax);
+      }
+      if (onlyErrors) {
+        filtered = filtered.filter((f) => f.status >= 400 || f.state === "error" || Boolean(f.error));
+      }
+
+      const redact = aiRedactCaptureSecrets();
+      const returned = filtered.slice(0, limit).map((f) =>
+        redact
+          ? { ...f, url: redactUrlQueryParams(f.url), path: redactUrlQueryParams(f.path) }
+          : f,
+      );
+      return {
+        redacted: redact,
+        revision: listRes.revision,
+        total_count: listRes.totalCount,
+        matched_count: filtered.length,
+        returned_count: returned.length,
+        flows: returned,
+        domains: listRes.domains.slice(0, 20),
+        processes: listRes.processes.slice(0, 20),
+      };
+    }
+
+    case "get_capture_flow_detail": {
+      const rawId = asOptNum(args, "flow_id", "flowId");
+      if (rawId === undefined || rawId < 0) {
+        throw new CapabilityError(400, "validation_error", "请提供有效抓包记录 ID `flow_id`");
+      }
+      const flowId = Math.round(rawId);
+      const detail = CaptureProxy.getFlowDetail(flowId);
+      if (!detail) {
+        throw new CapabilityError(404, "resource_not_found", `未找到抓包记录 #${flowId}`);
+      }
+
+      const selectInUi = asOptBool(args, "select_in_ui", "selectInUi") ?? false;
+      if (selectInUi) {
+        switchAppMode("capture");
+        selectCaptureFlowAction(flowId);
+      }
+
+      const maxBodyChars = Math.max(
+        1024,
+        Math.min(65536, Math.round(asOptNum(args, "max_body_chars", "maxBodyChars") ?? 16384)),
+      );
+      const includeFrames = asOptBool(args, "include_frames", "includeFrames") ?? true;
+      const redact = aiRedactCaptureSecrets();
+      const summary = redact
+        ? {
+            ...detail.summary,
+            url: redactUrlQueryParams(detail.summary.url),
+            path: redactUrlQueryParams(detail.summary.path),
+          }
+        : detail.summary;
+
+      return {
+        redacted: redact,
+        summary,
+        requestHeaders: redactHeadersList(detail.requestHeaders, redact),
+        responseHeaders: redactHeadersList(detail.responseHeaders, redact),
+        queryParams: redactQueryList(detail.queryParams, redact),
+        requestCookies: redactCookiesList(detail.requestCookies, redact),
+        responseCookies: redactCookiesList(detail.responseCookies, redact),
+        requestBody: formatBodyForAi(detail.requestBody, maxBodyChars),
+        responseBody: formatBodyForAi(detail.responseBody, maxBodyChars),
+        wsFrames: includeFrames ? detail.wsFrames.slice(0, 100) : [],
+        sseEvents: includeFrames ? detail.sseEvents.slice(0, 100) : [],
+        timing: detail.timing,
+      };
+    }
+
+    case "clear_capture_flows": {
+      const rawId = asOptNum(args, "flow_id", "flowId");
+      const clearAll = asOptBool(args, "all") ?? false;
+      if (rawId !== undefined) {
+        const flowId = Math.round(rawId);
+        if (flowId < 0 || !CaptureProxy.getFlowDetail(flowId)) {
+          throw new CapabilityError(404, "resource_not_found", `未找到抓包记录 #${flowId}`);
+        }
+        deleteCaptureFlowAction(flowId);
+        return {
+          ok: true,
+          deleted_flow_id: flowId,
+          cleared_all: false,
+          remaining_flows: captureStatus().flowCount,
+        };
+      }
+      if (clearAll) {
+        const before = captureStatus().flowCount;
+        clearCaptureFlowsAction();
+        return {
+          ok: true,
+          deleted_count: before,
+          cleared_all: true,
+          remaining_flows: captureStatus().flowCount,
+        };
+      }
+      throw new CapabilityError(400, "validation_error", "请传入 `flow_id`（删除单条）或 `all: true`（清空全部）");
+    }
+
+    case "replay_capture_flow": {
+      const rawId = asOptNum(args, "flow_id", "flowId");
+      const methodOverride = asOptString(args, "method")?.trim().toUpperCase();
+      const urlOverride = asOptString(args, "url")?.trim();
+      const headersOverride = parseHeadersInput(args.headers);
+      const bodyOverride = asOptString(args, "body");
+
+      let replayRes;
+      if (rawId !== undefined) {
+        const flowId = Math.round(rawId);
+        const orig = flowId >= 0 ? CaptureProxy.getFlowDetail(flowId) : null;
+        if (!orig) {
+          throw new CapabilityError(404, "resource_not_found", `未找到抓包记录 #${flowId}`);
+        }
+        const hasOverrides =
+          methodOverride !== undefined ||
+          urlOverride !== undefined ||
+          headersOverride !== undefined ||
+          bodyOverride !== undefined;
+        if (!hasOverrides) {
+          replayRes = await CaptureProxy.repeatFlow(flowId);
+        } else {
+          const skipNames = new Set([
+            "host",
+            "content-length",
+            "content-encoding",
+            "proxy-connection",
+            "connection",
+            "keep-alive",
+          ]);
+          const mergedHeaders: CaptureHeaderEntry[] = orig.requestHeaders.filter(
+            (h) => !skipNames.has(h.name.toLowerCase()) && !h.name.startsWith(":"),
+          );
+          if (headersOverride) {
+            for (const ov of headersOverride) {
+              const lower = ov.name.toLowerCase();
+              const idx = mergedHeaders.findIndex((x) => x.name.toLowerCase() === lower);
+              if (idx >= 0) {
+                mergedHeaders[idx] = { name: ov.name, value: ov.value };
+              } else {
+                mergedHeaders.push({ name: ov.name, value: ov.value });
+              }
+            }
+          }
+          replayRes = await CaptureProxy.replayRequest(
+            JSON.stringify({
+              method: methodOverride || orig.summary.method.toUpperCase() || "GET",
+              url: urlOverride || orig.summary.url,
+              headers: mergedHeaders,
+              body: bodyOverride !== undefined ? bodyOverride : orig.requestBody.text ?? "",
+            }),
+          );
+        }
+      } else {
+        if (!urlOverride || (!urlOverride.startsWith("http://") && !urlOverride.startsWith("https://"))) {
+          throw new CapabilityError(400, "validation_error", "无 `flow_id` 时请提供完整的 `http://` 或 `https://` `url`");
+        }
+        replayRes = await CaptureProxy.replayRequest(
+          JSON.stringify({
+            method: methodOverride || "GET",
+            url: urlOverride,
+            headers: headersOverride ?? [],
+            body: bodyOverride ?? "",
+          }),
+        );
+      }
+
+      refreshCaptureFlowsNow(true);
+      const newSummary =
+        replayRes.flowId !== null && replayRes.flowId !== undefined
+          ? (CaptureProxy.getFlowDetail(replayRes.flowId)?.summary ?? null)
+          : null;
+      return {
+        ok: replayRes.ok,
+        message: replayRes.message,
+        new_flow_id: replayRes.flowId ?? null,
+        summary: newSummary,
+      };
+    }
+
+    case "export_capture_curl": {
+      const rawId = asOptNum(args, "flow_id", "flowId");
+      if (rawId === undefined || rawId < 0) {
+        throw new CapabilityError(400, "validation_error", "请提供有效抓包记录 ID `flow_id`");
+      }
+      const flowId = Math.round(rawId);
+      const rawCurl = CaptureProxy.exportCurl(flowId);
+      if (!rawCurl) {
+        throw new CapabilityError(404, "resource_not_found", `未找到抓包记录 #${flowId}`);
+      }
+      const redact = aiRedactCaptureSecrets();
+      const curl = redact
+        ? redactCurlCommand(rawCurl, CaptureProxy.getFlowDetail(flowId) ?? null)
+        : rawCurl;
+      return {
+        flow_id: flowId,
+        redacted: redact,
+        curl,
+      };
+    }
+
     default:
-      throw new Error(`未知工具 "${tool}"；请先调用 GET /api/v1 查看全部支持的工具`);
+      throw new Error(`未知能力 "${tool}"；请先调用 GET /api/ai/capabilities 查看全部支持的能力`);
   }
 }
 
@@ -1203,10 +1775,14 @@ function buildScopeSnapshot() {
   const pipeList = pipes();
   const appList = apps();
   const ruleList = [...rules()].sort((a, b) => a.priority - b.priority);
+  refreshCaptureStatusSync();
+  const capSt = captureStatus();
+  const capCfg = captureConfig();
   return {
     instance_id: st.instanceId,
     base_url: st.baseUrl,
     port_range: st.portRange,
+    app_mode: appMode(),
     active_tab: activeTab(),
     engine_running: engineRunning(),
     global_bypass: globalBypass(),
@@ -1216,6 +1792,24 @@ function buildScopeSnapshot() {
       apps: appList.length,
       rules: ruleList.length,
       connections: connections().length,
+      capture_flows: capSt.flowCount,
+    },
+    capture: {
+      running: capSt.running,
+      recording: capSt.recording,
+      port: capSt.port,
+      system_proxy_active: capSt.systemProxyActive,
+      decrypt_https: capSt.decryptHttps,
+      strip_alt_svc: capSt.stripAltSvc,
+      block_quic_udp443: capCfg.blockQuicUdp443,
+      quic_block_active: captureQuicBlockActive(),
+      ca_trusted: capSt.caTrusted,
+      upstream_mode: capSt.upstreamMode,
+      upstream_addr:
+        capSt.upstreamMode !== "direct" ? `${capSt.upstreamHost}:${capSt.upstreamPort}` : null,
+      flow_count: capSt.flowCount,
+      selected_flow_id: selectedFlowId(),
+      credentials_redacted: aiRedactCaptureSecrets(),
     },
     pipes: pipeList.map((p) => ({
       id: p.id,
@@ -1480,6 +2074,95 @@ function preflightCapability(tool: string, args: JsonObj) {
       break;
     }
 
+    case "get_capture_status":
+    case "list_capture_flows":
+      break;
+
+    case "set_capture_state": {
+      mutating = true;
+      const patch = buildCaptureConfigPatch(args);
+      const running = asOptBool(args, "running");
+      const recording = asOptBool(args, "recording");
+      const curStatus = captureStatus();
+      const curCfg = captureConfig();
+      const willRun = running !== undefined ? running : curStatus.running;
+      const willDecrypt = patch.decryptHttps !== undefined ? patch.decryptHttps : curCfg.decryptHttps;
+      if (willRun && willDecrypt && !curStatus.caTrusted) {
+        warnings.push(
+          "当前尚未安装信任 MioWire Root CA，HTTPS 请求可能触发客户端证书错误；请提示用户在抓包页点击证书按钮安装 Root CA（API 不会静默安装证书）",
+        );
+      }
+      if (running === true) wouldChange.push("启动网络抓包代理");
+      if (running === false) wouldChange.push("停止网络抓包代理并恢复系统代理");
+      if (recording === false) wouldChange.push("暂停抓包录制");
+      if (recording === true) wouldChange.push("恢复抓包录制");
+      if (Object.keys(patch).length > 0) wouldChange.push("更新抓包代理配置");
+      if (wouldChange.length === 0) wouldChange.push("更新抓包状态");
+      break;
+    }
+
+    case "get_capture_flow_detail": {
+      const rawId = asOptNum(args, "flow_id", "flowId");
+      if (rawId === undefined || rawId < 0) {
+        throw new CapabilityError(400, "validation_error", "请提供有效抓包记录 ID `flow_id`");
+      }
+      const flowId = Math.round(rawId);
+      if (!CaptureProxy.getFlowDetail(flowId)) {
+        throw new CapabilityError(404, "resource_not_found", `未找到抓包记录 #${flowId}`);
+      }
+      break;
+    }
+
+    case "clear_capture_flows": {
+      mutating = true;
+      const rawId = asOptNum(args, "flow_id", "flowId");
+      const clearAll = asOptBool(args, "all") ?? false;
+      if (rawId !== undefined) {
+        const flowId = Math.round(rawId);
+        if (flowId < 0 || !CaptureProxy.getFlowDetail(flowId)) {
+          throw new CapabilityError(404, "resource_not_found", `未找到抓包记录 #${flowId}`);
+        }
+        wouldChange.push(`删除抓包记录 #${flowId}`);
+      } else if (clearAll) {
+        dangerous = true;
+        wouldChange.push(`清空全部 ${captureStatus().flowCount} 条抓包记录`);
+      } else {
+        throw new CapabilityError(400, "validation_error", "请传入 `flow_id`（删除单条）或 `all: true`（清空全部）");
+      }
+      break;
+    }
+
+    case "replay_capture_flow": {
+      mutating = true;
+      const rawId = asOptNum(args, "flow_id", "flowId");
+      const urlOverride = asOptString(args, "url")?.trim();
+      parseHeadersInput(args.headers);
+      if (rawId !== undefined) {
+        const flowId = Math.round(rawId);
+        if (flowId < 0 || !CaptureProxy.getFlowDetail(flowId)) {
+          throw new CapabilityError(404, "resource_not_found", `未找到抓包记录 #${flowId}`);
+        }
+        wouldChange.push(`基于抓包记录 #${flowId} 发送重放请求`);
+      } else if (urlOverride && (urlOverride.startsWith("http://") || urlOverride.startsWith("https://"))) {
+        wouldChange.push(`向 ${urlOverride} 发送调试请求`);
+      } else {
+        throw new CapabilityError(400, "validation_error", "请提供有效 `flow_id` 或完整 `http://`/`https://` `url`");
+      }
+      break;
+    }
+
+    case "export_capture_curl": {
+      const rawId = asOptNum(args, "flow_id", "flowId");
+      if (rawId === undefined || rawId < 0) {
+        throw new CapabilityError(400, "validation_error", "请提供有效抓包记录 ID `flow_id`");
+      }
+      const flowId = Math.round(rawId);
+      if (!CaptureProxy.exportCurl(flowId)) {
+        throw new CapabilityError(404, "resource_not_found", `未找到抓包记录 #${flowId}`);
+      }
+      break;
+    }
+
     default:
       throw new CapabilityError(404, "capability_not_found", `未知能力 "${tool}"`);
   }
@@ -1502,6 +2185,12 @@ let bridgeStarted = false;
 export function startAgentApiBridge(): void {
   if (bridgeStarted) return;
   bridgeStarted = true;
+
+  void hydrateLocals().then(({ locals, mutatedKeys }) => {
+    if (!mutatedKeys.has("aiRedactCaptureSecrets")) {
+      aiRedactCaptureSecrets.set(locals.aiRedactCaptureSecrets);
+    }
+  });
 
   // Auto-start loopback HTTP listener on dynamic range 47320-47329 if persisted `enabled: true`
   const initial = AgentApi.getStatus();
