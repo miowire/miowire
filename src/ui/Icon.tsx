@@ -1,4 +1,5 @@
-import { Canvas, Path2D, token, type Tokens } from "nsh";
+import { Canvas, Path2D, createAnimatedValue, effect, reduceMotion, token, type Tokens } from "nsh";
+import type { JSX } from "nsh/jsx-runtime";
 import { useAccentPalette } from "./theme";
 
 export type IconName =
@@ -366,4 +367,422 @@ export function MioWireEmblem(props: { size?: number }) {
       }}
     />
   );
+}
+
+export type AnimatedNavIconKind =
+  | "gauge"
+  | "sliders"
+  | "appWindow"
+  | "filter"
+  | "activity"
+  | "layers"
+  | "settings";
+
+export interface AnimatedNavIconProps {
+  kind: AnimatedNavIconKind;
+  size?: number;
+  tone?: TokenColorKey;
+  color?: string;
+  strokeWidth?: number;
+  class?: string;
+  trigger: () => number;
+}
+
+function setupNavIconCanvas(
+  cx: Parameters<Parameters<typeof Canvas>[0]["draw"]>[0],
+  dim: { width: number; height: number },
+  color: string | undefined,
+  tone: TokenColorKey | undefined,
+  strokeWidth: number,
+  insetRatio = 0.04,
+) {
+  const col = color ?? token(tone ?? "foreground");
+  const scaleFactor = 1 - insetRatio * 2;
+  const s = (Math.min(dim.width, dim.height) / 24) * scaleFactor;
+  cx.translate(dim.width * insetRatio, dim.height * insetRatio);
+  cx.scale(s, s);
+  cx.strokeStyle = col;
+  cx.fillStyle = col;
+  cx.lineWidth = strokeWidth;
+  cx.lineCap = "round";
+  cx.lineJoin = "round";
+}
+
+function AnimatedGaugeIcon(props: Omit<AnimatedNavIconProps, "kind">) {
+  const needleRad = createAnimatedValue(0);
+  let lastTrigger = 0;
+
+  effect(() => {
+    const n = props.trigger();
+    if (n <= 0 || n === lastTrigger) return;
+    lastTrigger = n;
+    if (reduceMotion()) {
+      needleRad.set(0);
+      return;
+    }
+    void needleRad.keyframes(
+      [0, { offset: 0.32, value: -1.55 }, { offset: 0.72, value: 0.48 }, { offset: 0.88, value: -0.14 }, 0],
+      { duration: 520 },
+    );
+  });
+
+  const size = () => props.size ?? 16;
+  const strokeWidth = () => props.strokeWidth ?? 1.8;
+
+  return (
+    <Canvas
+      class={props.class}
+      style={{ width: size(), height: size() }}
+      draw={(cx, dim) => {
+        setupNavIconCanvas(cx, dim, props.color, props.tone, strokeWidth());
+        cx.stroke(new Path2D("M3.34 19a10 10 0 1 1 17.32 0"));
+
+        cx.save();
+        cx.translate(12, 14);
+        cx.rotate(needleRad);
+        cx.beginPath();
+        cx.moveTo(0, 0);
+        cx.lineTo(4, -4);
+        cx.stroke();
+        cx.restore();
+
+        cx.beginPath();
+        cx.arc(12, 14, 1.5, 0, Math.PI * 2);
+        cx.fill();
+      }}
+    />
+  );
+}
+
+function AnimatedSlidersIcon(props: Omit<AnimatedNavIconProps, "kind">) {
+  const phase = createAnimatedValue(0);
+  let lastTrigger = 0;
+
+  effect(() => {
+    const n = props.trigger();
+    if (n <= 0 || n === lastTrigger) return;
+    lastTrigger = n;
+    if (reduceMotion()) {
+      phase.set(0);
+      return;
+    }
+    void phase.keyframes(
+      [0, { offset: 0.38, value: 1 }, { offset: 0.74, value: -0.32 }, 0],
+      { duration: 480 },
+    );
+  });
+
+  const size = () => props.size ?? 16;
+  const strokeWidth = () => props.strokeWidth ?? 1.8;
+
+  return (
+    <Canvas
+      class={props.class}
+      style={{ width: size(), height: size() }}
+      draw={(cx, dim) => {
+        setupNavIconCanvas(cx, dim, props.color, props.tone, strokeWidth());
+        // Full vertical tracks softly attenuated; sliding fader bars travel in counter-phase
+        cx.save();
+        cx.globalAlpha = 0.42;
+        cx.stroke(new Path2D("M4 21V3M12 21V3M20 21V3"));
+        cx.restore();
+
+        cx.save();
+        cx.translate(0, phase.mul(-3.2));
+        cx.stroke(new Path2D("M2 14h4"));
+        cx.restore();
+
+        cx.save();
+        cx.translate(0, phase.mul(3.6));
+        cx.stroke(new Path2D("M10 8h4"));
+        cx.restore();
+
+        cx.save();
+        cx.translate(0, phase.mul(-2.8));
+        cx.stroke(new Path2D("M18 16h4"));
+        cx.restore();
+      }}
+    />
+  );
+}
+
+function AnimatedAppWindowIcon(props: Omit<AnimatedNavIconProps, "kind">) {
+  const lift = createAnimatedValue(0);
+  const dotScale1 = createAnimatedValue(1);
+  const dotScale2 = createAnimatedValue(1);
+  let lastTrigger = 0;
+
+  effect(() => {
+    const n = props.trigger();
+    if (n <= 0 || n === lastTrigger) return;
+    lastTrigger = n;
+    if (reduceMotion()) {
+      lift.set(0);
+      dotScale1.set(1);
+      dotScale2.set(1);
+      return;
+    }
+    void lift.keyframes(
+      [0, { offset: 0.36, value: -1.8 }, { offset: 0.72, value: 0.35 }, 0],
+      { duration: 460 },
+    );
+    void dotScale1.keyframes(
+      [1, { offset: 0.34, value: 1.55 }, { offset: 0.72, value: 0.85 }, 1],
+      { duration: 420 },
+    );
+    void dotScale2.keyframes(
+      [1, { offset: 0.2, value: 1 }, { offset: 0.54, value: 1.55 }, { offset: 0.82, value: 0.85 }, 1],
+      { duration: 480 },
+    );
+  });
+
+  const size = () => props.size ?? 16;
+  const strokeWidth = () => props.strokeWidth ?? 1.8;
+
+  return (
+    <Canvas
+      class={props.class}
+      style={{ width: size(), height: size() }}
+      draw={(cx, dim) => {
+        setupNavIconCanvas(cx, dim, props.color, props.tone, strokeWidth(), 0.06);
+        cx.save();
+        cx.translate(0, lift);
+        cx.beginPath();
+        cx.roundRect(3, 4, 18, 16, 3);
+        cx.stroke();
+        cx.stroke(new Path2D("M3 9h18"));
+
+        cx.save();
+        cx.translate(6.5, 6.5);
+        cx.scale(dotScale1, dotScale1);
+        cx.beginPath();
+        cx.arc(0, 0, 0.85, 0, Math.PI * 2);
+        cx.fill();
+        cx.restore();
+
+        cx.save();
+        cx.translate(9.5, 6.5);
+        cx.scale(dotScale2, dotScale2);
+        cx.beginPath();
+        cx.arc(0, 0, 0.85, 0, Math.PI * 2);
+        cx.fill();
+        cx.restore();
+
+        cx.restore();
+      }}
+    />
+  );
+}
+
+function AnimatedFilterIcon(props: Omit<AnimatedNavIconProps, "kind">) {
+  const tilt = createAnimatedValue(0);
+  const dropY = createAnimatedValue(0);
+  const dropAlpha = createAnimatedValue(0);
+  let lastTrigger = 0;
+
+  effect(() => {
+    const n = props.trigger();
+    if (n <= 0 || n === lastTrigger) return;
+    lastTrigger = n;
+    if (reduceMotion()) {
+      tilt.set(0);
+      dropY.set(0);
+      dropAlpha.set(0);
+      return;
+    }
+    void tilt.keyframes(
+      [0, { offset: 0.26, value: -0.18 }, { offset: 0.56, value: 0.14 }, { offset: 0.82, value: -0.05 }, 0],
+      { duration: 480 },
+    );
+    dropY.set(0);
+    dropAlpha.set(0);
+    void dropY.timing(3.8, { duration: 460 }).then(({ finished }) => {
+      if (finished) dropY.set(0);
+    });
+    void dropAlpha.keyframes(
+      [0, { offset: 0.35, value: 0.95 }, { offset: 0.8, value: 0.75 }, 0],
+      { duration: 460 },
+    );
+  });
+
+  const size = () => props.size ?? 16;
+  const strokeWidth = () => props.strokeWidth ?? 1.8;
+
+  return (
+    <Canvas
+      class={props.class}
+      style={{ width: size(), height: size() }}
+      draw={(cx, dim) => {
+        setupNavIconCanvas(cx, dim, props.color, props.tone, strokeWidth(), 0.06);
+        cx.save();
+        cx.translate(12, 11);
+        cx.rotate(tilt);
+        cx.translate(-12, -11);
+        cx.stroke(new Path2D("M22 3H2l8 9.46V19l4 2v-8.54L22 3z"));
+        cx.restore();
+
+        cx.save();
+        cx.globalAlpha = dropAlpha;
+        cx.translate(0, dropY);
+        cx.beginPath();
+        cx.arc(12, 17.5, 1.15, 0, Math.PI * 2);
+        cx.fill();
+        cx.restore();
+      }}
+    />
+  );
+}
+
+function AnimatedActivityIcon(props: Omit<AnimatedNavIconProps, "kind">) {
+  const dashOffset = createAnimatedValue(0);
+  let lastTrigger = 0;
+
+  effect(() => {
+    const n = props.trigger();
+    if (n <= 0 || n === lastTrigger) return;
+    lastTrigger = n;
+    if (reduceMotion()) {
+      dashOffset.set(0);
+      return;
+    }
+    dashOffset.set(48);
+    void dashOffset.timing(0, { duration: 560 });
+  });
+
+  const size = () => props.size ?? 16;
+  const strokeWidth = () => props.strokeWidth ?? 1.8;
+
+  return (
+    <Canvas
+      class={props.class}
+      style={{ width: size(), height: size() }}
+      draw={(cx, dim) => {
+        setupNavIconCanvas(cx, dim, props.color, props.tone, strokeWidth());
+        const pulse = new Path2D("M22 12h-4l-3 9L9 3l-3 9H2");
+
+        cx.save();
+        cx.globalAlpha = 0.22;
+        cx.stroke(pulse);
+        cx.restore();
+
+        cx.save();
+        cx.setLineDash([48, 48]);
+        cx.lineDashOffset = dashOffset;
+        cx.stroke(pulse);
+        cx.restore();
+      }}
+    />
+  );
+}
+
+function AnimatedLayersIcon(props: Omit<AnimatedNavIconProps, "kind">) {
+  const spread = createAnimatedValue(0);
+  let lastTrigger = 0;
+
+  effect(() => {
+    const n = props.trigger();
+    if (n <= 0 || n === lastTrigger) return;
+    lastTrigger = n;
+    if (reduceMotion()) {
+      spread.set(0);
+      return;
+    }
+    void spread.keyframes([0, { offset: 0.42, value: 1 }, { offset: 0.76, value: -0.18 }, 0], {
+      duration: 460,
+    });
+  });
+
+  const size = () => props.size ?? 16;
+  const strokeWidth = () => props.strokeWidth ?? 1.8;
+
+  return (
+    <Canvas
+      class={props.class}
+      style={{ width: size(), height: size() }}
+      draw={(cx, dim) => {
+        setupNavIconCanvas(cx, dim, props.color, props.tone, strokeWidth(), 0.06);
+
+        cx.save();
+        cx.translate(0, spread.mul(-2.8));
+        cx.stroke(new Path2D("M12 3l9 4.5-9 4.5-9-4.5Z"));
+        cx.restore();
+
+        cx.save();
+        cx.translate(0, spread.mul(-0.35));
+        cx.stroke(new Path2D("M3 12l9 4.5 9-4.5"));
+        cx.restore();
+
+        cx.save();
+        cx.translate(0, spread.mul(2.5));
+        cx.stroke(new Path2D("M3 16.5L12 21l9-4.5"));
+        cx.restore();
+      }}
+    />
+  );
+}
+
+function AnimatedSettingsIcon(props: Omit<AnimatedNavIconProps, "kind">) {
+  const gearRad = createAnimatedValue(0);
+  let lastTrigger = 0;
+
+  effect(() => {
+    const n = props.trigger();
+    if (n <= 0 || n === lastTrigger) return;
+    lastTrigger = n;
+    if (reduceMotion()) {
+      gearRad.set(0);
+      return;
+    }
+    gearRad.set(0);
+    void gearRad.timing(Math.PI / 2, { duration: 460 }).then(({ finished }) => {
+      if (finished) gearRad.set(0);
+    });
+  });
+
+  const size = () => props.size ?? 16;
+  const strokeWidth = () => props.strokeWidth ?? 1.8;
+
+  return (
+    <Canvas
+      class={props.class}
+      style={{ width: size(), height: size() }}
+      draw={(cx, dim) => {
+        setupNavIconCanvas(cx, dim, props.color, props.tone, strokeWidth(), 0.06);
+        cx.save();
+        cx.translate(12, 12);
+        cx.rotate(gearRad);
+        cx.translate(-12, -12);
+
+        cx.beginPath();
+        cx.arc(12, 12, 3, 0, Math.PI * 2);
+        cx.stroke();
+        cx.stroke(
+          new Path2D(
+            "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
+          ),
+        );
+        cx.restore();
+      }}
+    />
+  );
+}
+
+/** Single-shot vector animations (mirroring MioBox nav icons) for all sidebar tabs. */
+export function AnimatedNavIcon(props: AnimatedNavIconProps): JSX.Element {
+  switch (props.kind) {
+    case "gauge":
+      return <AnimatedGaugeIcon {...props} />;
+    case "sliders":
+      return <AnimatedSlidersIcon {...props} />;
+    case "appWindow":
+      return <AnimatedAppWindowIcon {...props} />;
+    case "filter":
+      return <AnimatedFilterIcon {...props} />;
+    case "activity":
+      return <AnimatedActivityIcon {...props} />;
+    case "layers":
+      return <AnimatedLayersIcon {...props} />;
+    case "settings":
+      return <AnimatedSettingsIcon {...props} />;
+  }
 }

@@ -8,9 +8,12 @@ import {
   effect,
   keymap,
   reduceMotion,
+  signal,
+  type Signal,
 } from "nsh";
 import { isAvailable as desktopAvailable, titleBar } from "nsh/desktop";
 import {
+  AnimatedNavIcon,
   Icon,
   MOTION_SPRING,
   MioWireEmblem,
@@ -28,7 +31,7 @@ import {
   playActionAck,
   playGlyphReplace,
   useAccentPalette,
-  type IconName,
+  type AnimatedNavIconKind,
 } from "../ui";
 import { formatCountdown, formatSpeed } from "../store/ruleEngine";
 import {
@@ -94,8 +97,10 @@ interface NavDef {
   id: NavTab;
   labelKey: TranslationKey;
   ariaZh: string;
-  icon: IconName;
+  icon: AnimatedNavIconKind;
 }
+
+type NavTriggerKey = NavTab | "captureFlows" | "captureMode";
 
 const NAV_ITEMS: NavDef[] = [
   { id: "overview", labelKey: "navOverview", ariaZh: "概览", icon: "gauge" },
@@ -115,6 +120,19 @@ export function AppShell() {
     NAV_ITEMS.findIndex((n) => n.id === activeTab()),
   );
   const pillY = createAnimatedValue(initialIdx * NAV_STRIDE);
+  const navIconTriggers = new Map<NavTriggerKey, Signal<number>>([
+    ["overview", signal(0)],
+    ["pipes", signal(0)],
+    ["apps", signal(0)],
+    ["rules", signal(0)],
+    ["connections", signal(0)],
+    ["settings", signal(0)],
+    ["captureFlows", signal(0)],
+    ["captureMode", signal(0)],
+  ]);
+  const bumpNavIcon = (key: NavTriggerKey) => {
+    navIconTriggers.get(key)?.update((n) => n + 1);
+  };
   const toggleGlyphMotion = createMotion();
   const togglePillMotion = createMotion();
 
@@ -130,8 +148,23 @@ export function AppShell() {
       pillY.set(targetY);
     } else if (current !== prevTab) {
       void pillY.spring(targetY, MOTION_SPRING.selection);
+      bumpNavIcon(current);
     }
     prevTab = current;
+  });
+
+  let prevMode: "shaping" | "capture" | null = null;
+  effect(() => {
+    const mode = appMode();
+    if (prevMode !== null && mode !== prevMode) {
+      if (mode === "capture") {
+        bumpNavIcon("captureMode");
+        bumpNavIcon("captureFlows");
+      } else {
+        bumpNavIcon(activeTab());
+      }
+    }
+    prevMode = mode;
   });
 
   let prevEngineState: string | null = null;
@@ -365,7 +398,14 @@ export function AppShell() {
               role="tab"
               accessible
               accessibilityLabel="抓包模式"
-              onPress={() => switchAppMode("capture")}
+              onPress={() => {
+                if (appMode() === "capture" && activeTab() !== "settings") {
+                  bumpNavIcon("captureMode");
+                  bumpNavIcon("captureFlows");
+                } else {
+                  switchAppMode("capture");
+                }
+              }}
               class={`flex-1 h-[28px] px-2 rounded-[8px] flex-row items-center justify-center gap-1.5 transition-all duration-150 ${
                 appMode() === "capture"
                   ? "bg-white/95 dark:bg-white/[0.15] shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
@@ -375,10 +415,11 @@ export function AppShell() {
               {captureStatus().running ? (
                 <View class="w-1.5 h-1.5 rounded-full bg-[#34C759] dark:bg-[#30D158] shrink-0" />
               ) : (
-                <Icon
-                  name="layers"
-                  size={12}
+                <AnimatedNavIcon
+                  kind="layers"
+                  size={12.5}
                   color={appMode() === "capture" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
+                  trigger={() => navIconTriggers.get("captureMode")?.() ?? 0}
                 />
               )}
               <Text
@@ -421,13 +462,24 @@ export function AppShell() {
                     role="tab"
                     accessible
                     accessibilityLabel={item.ariaZh}
-                    onPress={() => navigateTab(item.id)}
+                    onPress={() => {
+                      if (activeTab() === item.id) {
+                        bumpNavIcon(item.id);
+                      } else {
+                        navigateTab(item.id);
+                      }
+                    }}
                     class={`relative h-[35px] px-3 rounded-[9px] flex-row items-center justify-between transition-all duration-150 active:scale-[0.985] motion-reduce:active:scale-100 motion-reduce:transition-none ${
                       selected() ? "" : "hover:bg-black/[0.045] dark:hover:bg-white/[0.065]"
                     }`}
                   >
                     <View class="flex-row items-center gap-2.5 min-w-0">
-                      <Icon name={item.icon} size={16} color={iconColor()} />
+                      <AnimatedNavIcon
+                        kind={item.icon}
+                        size={16}
+                        color={iconColor()}
+                        trigger={() => navIconTriggers.get(item.id)?.() ?? 0}
+                      />
                       <Text
                         class={`text-[13px] truncate ${
                           selected()
@@ -464,6 +516,7 @@ export function AppShell() {
                   captureCategory.set("all");
                   captureHostFilter.set("");
                   captureProcessFilter.set("");
+                  bumpNavIcon("captureFlows");
                   if (activeTab() === "settings") {
                     switchAppMode("capture");
                   }
@@ -475,10 +528,11 @@ export function AppShell() {
                 }`}
               >
                 <View class="flex-row items-center gap-2.5 min-w-0">
-                  <Icon
-                    name="activity"
-                    size={15.5}
+                  <AnimatedNavIcon
+                    kind="activity"
+                    size={16}
                     color={activeTab() !== "settings" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
+                    trigger={() => navIconTriggers.get("captureFlows")?.() ?? 0}
                   />
                   <Text
                     class={`text-[12.5px] truncate ${
@@ -779,7 +833,13 @@ export function AppShell() {
             role="tab"
             accessible
             accessibilityLabel="设置"
-            onPress={() => navigateTab("settings")}
+            onPress={() => {
+              if (activeTab() === "settings") {
+                bumpNavIcon("settings");
+              } else {
+                navigateTab("settings");
+              }
+            }}
             class={`mt-1.5 h-[34px] px-3 rounded-[9px] flex-row items-center justify-between shrink-0 transition-all duration-150 active:scale-[0.985] ${
               activeTab() === "settings"
                 ? "bg-black/[0.08] dark:bg-white/[0.13] border border-black/[0.03] dark:border-white/[0.05]"
@@ -787,10 +847,11 @@ export function AppShell() {
             }`}
           >
             <View class="flex-row items-center gap-2.5 min-w-0">
-              <Icon
-                name="settings"
-                size={15.5}
+              <AnimatedNavIcon
+                kind="settings"
+                size={16}
                 color={activeTab() === "settings" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
+                trigger={() => navIconTriggers.get("settings")?.() ?? 0}
               />
               <Text
                 class={`text-[13px] truncate ${
