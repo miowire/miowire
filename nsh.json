@@ -28,6 +28,6 @@
   "updater": {
     "source": "runtime",
     "url": "https://github.com/miowire/miowire/releases/latest/download/latest.json",
-    "publicKey": "+h/VsvFrOWJUBmrlufpJEZzrR6eL7g26UKDkiXxeTY0="
+    "publicKey": "q/RjspAR8PaTmJwVXSv2ezdf1f1GRIg9VQc6EZNugZM="
   }
 }
