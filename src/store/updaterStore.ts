@@ -28,10 +28,10 @@ export interface UpdateDownloadProgress {
 }
 
 const OFFICIAL_MANIFEST_URL =
-  "https://github.com/821869798/miowire/releases/latest/download/latest.json";
+  "https://github.com/miowire/miowire/releases/latest/download/latest.json";
 const GHPROXY_COM_PREFIX = "https://gh-proxy.com/";
 const GHPROXY_ORG_PREFIX = "https://gh-proxy.org/";
-const RELEASES_PAGE_URL = "https://github.com/821869798/miowire/releases";
+const RELEASES_PAGE_URL = "https://github.com/miowire/miowire/releases";
 
 interface ManifestCandidate {
   label: string;
@@ -274,7 +274,7 @@ export async function openManualUpdateUrlAction(): Promise<void> {
   const upd = availableUpdate();
   const ver = upd?.version?.trim();
   const setupOfficial = ver
-    ? `https://github.com/821869798/miowire/releases/download/v${ver}/MioWire-${ver}-windows-x64-setup.exe`
+    ? `https://github.com/miowire/miowire/releases/download/v${ver}/MioWire-${ver}-windows-x64-setup.exe`
     : upd?.url ?? RELEASES_PAGE_URL;
   const prefix =
     (preferences().updateMirror ?? "ghproxy") === "ghproxy"

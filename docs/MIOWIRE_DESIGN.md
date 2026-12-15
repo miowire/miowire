@@ -64,7 +64,7 @@
 | :--- | :--- | :--- | :--- |
 | 产品显示名 | `MioPipe` | `MioWire` | 窗口标题、托盘、安装包、文档 |
 | `nsh.json` -> `id` | `com.miopipe.app` | `com.miowire.app` | NSH 应用标识与存储命名空间 |
-| GitHub 仓库 | `821869798/miopipe` | `821869798/miowire` | 先改 GitHub repo（GitHub 自动保留旧 URL 重定向） |
+| GitHub 仓库 | `821869798/miopipe` | `miowire/miowire` | 迁移至 `miowire` 组织仓库 |
 | Release 命名 | `MioPipe-<ver>-windows-*` | `MioWire-<ver>-windows-*` | Inno Setup 与 Portable ZIP 统一命名 |
 | 计划任务名 | `MioPipe-ElevatedDaemon-<SID>` | `MioWire-ElevatedDaemon-<SID>` | 升级时顺便检测并提示迁移/清理旧计划任务 |
 | 本地配置目录 | `%APPDATA%\MioPipe\` / `%LOCALAPPDATA%\MioPipe\` | `%APPDATA%\MioWire\` / `%LOCALAPPDATA%\MioWire\` | 启动时自动探测旧目录做单向迁移 |

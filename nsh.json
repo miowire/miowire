@@ -27,7 +27,7 @@
   },
   "updater": {
     "source": "runtime",
-    "url": "https://github.com/821869798/miowire/releases/latest/download/latest.json",
+    "url": "https://github.com/miowire/miowire/releases/latest/download/latest.json",
     "publicKey": "+h/VsvFrOWJUBmrlufpJEZzrR6eL7g26UKDkiXxeTY0="
   }
 }
