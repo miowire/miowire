@@ -12,8 +12,11 @@ import {
   UiInput,
   UiSwitch,
   UiToolbarIconButton,
+  UiTooltip,
   isDark,
+  useAccentPalette,
 } from "../ui";
+import { GridCellInput } from "./ApiKvGrid";
 import { t } from "../i18n";
 import {
   activeApiTab,
@@ -52,12 +55,15 @@ import {
   clearAllRuntimeVars,
   closeApiTabsImmediate,
   confirmSaveActiveTabDialog,
+  countFolderRequestsRecursive,
   createApiEnvironment,
+  createApiFolder,
   createNewApiTab,
   deleteApiCookie,
   deleteApiEnvironment,
   deleteRuntimeVar,
   getEnvMap,
+  getFolderBreadcrumbPath,
   getGlobalsMap,
   importIntoApiLab,
   importPostmanEnvironmentIntoStore,
@@ -81,7 +87,7 @@ import {
 } from "../store/apiParsers";
 import { buildResponseLineDiff, envColorHex } from "../store/apiJsonTools";
 import { pushToast } from "../store/miowireStore";
-import type { ApiEnvColor, ApiEnvVarRow } from "../types/api";
+import type { ApiCollectionFolder, ApiEnvColor, ApiEnvVarRow } from "../types/api";
 
 const newEnvNameInput = signal<string>("");
 const importInlineError = signal<string | null>(null);
@@ -807,49 +813,286 @@ export function ApiCodeGenDialog() {
 }
 
 export function ApiSaveRequestDialog() {
-  const folderOptions = () => [
-    { value: "__root__", title: "根目录（未分组）" },
-    ...apiFolders().map((f) => ({ value: f.id, title: f.name })),
-  ];
+  const dark = () => isDark();
+  const accent = () => useAccentPalette();
+  const saveTreeCreating = signal(false);
+  const saveTreeCollapsed = signal<Set<string>>(new Set());
+
+  interface SaveTreeFlatRow {
+    folder: ApiCollectionFolder;
+    depth: number;
+    hasChildren: boolean;
+    expanded: boolean;
+    count: number;
+  }
+
+  const buildSaveTreeRows = (): SaveTreeFlatRow[] => {
+    const folders = apiFolders();
+    const reqs = apiSavedRequests();
+    const folderMap = new Map(folders.map((f) => [f.id, f]));
+    const collapsed = saveTreeCollapsed();
+    const out: SaveTreeFlatRow[] = [];
+
+    const visit = (folder: ApiCollectionFolder, depth: number) => {
+      const children = folders.filter((c) => c.parentId === folder.id);
+      const hasChildren = children.length > 0;
+      const expanded = !collapsed.has(folder.id);
+      out.push({
+        folder,
+        depth,
+        hasChildren,
+        expanded,
+        count: countFolderRequestsRecursive(folder.id, folders, reqs),
+      });
+      if (expanded) {
+        for (const child of children) {
+          visit(child, depth + 1);
+        }
+      }
+    };
+
+    for (const f of folders) {
+      if (!f.parentId || !folderMap.has(f.parentId)) {
+        visit(f, 0);
+      }
+    }
+    return out;
+  };
+
+  const commitInlineNewFolder = () => {
+    const name = apiSaveNewFolderName().trim();
+    if (!name) return;
+    const parentId =
+      apiSaveTargetFolderId() === "__root__" ? null : apiSaveTargetFolderId();
+    const created = createApiFolder(name, parentId);
+    if (parentId && saveTreeCollapsed().has(parentId)) {
+      const next = new Set(saveTreeCollapsed());
+      next.delete(parentId);
+      saveTreeCollapsed.set(next);
+    }
+    apiSaveTargetFolderId.set(created.id);
+    apiSaveNewFolderName.set("");
+    saveTreeCreating.set(false);
+  };
+
+  const goToParentFolder = () => {
+    const curId = apiSaveTargetFolderId();
+    if (curId === "__root__") return;
+    const cur = apiFolders().find((f) => f.id === curId);
+    apiSaveTargetFolderId.set(cur?.parentId ?? "__root__");
+  };
+
+  const renderInlineCreator = (depth: number) => (
+    <View
+      style={{ paddingLeft: 10 + depth * 16 }}
+      class="h-[30px] pr-2 flex-row items-center gap-1.5 bg-[#007AFF]/[0.06] dark:bg-[#0A84FF]/[0.10] border-b border-black/[0.04] dark:border-white/[0.05]"
+    >
+      <Icon name="folder" size={12.5} color={accent().icon} />
+      <GridCellInput
+        value={apiSaveNewFolderName()}
+        placeholder="输入新目录名称…"
+        accessibilityLabel="新建目录名称输入框"
+        onChange={(v) => apiSaveNewFolderName.set(v)}
+      />
+      <UiToolbarIconButton
+        icon="check"
+        tone="accent"
+        accessibilityLabel="确认新建目录"
+        tooltip="确认新建"
+        onPress={commitInlineNewFolder}
+      />
+      <UiToolbarIconButton
+        icon="x"
+        accessibilityLabel="取消新建目录"
+        tooltip="取消"
+        onPress={() => {
+          apiSaveNewFolderName.set("");
+          saveTreeCreating.set(false);
+        }}
+      />
+    </View>
+  );
+
+  const selectedPathText = () => {
+    const target = apiSaveTargetFolderId();
+    if (target === "__root__") return "根目录";
+    return getFolderBreadcrumbPath(target) || "根目录";
+  };
 
   return (
     <UiDialog
       open={apiSaveDialogOpen()}
       onOpenChange={(open) => {
-        if (!open) apiSaveAsNew.set(false);
+        if (!open) {
+          apiSaveAsNew.set(false);
+          saveTreeCreating.set(false);
+          apiSaveNewFolderName.set("");
+        }
         apiSaveDialogOpen.set(open);
       }}
       title={apiSaveAsNew() ? "另存为新接口" : t("apiSaveDialogTitle")}
-      widthClass="w-[440px] max-w-[92%]"
+      widthClass="w-[460px] max-w-[92%]"
     >
       <View class="flex-col gap-3">
         <View class="flex-col gap-1">
-          <Text class="text-[12px] font-medium text-[#5C5C62] dark:text-[#AEAEB2]">接口名称</Text>
+          <View class="flex-row items-center gap-1">
+            <Text class="text-[12px] font-medium text-[#5C5C62] dark:text-[#AEAEB2]">名称</Text>
+            <Text class="text-[12px] font-bold text-[#FF3B30] dark:text-[#FF453A]">*</Text>
+          </View>
           <UiInput
             value={apiSaveDraftName()}
+            accessibilityLabel="保存接口名称"
             placeholder="例如：POST 用户登录"
             onChange={(v) => apiSaveDraftName.set(v)}
           />
         </View>
 
-        <View class="flex-col gap-1">
-          <Text class="text-[12px] font-medium text-[#5C5C62] dark:text-[#AEAEB2]">所属目录</Text>
-          <AppleSelect
-            value={apiSaveTargetFolderId()}
-            items={folderOptions()}
-            onChange={(val) => apiSaveTargetFolderId.set(val)}
-          />
-        </View>
+        <View class="flex-col gap-1.5">
+          <View class="flex-row items-center justify-between gap-2">
+            <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+              <Text class="text-[12px] font-medium text-[#5C5C62] dark:text-[#AEAEB2] shrink-0">
+                保存至
+              </Text>
+              <Text class="text-[11px] font-medium text-[#8E8E93] truncate">
+                · {selectedPathText()}
+              </Text>
+            </View>
+            <View class="flex-row items-center gap-0.5 shrink-0">
+              <UiToolbarIconButton
+                icon="chevronLeft"
+                disabled={apiSaveTargetFolderId() === "__root__"}
+                accessibilityLabel="返回上级目录"
+                tooltip="返回上级目录"
+                onPress={goToParentFolder}
+              />
+              <UiToolbarIconButton
+                icon="plus"
+                active={saveTreeCreating()}
+                accessibilityLabel="在此新建目录"
+                tooltip="在当前选中目录下新建子目录"
+                onPress={() => {
+                  const next = !saveTreeCreating();
+                  saveTreeCreating.set(next);
+                  if (!next) apiSaveNewFolderName.set("");
+                }}
+              />
+            </View>
+          </View>
 
-        <View class="flex-col gap-1">
-          <Text class="text-[12px] font-medium text-[#5C5C62] dark:text-[#AEAEB2]">
-            或新建目录（留空则使用上方目录）
-          </Text>
-          <UiInput
-            value={apiSaveNewFolderName()}
-            placeholder="新目录名称（可选）"
-            onChange={(v) => apiSaveNewFolderName.set(v)}
-          />
+          {/* Reqable-style Interactive Directory Tree Picker */}
+          <View class="h-[220px] rounded-[8px] border border-black/[0.10] dark:border-white/[0.12] bg-black/[0.015] dark:bg-[#1B1B1E] overflow-hidden flex-col">
+            <Scroll class="flex-1 min-h-0" contentClass="flex-col py-1">
+              {/* Root destination */}
+              <View
+                role="button"
+                accessible
+                accessibilityLabel="选择目录 根目录"
+                onPress={() => apiSaveTargetFolderId.set("__root__")}
+                class={`h-[30px] px-2.5 flex-row items-center justify-between gap-2 ${
+                  apiSaveTargetFolderId() === "__root__"
+                    ? "bg-[#007AFF]/14 dark:bg-[#0A84FF]/22"
+                    : "hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                }`}
+              >
+                <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+                  <Icon
+                    name="layers"
+                    size={12.5}
+                    color={
+                      apiSaveTargetFolderId() === "__root__"
+                        ? accent().icon
+                        : dark()
+                          ? "#98989D"
+                          : "#5C5C62"
+                    }
+                  />
+                  <Text
+                    class={`text-[12px] truncate ${
+                      apiSaveTargetFolderId() === "__root__"
+                        ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                        : "text-[#5C5C62] dark:text-[#AEAEB2]"
+                    }`}
+                  >
+                    根目录（顶层未分组）
+                  </Text>
+                </View>
+                {apiSaveTargetFolderId() === "__root__" && (
+                  <Icon name="check" size={12} color={accent().icon} />
+                )}
+              </View>
+
+              {saveTreeCreating() && apiSaveTargetFolderId() === "__root__" && renderInlineCreator(0)}
+
+              {buildSaveTreeRows().map((row) => {
+                const isSel = () => apiSaveTargetFolderId() === row.folder.id;
+                return (
+                  <View class="flex-col">
+                    <View
+                      style={{ paddingLeft: 10 + row.depth * 16 }}
+                      class={`h-[30px] pr-2.5 flex-row items-center justify-between gap-1.5 ${
+                        isSel()
+                          ? "bg-[#007AFF]/14 dark:bg-[#0A84FF]/22"
+                          : "hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                      }`}
+                    >
+                      <View class="flex-row items-center gap-1 min-w-0 flex-1">
+                        {row.hasChildren ? (
+                          <View
+                            role="button"
+                            accessible
+                            accessibilityLabel={`切换保存目录展开 ${row.folder.name}`}
+                            onPress={() => {
+                              const next = new Set(saveTreeCollapsed());
+                              if (next.has(row.folder.id)) next.delete(row.folder.id);
+                              else next.add(row.folder.id);
+                              saveTreeCollapsed.set(next);
+                            }}
+                            class="w-[16px] h-[16px] items-center justify-center rounded-[4px] hover:bg-black/[0.06] dark:hover:bg-white/[0.10] shrink-0"
+                          >
+                            <Icon
+                              name={row.expanded ? "chevronDown" : "chevronRight"}
+                              size={11}
+                              color={dark() ? "#98989D" : "#5C5C62"}
+                            />
+                          </View>
+                        ) : (
+                          <View class="w-[16px] shrink-0" />
+                        )}
+
+                        <View
+                          role="button"
+                          accessible
+                          accessibilityLabel={`选择目录 ${row.folder.name}`}
+                          onPress={() => apiSaveTargetFolderId.set(row.folder.id)}
+                          class="flex-1 min-w-0 flex-row items-center gap-1.5"
+                        >
+                          <Icon name="folder" size={12.5} color={accent().icon} />
+                          <Text
+                            class={`text-[12px] truncate ${
+                              isSel()
+                                ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                                : "text-[#1D1D1F] dark:text-[#E5E5EA]"
+                            }`}
+                          >
+                            {row.folder.name}
+                          </Text>
+                          <Text class="text-[11px] text-[#8E8E93] shrink-0" style={TABULAR_NUMS_STYLE}>
+                            ({row.count})
+                          </Text>
+                        </View>
+                      </View>
+
+                      {isSel() && <Icon name="check" size={12} color={accent().icon} />}
+                    </View>
+
+                    {saveTreeCreating() &&
+                      apiSaveTargetFolderId() === row.folder.id &&
+                      renderInlineCreator(row.depth + 1)}
+                  </View>
+                );
+              })}
+            </Scroll>
+          </View>
         </View>
 
         <View class="flex-row justify-end gap-2 pt-1">
@@ -862,8 +1105,9 @@ export function ApiSaveRequestDialog() {
           <UiButton
             size="sm"
             variant="primary"
-            icon="check"
+            icon="save"
             label="保存"
+            accessibilityLabel="确认保存接口"
             onPress={() => confirmSaveActiveTabDialog()}
           />
         </View>

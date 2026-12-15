@@ -83,6 +83,7 @@ import {
   duplicateApiTab,
   formatActiveJsonBody,
   getEnvMap,
+  getFolderBreadcrumbPath,
   getGlobalsMap,
   getSecretValuesList,
   getSecretVarKeySet,
@@ -339,8 +340,8 @@ export function ApiLabPage() {
     }).length;
     if (dupCount > 1 && tItem.savedId) {
       const saved = apiSavedRequests().find((r) => r.id === tItem.savedId);
-      const fld = saved?.folderId ? apiFolders().find((f) => f.id === saved.folderId) : null;
-      if (fld) return `${base} · ${fld.name}`;
+      const fldPath = saved?.folderId ? getFolderBreadcrumbPath(saved.folderId) : "";
+      if (fldPath) return `${base} · ${fldPath}`;
     }
     return base;
   };
@@ -349,8 +350,7 @@ export function ApiLabPage() {
     const sid = tab().savedId;
     if (!sid) return null;
     const saved = apiSavedRequests().find((r) => r.id === sid);
-    const fld = saved?.folderId ? apiFolders().find((f) => f.id === saved.folderId) : null;
-    return fld?.name ?? null;
+    return saved?.folderId ? getFolderBreadcrumbPath(saved.folderId) || null : null;
   };
 
   const mergedAssertionOutcomes = () => {

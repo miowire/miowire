@@ -20,7 +20,6 @@ import {
   MioWireEmblem,
   TABULAR_NUMS_STYLE,
   UiButton,
-  UiContextMenu,
   UiInput,
   UiMenu,
   UiMenuItem,
@@ -102,7 +101,6 @@ import {
   apiEnvDialogOpen,
   apiEnvDialogSection,
   apiEnvironments,
-  apiFolders,
   apiHistory,
   apiRecordToCapture,
   apiSavedRequests,
@@ -111,19 +109,16 @@ import {
   apiTabs,
   createApiFolder,
   createNewApiTab,
-  deleteApiFolder,
-  deleteSavedApiRequest,
-  duplicateSavedApiRequest,
+  expandAncestorsOfFolder,
   openApiImportDialog,
   openHistoryEntryInTab,
-  openSavedRequestInTab,
   setActiveApiEnv,
   startApiWorkspacePolling,
-  toggleApiFolderExpanded,
   undoLastApiDelete,
   updateApiUiPrefs,
 } from "../store/apiStore";
 import { envColorHex } from "../store/apiJsonTools";
+import { ApiCollectionTree } from "./ApiCollectionTree";
 import { ApiLabPage } from "../pages/ApiLabPage";
 import { AppsPage } from "../pages/AppsPage";
 import { CapturePage } from "../pages/CapturePage";
@@ -133,7 +128,7 @@ import { PipesPage } from "../pages/PipesPage";
 import { RulesPage } from "../pages/RulesPage";
 import { SettingsPage } from "../pages/SettingsPage";
 import { t, type TranslationKey } from "../i18n";
-import type { ApiHttpMethod, ApiSavedRequest } from "../types/api";
+import type { ApiHttpMethod } from "../types/api";
 import type { AppMode, NavTab } from "../types/miowire";
 
 interface NavDef {
@@ -1405,8 +1400,7 @@ export function AppShell() {
                       apiSidebarSection.set("collections");
                       const cur = apiSavedRequests().find((r) => r.id === activeApiTab().savedId);
                       if (cur?.folderId) {
-                        const fld = apiFolders().find((f) => f.id === cur.folderId);
-                        if (fld && !fld.expanded) toggleApiFolderExpanded(fld.id);
+                        expandAncestorsOfFolder(cur.folderId);
                       }
                     }}
                   />
@@ -1432,175 +1426,9 @@ export function AppShell() {
 
               {/* Row 4: Collection Tree or History List */}
               <Scroll class="flex-1 min-h-0" contentClass="flex-col gap-1 pt-0.5 pb-1">
-                {apiSidebarSection() === "collections" ? (() => {
-                  const kw = apiSidebarSearch().trim().toLowerCase();
-                  const filteredReqs = apiSavedRequests().filter(
-                    (r) =>
-                      !kw ||
-                      r.draft.name.toLowerCase().includes(kw) ||
-                      r.draft.url.toLowerCase().includes(kw) ||
-                      r.draft.method.toLowerCase().includes(kw),
-                  );
-                  const activeSavedId = activeApiTab().savedId;
-
-                  const renderSavedRow = (req: ApiSavedRequest, indented: boolean) => {
-                    const isOpen = activeSavedId === req.id && activeTab() !== "settings";
-                    return (
-                      <UiContextMenu
-                        trigger={
-                          <View
-                            class={`group h-[28px] rounded-[7px] flex-row items-center justify-between gap-1 ${
-                              indented ? "pl-5 pr-1.5" : "px-2"
-                            } ${
-                              isOpen
-                                ? "bg-black/[0.08] dark:bg-white/[0.13]"
-                                : "hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
-                            }`}
-                          >
-                            <View
-                              role="button"
-                              accessible
-                              accessibilityLabel={`打开接口 ${req.draft.name}`}
-                              onPress={() => {
-                                openSavedRequestInTab(req.id);
-                                if (activeTab() === "settings") switchAppMode("api");
-                              }}
-                              class="flex-1 min-w-0 flex-row items-center gap-1.5"
-                            >
-                              <Text
-                                class="w-[34px] text-[9.5px] font-bold tracking-tight shrink-0"
-                                style={{ color: methodBadgeColor(req.draft.method, dark()) }}
-                              >
-                                {req.draft.method}
-                              </Text>
-                              <Text
-                                class={`text-[11.5px] truncate flex-1 min-w-0 ${
-                                  isOpen
-                                    ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
-                                    : "text-[#1D1D1F] dark:text-[#E5E5EA]"
-                                }`}
-                              >
-                                {req.draft.name}
-                              </Text>
-                            </View>
-                            <View
-                              role="button"
-                              accessible
-                              accessibilityLabel={`删除接口 ${req.draft.name}`}
-                              onPress={() => deleteSavedApiRequest(req.id)}
-                              class="w-[18px] h-[18px] rounded-[4px] items-center justify-center opacity-0 hover:opacity-100 hover:bg-black/[0.07] dark:hover:bg-white/[0.12] shrink-0"
-                            >
-                              <Icon name="trash" size={10} color={dark() ? "#98989D" : "#5C5C62"} />
-                            </View>
-                          </View>
-                        }
-                      >
-                        <UiMenuItem
-                          label="打开标签"
-                          icon="send"
-                          onSelect={() => {
-                            openSavedRequestInTab(req.id);
-                            if (activeTab() === "settings") switchAppMode("api");
-                          }}
-                        />
-                        <UiMenuItem
-                          label="创建副本"
-                          icon="copy"
-                          onSelect={() => duplicateSavedApiRequest(req.id)}
-                        />
-                        <UiMenuSeparator />
-                        <UiMenuItem
-                          label="删除接口"
-                          icon="trash"
-                          destructive
-                          onSelect={() => deleteSavedApiRequest(req.id)}
-                        />
-                      </UiContextMenu>
-                    );
-                  };
-
-                  const rootReqs = filteredReqs.filter(
-                    (r) => !r.folderId || !apiFolders().some((f) => f.id === r.folderId),
-                  );
-
-                  if (apiFolders().length === 0 && filteredReqs.length === 0) {
-                    return (
-                      <View class="px-2.5 py-2.5 rounded-[9px] bg-black/[0.025] dark:bg-white/[0.035] border border-black/[0.04] dark:border-white/[0.05]">
-                        <Text class="text-[11px] leading-[16px] text-[#5C5C62] dark:text-[#98989D]">
-                          暂无匹配的保存接口，点击右上角 + 或导入 cURL / OpenAPI。
-                        </Text>
-                      </View>
-                    );
-                  }
-
-                  return (
-                    <View class="flex-col gap-0.5">
-                      {apiFolders().map((folder) => {
-                        const childReqs = filteredReqs.filter((r) => r.folderId === folder.id);
-                        if (kw && childReqs.length === 0 && !folder.name.toLowerCase().includes(kw)) {
-                          return null;
-                        }
-                        const expanded = kw ? true : folder.expanded;
-                        return (
-                          <View class="flex-col gap-0.5">
-                            <UiContextMenu
-                              trigger={
-                                <View class="h-[27px] px-1.5 rounded-[7px] flex-row items-center justify-between gap-1 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]">
-                                  <View
-                                    role="button"
-                                    accessible
-                                    accessibilityLabel={`折叠或展开目录 ${folder.name}`}
-                                    onPress={() => toggleApiFolderExpanded(folder.id)}
-                                    class="flex-row items-center gap-1 min-w-0 flex-1"
-                                  >
-                                    <Icon
-                                      name={expanded ? "chevronDown" : "chevronRight"}
-                                      size={11}
-                                      color={dark() ? "#98989D" : "#5C5C62"}
-                                    />
-                                    <Icon name="folder" size={12.5} color={accent().icon} />
-                                    <Text class="text-[11.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
-                                      {folder.name}
-                                    </Text>
-                                  </View>
-                                  <View class="flex-row items-center gap-1 shrink-0">
-                                    <Text class="text-[10px] text-[#8E8E93]" style={TABULAR_NUMS_STYLE}>
-                                      {childReqs.length}
-                                    </Text>
-                                    <View
-                                      role="button"
-                                      accessible
-                                      accessibilityLabel={`删除目录 ${folder.name}`}
-                                      onPress={() => deleteApiFolder(folder.id)}
-                                      class="w-[18px] h-[18px] rounded-[4px] items-center justify-center opacity-0 hover:opacity-100 hover:bg-black/[0.07] dark:hover:bg-white/[0.12]"
-                                    >
-                                      <Icon name="trash" size={10} color={dark() ? "#98989D" : "#5C5C62"} />
-                                    </View>
-                                  </View>
-                                </View>
-                              }
-                            >
-                              <UiMenuItem
-                                label={expanded ? "折叠目录" : "展开目录"}
-                                icon="folder"
-                                onSelect={() => toggleApiFolderExpanded(folder.id)}
-                              />
-                              <UiMenuSeparator />
-                              <UiMenuItem
-                                label="删除目录及子接口"
-                                icon="trash"
-                                destructive
-                                onSelect={() => deleteApiFolder(folder.id)}
-                              />
-                            </UiContextMenu>
-                            {expanded && childReqs.map((r) => renderSavedRow(r, true))}
-                          </View>
-                        );
-                      })}
-                      {rootReqs.map((r) => renderSavedRow(r, false))}
-                    </View>
-                  );
-                })() : (() => {
+                {apiSidebarSection() === "collections" ? (
+                  <ApiCollectionTree />
+                ) : (() => {
                   const kw = apiSidebarSearch().trim().toLowerCase();
                   const items = apiHistory().filter(
                     (h) =>

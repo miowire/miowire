@@ -1146,6 +1146,37 @@ test("API Lab workbench: cURL/OpenAPI import, env variables, quickjs-jit scripts
   await app.press("label:撤销删除");
   await app.waitFor("查询与变量演示");
 
+  // Nested Subfolder creation + Drag-and-drop into subfolder + Reqable Save tree-picker
+  await app.press("label:在 快速体验示例 下新建子目录");
+  await app.waitFor("label:新子目录名称输入框");
+  await app.clear("label:新子目录名称输入框");
+  await app.type("label:新子目录名称输入框", "用户鉴权子目录");
+  await app.press("label:确认新建子目录");
+  await app.waitFor("用户鉴权子目录");
+
+  const dragSrc = app.layout("label:打开接口 查询与变量演示");
+  const dragDst = app.layout("label:折叠或展开目录 用户鉴权子目录");
+  expect(dragSrc).not.toBeNull();
+  expect(dragDst).not.toBeNull();
+  const dragDy = Math.round(dragDst!.y + dragDst!.height / 2 - (dragSrc!.y + dragSrc!.height / 2));
+  await app.drag("label:打开接口 查询与变量演示", { x: 0, y: dragDy });
+  await app.press("label:打开接口 查询与变量演示");
+  await app.waitFor("快速体验示例 / 用户鉴权子目录");
+
+  await app.press("id:api-new-tab-btn");
+  await app.waitFor("请求尚未开始");
+  await app.press("id:api-save-btn");
+  await app.waitFor("保存到接口集合");
+  await app.waitFor("根目录（顶层未分组）");
+  await app.press("label:选择目录 用户鉴权子目录");
+  await app.press("label:在此新建目录");
+  await app.waitFor("label:新建目录名称输入框");
+  await app.type("label:新建目录名称输入框", "子模块");
+  await app.press("label:确认新建目录");
+  await app.waitFor("子模块");
+  await app.press("label:确认保存接口");
+  await app.waitFor("快速体验示例 / 用户鉴权子目录 / 子模块");
+
   await app.press("id:api-import-btn");
   await app.waitFor("导入接口 (cURL / OpenAPI / Postman)");
   await app.press("OpenAPI 3.x");

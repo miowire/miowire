@@ -787,6 +787,15 @@ export function toggleApiFolderExpanded(folderId: string): void {
   schedulePersistApi();
 }
 
+export type ApiTreeDragNode =
+  | { kind: "folder"; id: string }
+  | { kind: "request"; id: string };
+
+export type ApiTreeDropTarget =
+  | { targetKind: "root" }
+  | { targetKind: "folder"; targetId: string; position: "before" | "inside" | "after" }
+  | { targetKind: "request"; targetId: string; position: "before" | "after" };
+
 export function createApiFolder(name: string, parentId: string | null = null): ApiCollectionFolder {
   const folder: ApiCollectionFolder = {
     id: nextApiId("fld"),
@@ -795,8 +804,238 @@ export function createApiFolder(name: string, parentId: string | null = null): A
     expanded: true,
   };
   apiFolders.update((list) => [...list, folder]);
+  if (parentId) {
+    expandAncestorsOfFolder(parentId);
+  }
   schedulePersistApi();
   return folder;
+}
+
+export function isDescendantOrSelfFolder(
+  candidateId: string | null,
+  ancestorId: string,
+  folders = apiFolders(),
+): boolean {
+  if (!candidateId) return false;
+  if (candidateId === ancestorId) return true;
+  const folderMap = new Map(folders.map((f) => [f.id, f]));
+  const seen = new Set<string>();
+  let cur: string | null = candidateId;
+  while (cur && !seen.has(cur)) {
+    if (cur === ancestorId) return true;
+    seen.add(cur);
+    cur = folderMap.get(cur)?.parentId ?? null;
+  }
+  return false;
+}
+
+export function getFolderBreadcrumbPath(
+  folderId: string | null,
+  folders = apiFolders(),
+): string {
+  if (!folderId) return "";
+  const folderMap = new Map(folders.map((f) => [f.id, f]));
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  let cur: string | null = folderId;
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const fld = folderMap.get(cur);
+    if (!fld) break;
+    parts.push(fld.name);
+    cur = fld.parentId;
+  }
+  return parts.reverse().join(" / ");
+}
+
+export function expandAncestorsOfFolder(folderId: string | null): void {
+  if (!folderId) return;
+  const folderMap = new Map(apiFolders().map((f) => [f.id, f]));
+  const toExpand = new Set<string>();
+  const seen = new Set<string>();
+  let cur: string | null = folderId;
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const fld = folderMap.get(cur);
+    if (!fld) break;
+    if (!fld.expanded) toExpand.add(fld.id);
+    cur = fld.parentId;
+  }
+  if (toExpand.size === 0) return;
+  apiFolders.update((list) =>
+    list.map((f) => (toExpand.has(f.id) ? { ...f, expanded: true } : f)),
+  );
+  schedulePersistApi();
+}
+
+export function countFolderRequestsRecursive(
+  folderId: string,
+  folders = apiFolders(),
+  requests = apiSavedRequests(),
+): number {
+  const childMap = new Map<string, string[]>();
+  for (const f of folders) {
+    if (f.parentId) {
+      const arr = childMap.get(f.parentId) ?? [];
+      arr.push(f.id);
+      childMap.set(f.parentId, arr);
+    }
+  }
+  const subIds = new Set<string>();
+  const stack = [folderId];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (subIds.has(id)) continue;
+    subIds.add(id);
+    for (const cid of childMap.get(id) ?? []) stack.push(cid);
+  }
+  let count = 0;
+  for (const r of requests) {
+    if (r.folderId && subIds.has(r.folderId)) count += 1;
+  }
+  return count;
+}
+
+export function renameApiFolder(folderId: string, nextName: string): void {
+  const name = nextName.trim();
+  if (!name) return;
+  apiFolders.update((list) =>
+    list.map((f) => (f.id === folderId ? { ...f, name } : f)),
+  );
+  schedulePersistApi();
+}
+
+export function renameSavedApiRequest(requestId: string, nextName: string): void {
+  const name = nextName.trim();
+  if (!name) return;
+  apiSavedRequests.update((list) =>
+    list.map((r) =>
+      r.id === requestId ? { ...r, updatedAt: Date.now(), draft: { ...r.draft, name } } : r,
+    ),
+  );
+  apiTabs.update((list) =>
+    list.map((t) =>
+      t.savedId === requestId ? { ...t, draft: { ...t.draft, name } } : t,
+    ),
+  );
+  schedulePersistApi();
+}
+
+export function createNewRequestInFolder(
+  folderId: string | null,
+  method: ApiHttpMethod = "GET",
+): ApiSavedRequest {
+  const req: ApiSavedRequest = {
+    id: nextApiId("req"),
+    folderId,
+    updatedAt: Date.now(),
+    draft: createDefaultRequestDraft({
+      name: method === "WS" ? "新建 WebSocket" : "新建接口",
+      method,
+      url: method === "WS" ? "wss://echo.websocket.events" : "",
+    }),
+  };
+  apiSavedRequests.update((list) => [req, ...list]);
+  if (folderId) expandAncestorsOfFolder(folderId);
+  schedulePersistApi();
+  openSavedRequestInTab(req.id);
+  return req;
+}
+
+export function moveApiTreeNode(drag: ApiTreeDragNode, drop: ApiTreeDropTarget): boolean {
+  if (drag.kind === "folder") {
+    const curFolders = apiFolders();
+    const src = curFolders.find((f) => f.id === drag.id);
+    if (!src) return false;
+
+    if (drop.targetKind === "root") {
+      if (src.parentId === null) return false;
+      const without = curFolders.filter((f) => f.id !== src.id);
+      apiFolders.set([...without, { ...src, parentId: null }]);
+      schedulePersistApi();
+      return true;
+    }
+
+    if (drop.targetKind === "folder") {
+      const dst = curFolders.find((f) => f.id === drop.targetId);
+      if (!dst || dst.id === src.id) return false;
+      const nextParentId = drop.position === "inside" ? dst.id : dst.parentId;
+      if (nextParentId && isDescendantOrSelfFolder(nextParentId, src.id, curFolders)) {
+        return false;
+      }
+      const without = curFolders
+        .filter((f) => f.id !== src.id)
+        .map((f) => (drop.position === "inside" && f.id === dst.id ? { ...f, expanded: true } : f));
+      const moved: ApiCollectionFolder = { ...src, parentId: nextParentId };
+      if (drop.position === "inside") {
+        apiFolders.set([...without, moved]);
+      } else {
+        const dstIdx = without.findIndex((f) => f.id === dst.id);
+        const insertIdx = drop.position === "before" ? Math.max(0, dstIdx) : dstIdx + 1;
+        without.splice(insertIdx, 0, moved);
+        apiFolders.set(without);
+      }
+      schedulePersistApi();
+      return true;
+    }
+
+    const dstReq = apiSavedRequests().find((r) => r.id === drop.targetId);
+    if (!dstReq) return false;
+    const nextParentId = dstReq.folderId;
+    if (nextParentId && isDescendantOrSelfFolder(nextParentId, src.id, curFolders)) {
+      return false;
+    }
+    apiFolders.update((list) =>
+      list.map((f) => {
+        if (f.id === src.id) return { ...f, parentId: nextParentId };
+        if (nextParentId && f.id === nextParentId) return { ...f, expanded: true };
+        return f;
+      }),
+    );
+    schedulePersistApi();
+    return true;
+  }
+
+  // drag.kind === "request"
+  const curReqs = apiSavedRequests();
+  const srcReq = curReqs.find((r) => r.id === drag.id);
+  if (!srcReq) return false;
+
+  if (drop.targetKind === "root") {
+    const without = curReqs.filter((r) => r.id !== srcReq.id);
+    apiSavedRequests.set([...without, { ...srcReq, folderId: null, updatedAt: Date.now() }]);
+    schedulePersistApi();
+    return true;
+  }
+
+  if (drop.targetKind === "folder") {
+    const dst = apiFolders().find((f) => f.id === drop.targetId);
+    if (!dst) return false;
+    const nextFolderId = drop.position === "inside" ? dst.id : dst.parentId;
+    const without = curReqs.filter((r) => r.id !== srcReq.id);
+    apiSavedRequests.set([
+      ...without,
+      { ...srcReq, folderId: nextFolderId, updatedAt: Date.now() },
+    ]);
+    if (drop.position === "inside") {
+      apiFolders.update((list) =>
+        list.map((f) => (f.id === dst.id ? { ...f, expanded: true } : f)),
+      );
+    }
+    schedulePersistApi();
+    return true;
+  }
+
+  const dstReq = curReqs.find((r) => r.id === drop.targetId);
+  if (!dstReq || dstReq.id === srcReq.id) return false;
+  const without = curReqs.filter((r) => r.id !== srcReq.id);
+  const dstIdx = without.findIndex((r) => r.id === dstReq.id);
+  const insertIdx = drop.position === "before" ? Math.max(0, dstIdx) : dstIdx + 1;
+  without.splice(insertIdx, 0, { ...srcReq, folderId: dstReq.folderId, updatedAt: Date.now() });
+  apiSavedRequests.set(without);
+  if (dstReq.folderId) expandAncestorsOfFolder(dstReq.folderId);
+  schedulePersistApi();
+  return true;
 }
 
 function pushUndoSnapshot(label: string, folders: ApiCollectionFolder[], requests: ApiSavedRequest[]): void {
@@ -958,7 +1197,7 @@ export function confirmSaveActiveTabDialog(): boolean {
     apiSaveTargetFolderId() === "__root__" ? null : apiSaveTargetFolderId();
   const newFolder = apiSaveNewFolderName().trim();
   if (newFolder) {
-    const created = createApiFolder(newFolder, null);
+    const created = createApiFolder(newFolder, folderId);
     folderId = created.id;
   }
 
@@ -980,6 +1219,9 @@ export function confirmSaveActiveTabDialog(): boolean {
       { id: savedId, folderId, updatedAt: Date.now(), draft: nextDraft },
       ...list,
     ]);
+  }
+  if (folderId) {
+    expandAncestorsOfFolder(folderId);
   }
   mutateTab(tab.tabId, (prev) => ({
     ...prev,
