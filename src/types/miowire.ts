@@ -1,4 +1,4 @@
-export type AppMode = "shaping" | "capture";
+export type AppMode = "shaping" | "capture" | "api";
 export type CaptureSubTab = "flows";
 export type NavTab = "overview" | "pipes" | "apps" | "rules" | "connections" | "settings";
 

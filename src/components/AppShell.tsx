@@ -14,17 +14,21 @@ import {
 import { isAvailable as desktopAvailable, titleBar } from "nsh/desktop";
 import {
   AnimatedNavIcon,
+  AppleSegmented,
   Icon,
   MOTION_SPRING,
   MioWireEmblem,
   TABULAR_NUMS_STYLE,
   UiButton,
+  UiInput,
   UiMenu,
   UiMenuItem,
   UiMenuSeparator,
   UiPageTransition,
   UiStatusDot,
+  UiSwitch,
   UiToastStack,
+  UiToolbarIconButton,
   UiTooltip,
   cardSurfaceClass,
   isDark,
@@ -77,6 +81,7 @@ import {
   caDialogOpen,
   captureBusy,
   captureCategory,
+  captureConfig,
   captureDomains,
   captureHostFilter,
   captureProcessFilter,
@@ -88,6 +93,33 @@ import {
   toggleCaptureProxyAction,
   toggleCaptureRecordingAction,
 } from "../store/captureStore";
+import {
+  activeApiTab,
+  activeEnvironment,
+  apiActiveEnvId,
+  apiEnvDialogOpen,
+  apiEnvDialogSection,
+  apiEnvironments,
+  apiFolders,
+  apiHistory,
+  apiRecordToCapture,
+  apiSavedRequests,
+  apiSidebarSearch,
+  apiSidebarSection,
+  apiTabs,
+  createApiFolder,
+  createNewApiTab,
+  deleteApiFolder,
+  deleteSavedApiRequest,
+  openApiImportDialog,
+  openHistoryEntryInTab,
+  openSavedRequestInTab,
+  setActiveApiEnv,
+  startApiWorkspacePolling,
+  toggleApiFolderExpanded,
+  updateApiUiPrefs,
+} from "../store/apiStore";
+import { ApiLabPage } from "../pages/ApiLabPage";
 import { AppsPage } from "../pages/AppsPage";
 import { CapturePage } from "../pages/CapturePage";
 import { ConnectionsPage } from "../pages/ConnectionsPage";
@@ -96,7 +128,8 @@ import { PipesPage } from "../pages/PipesPage";
 import { RulesPage } from "../pages/RulesPage";
 import { SettingsPage } from "../pages/SettingsPage";
 import { t, type TranslationKey } from "../i18n";
-import type { NavTab } from "../types/miowire";
+import type { ApiHttpMethod, ApiSavedRequest } from "../types/api";
+import type { AppMode, NavTab } from "../types/miowire";
 
 interface NavDef {
   id: NavTab;
@@ -105,7 +138,7 @@ interface NavDef {
   icon: AnimatedNavIconKind;
 }
 
-type NavTriggerKey = NavTab | "captureFlows" | "captureMode";
+type NavTriggerKey = NavTab | "captureFlows" | "captureMode" | "apiMode";
 
 const NAV_ITEMS: NavDef[] = [
   { id: "overview", labelKey: "navOverview", ariaZh: "概览", icon: "gauge" },
@@ -120,7 +153,7 @@ const NAV_ITEM_GAP = 4;
 const NAV_STRIDE = NAV_ITEM_HEIGHT + NAV_ITEM_GAP;
 
 interface AppModeDef {
-  id: "shaping" | "capture";
+  id: AppMode;
   labelKey: TranslationKey;
   icon: AnimatedNavIconKind;
   shortcut: string;
@@ -129,7 +162,32 @@ interface AppModeDef {
 const APP_MODES: AppModeDef[] = [
   { id: "shaping", labelKey: "modeShapingFull", icon: "gauge", shortcut: "Ctrl+1" },
   { id: "capture", labelKey: "modeCaptureFull", icon: "layers", shortcut: "Ctrl+2" },
+  { id: "api", labelKey: "modeApiFull", icon: "send", shortcut: "Ctrl+3" },
 ];
+
+function methodBadgeColor(method: ApiHttpMethod, dark: boolean): string {
+  switch (method) {
+    case "GET":
+      return dark ? "#30D158" : "#248A3D";
+    case "POST":
+      return dark ? "#FF9F0A" : "#C96400";
+    case "PUT":
+    case "PATCH":
+      return dark ? "#64D2FF" : "#007AFF";
+    case "DELETE":
+      return dark ? "#FF453A" : "#FF3B30";
+    case "WS":
+      return dark ? "#BF5AF2" : "#AF52DE";
+    default:
+      return dark ? "#AEAEB2" : "#515156";
+  }
+}
+
+function formatApiUrlPath(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "/";
+  return trimmed.replace(/^https?:\/\/[^/?#]+/i, "").replace(/^wss?:\/\/[^/?#]+/i, "") || "/";
+}
 
 export function AppShell() {
   const initialIdx = Math.max(
@@ -146,6 +204,7 @@ export function AppShell() {
     ["settings", signal(0)],
     ["captureFlows", signal(0)],
     ["captureMode", signal(0)],
+    ["apiMode", signal(0)],
   ]);
   const bumpNavIcon = (key: NavTriggerKey) => {
     navIconTriggers.get(key)?.update((n) => n + 1);
@@ -170,13 +229,18 @@ export function AppShell() {
     prevTab = current;
   });
 
-  let prevMode: "shaping" | "capture" | null = null;
+  const creatingFolder = signal(false);
+  const newFolderName = signal("");
+
+  let prevMode: AppMode | null = null;
   effect(() => {
     const mode = appMode();
     if (prevMode !== null && mode !== prevMode) {
       if (mode === "capture") {
         bumpNavIcon("captureMode");
         bumpNavIcon("captureFlows");
+      } else if (mode === "api") {
+        bumpNavIcon("apiMode");
       } else {
         bumpNavIcon(activeTab());
       }
@@ -199,6 +263,7 @@ export function AppShell() {
   keymap.bind({
     "mod+1": () => switchAppMode("shaping"),
     "mod+2": () => switchAppMode("capture"),
+    "mod+3": () => switchAppMode("api"),
     "mod+,": () => navigateTab("settings"),
     "alt+left": () => popNavBack(),
     "mod+shift+p": () => toggleGlobalBypass(),
@@ -209,6 +274,7 @@ export function AppShell() {
   const accent = () => useAccentPalette();
   scheduleStartupUpdateCheck();
   startCapturePolling();
+  startApiWorkspacePolling();
 
   const totalDownBps = () => systemLiveDownBps();
   const totalUpBps = () => systemLiveUpBps();
@@ -305,6 +371,7 @@ export function AppShell() {
     if (sec) return sec.title;
     if (activeTab() === "settings") return t("navSettings");
     if (appMode() === "capture") return t("modeCapture");
+    if (appMode() === "api") return activeApiTab().draft.name || t("modeApiFull");
     const navItem = NAV_ITEMS.find((n) => n.id === activeTab());
     return navItem ? t(navItem.labelKey) : "MioWire";
   };
@@ -313,6 +380,7 @@ export function AppShell() {
     const tab = activeTab();
     if (tab === "settings") return "settings";
     if (appMode() === "capture") return `capture:${captureSubTab()}`;
+    if (appMode() === "api") return "api";
     if (tab === "pipes") return `pipes:${selectedPipeId() ?? "list"}`;
     if (tab === "apps") return `apps:${selectedAppId() ?? "list"}`;
     if (tab === "rules") return `rules:${selectedRuleId() ?? "list"}`;
@@ -325,6 +393,9 @@ export function AppShell() {
     }
     if (appMode() === "capture") {
       return <CapturePage />;
+    }
+    if (appMode() === "api") {
+      return <ApiLabPage />;
     }
     switch (activeTab()) {
       case "pipes":
@@ -342,9 +413,15 @@ export function AppShell() {
 
   const isSidebarCollapsed = () => Boolean(preferences().sidebarCollapsed);
 
-  const modeStatusTone = (id: "shaping" | "capture"): "success" | "warning" | "muted" => {
+  const modeStatusTone = (id: AppMode): "success" | "warning" | "muted" => {
     if (id === "capture") {
       return captureStatus().running ? "success" : "muted";
+    }
+    if (id === "api") {
+      if (activeApiTab().sending || activeApiTab().wsView?.connected) {
+        return "success";
+      }
+      return apiRecordToCapture() && captureStatus().running ? "success" : "muted";
     }
     return statusTone();
   };
@@ -352,8 +429,14 @@ export function AppShell() {
   const currentModeDef = () =>
     APP_MODES.find((m) => m.id === appMode()) ?? APP_MODES[0]!;
 
-  const currentModeTriggerKey = (): NavTriggerKey =>
-    appMode() === "capture" ? "captureMode" : "overview";
+  const submitNewFolder = () => {
+    const name = newFolderName().trim();
+    if (name) {
+      createApiFolder(name, null);
+    }
+    newFolderName.set("");
+    creatingFolder.set(false);
+  };
 
   const renderModeMenuItems = () => (
     <>
@@ -368,6 +451,8 @@ export function AppShell() {
             if (item.id === "capture" && appMode() === "capture" && activeTab() !== "settings") {
               bumpNavIcon("captureMode");
               bumpNavIcon("captureFlows");
+            } else if (item.id === "api" && appMode() === "api" && activeTab() !== "settings") {
+              bumpNavIcon("apiMode");
             } else {
               switchAppMode(item.id);
             }
@@ -451,6 +536,19 @@ export function AppShell() {
                       }
                       trigger={() => navIconTriggers.get("captureMode")?.() ?? 0}
                     />
+                  ) : appMode() === "api" ? (
+                    <AnimatedNavIcon
+                      kind="send"
+                      size={16}
+                      color={
+                        activeTab() !== "settings"
+                          ? accent().icon
+                          : dark()
+                            ? "#AEAEB2"
+                            : "#515156"
+                      }
+                      trigger={() => navIconTriggers.get("apiMode")?.() ?? 0}
+                    />
                   ) : (
                     <AnimatedNavIcon
                       kind="gauge"
@@ -512,7 +610,7 @@ export function AppShell() {
                   );
                 })}
               </View>
-            ) : (
+            ) : appMode() === "capture" ? (
               <View class="flex-col items-center gap-1 shrink-0">
                 <View
                   role="tab"
@@ -571,6 +669,62 @@ export function AppShell() {
                   )}
                 </View>
               </View>
+            ) : (
+              <View class="flex-col items-center gap-1 shrink-0">
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel={t("apiSidebarNewHttp")}
+                  tooltip={<UiTooltip text={t("apiSidebarNewHttp")} placement="right" />}
+                  onPress={() => {
+                    createNewApiTab();
+                    if (activeTab() === "settings") switchAppMode("api");
+                  }}
+                  style={activeTab() !== "settings" ? { backgroundColor: accent().softBg } : undefined}
+                  class="w-[36px] h-[36px] rounded-[9px] items-center justify-center hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-all duration-150"
+                >
+                  <Icon name="plus" size={16} color={activeTab() !== "settings" ? accent().icon : dark() ? "#AEAEB2" : "#515156"} />
+                </View>
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel="展开集合侧栏"
+                  tooltip={<UiTooltip text="展开接口集合与历史" placement="right" />}
+                  onPress={() => updatePreferences({ sidebarCollapsed: false })}
+                  class="w-[36px] h-[36px] rounded-[9px] items-center justify-center hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-all duration-150"
+                >
+                  <Icon name="folder" size={15} color={dark() ? "#AEAEB2" : "#515156"} />
+                </View>
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel={t("apiSidebarImportBtn")}
+                  tooltip={<UiTooltip text={t("apiSidebarImportBtn")} placement="right" />}
+                  onPress={() => openApiImportDialog("curl")}
+                  class="w-[36px] h-[36px] rounded-[9px] items-center justify-center hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-all duration-150"
+                >
+                  <Icon name="download" size={15} color={dark() ? "#AEAEB2" : "#515156"} />
+                </View>
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel={t("apiSidebarManageEnv")}
+                  tooltip={<UiTooltip text={activeEnvironment()?.name ?? t("apiSidebarNoEnv")} placement="right" />}
+                  onPress={() => {
+                    apiEnvDialogSection.set("env");
+                    apiEnvDialogOpen.set(true);
+                  }}
+                  class="w-[36px] h-[36px] rounded-[9px] items-center justify-center relative hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-all duration-150"
+                >
+                  <Icon name="globe" size={15} color={activeEnvironment() ? accent().icon : dark() ? "#AEAEB2" : "#515156"} />
+                  {Boolean(activeEnvironment()) && (
+                    <View
+                      class="w-[6px] h-[6px] rounded-full absolute right-[4px] top-[4px]"
+                      style={{ backgroundColor: accent().solid }}
+                    />
+                  )}
+                </View>
+              </View>
             )}
 
             <View class="flex-1" />
@@ -615,6 +769,35 @@ export function AppShell() {
                       : captureStatus().recording
                         ? "bg-[#34C759] dark:bg-[#30D158]"
                         : "bg-[#FF9500]"
+                  }`}
+                />
+              </View>
+            ) : appMode() === "api" && activeTab() !== "settings" ? (
+              <View
+                role="button"
+                accessible
+                accessibilityLabel={t("apiSidebarRecordCaptureLabel")}
+                tooltip={
+                  <UiTooltip
+                    text={`${t("apiSidebarRecordCaptureLabel")}：${apiRecordToCapture() ? "已开启" : "已关闭"}`}
+                    placement="right"
+                  />
+                }
+                onPress={() => updateApiUiPrefs({ recordToCapture: !apiRecordToCapture() })}
+                class={`w-[36px] h-[36px] rounded-[9px] items-center justify-center relative transition-all duration-150 ${
+                  apiRecordToCapture()
+                    ? "bg-[#34C759]/14 hover:bg-[#34C759]/22"
+                    : "hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+                }`}
+              >
+                <Icon
+                  name="activity"
+                  size={14}
+                  color={apiRecordToCapture() ? (dark() ? "#30D158" : "#248A3D") : dark() ? "#AEAEB2" : "#515156"}
+                />
+                <View
+                  class={`w-[6px] h-[6px] rounded-full absolute right-[4px] top-[4px] ${
+                    apiRecordToCapture() ? "bg-[#34C759] dark:bg-[#30D158]" : "bg-[#AEAEB2]"
                   }`}
                 />
               </View>
@@ -698,7 +881,7 @@ export function AppShell() {
           </View>
         </View>
       ) : (
-      <View class="w-[210px] shrink-0 flex-col bg-transparent">
+      <View class={`${appMode() === "api" ? "w-[232px]" : "w-[210px]"} shrink-0 flex-col bg-transparent`}>
         <View
           desktop={{ windowDrag: true }}
           style={{
@@ -759,6 +942,13 @@ export function AppShell() {
                           size={13}
                           color={accent().icon}
                           trigger={() => navIconTriggers.get("captureMode")?.() ?? 0}
+                        />
+                      ) : appMode() === "api" ? (
+                        <AnimatedNavIcon
+                          kind="send"
+                          size={13}
+                          color={accent().icon}
+                          trigger={() => navIconTriggers.get("apiMode")?.() ?? 0}
                         />
                       ) : (
                         <AnimatedNavIcon
@@ -857,7 +1047,7 @@ export function AppShell() {
                 );
               })}
             </View>
-          ) : (
+          ) : appMode() === "capture" ? (
             <View class="flex-1 flex-col gap-1 min-h-0">
               <View class="flex-row items-center gap-1 shrink-0">
                 <View
@@ -1005,6 +1195,389 @@ export function AppShell() {
                 )}
               </Scroll>
             </View>
+          ) : (
+            <View class="flex-1 flex-col gap-1.5 min-h-0">
+              {/* Row 1: Environment Switcher + New Request Menu + Import */}
+              <View class="flex-row items-center gap-1 shrink-0">
+                <View class="flex-1 min-w-0">
+                  <UiMenu
+                    align="start"
+                    placement="bottom"
+                    popupClass="w-[216px] min-w-[216px]"
+                    trigger={
+                      <View
+                        role="button"
+                        accessible
+                        accessibilityLabel="切换接口环境变量"
+                        class="h-[28px] px-2 rounded-[8px] bg-black/[0.04] hover:bg-black/[0.075] dark:bg-white/[0.06] dark:hover:bg-white/[0.10] border border-black/[0.05] dark:border-white/[0.07] flex-row items-center justify-between gap-1.5"
+                      >
+                        <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+                          <Icon
+                            name="globe"
+                            size={12}
+                            color={activeEnvironment() ? accent().icon : dark() ? "#98989D" : "#5C5C62"}
+                          />
+                          <Text class="text-[11.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                            {activeEnvironment()?.name ?? t("apiSidebarNoEnv")}
+                          </Text>
+                        </View>
+                        <Icon name="chevronDown" size={11} color={dark() ? "#98989D" : "#5C5C62"} />
+                      </View>
+                    }
+                  >
+                    <UiMenuItem
+                      label={t("apiSidebarNoEnv")}
+                      checked={apiActiveEnvId() === null}
+                      onSelect={() => setActiveApiEnv(null)}
+                    />
+                    {apiEnvironments().map((env) => (
+                      <UiMenuItem
+                        label={`${env.name} (${env.variables.filter((v) => v.enabled).length})`}
+                        checked={apiActiveEnvId() === env.id}
+                        onSelect={() => setActiveApiEnv(env.id)}
+                      />
+                    ))}
+                    <UiMenuSeparator />
+                    <UiMenuItem
+                      label={t("apiSidebarManageEnv")}
+                      icon="settings"
+                      onSelect={() => {
+                        apiEnvDialogSection.set("env");
+                        apiEnvDialogOpen.set(true);
+                      }}
+                    />
+                  </UiMenu>
+                </View>
+
+                <UiMenu
+                  align="end"
+                  placement="bottom"
+                  trigger={
+                    <View
+                      testID="api-sidebar-new-btn"
+                      role="button"
+                      accessible
+                      accessibilityLabel={t("apiSidebarNewHttp")}
+                      tooltip={<UiTooltip text="新建请求 / 目录" placement="bottom" />}
+                      class="w-[28px] h-[28px] rounded-[8px] bg-black/[0.04] hover:bg-black/[0.08] dark:bg-white/[0.06] dark:hover:bg-white/[0.11] border border-black/[0.05] dark:border-white/[0.07] items-center justify-center shrink-0"
+                    >
+                      <Icon name="plus" size={13} color={dark() ? "#F5F5F7" : "#1D1D1F"} />
+                    </View>
+                  }
+                >
+                  <UiMenuItem
+                    label={t("apiSidebarNewHttp")}
+                    icon="send"
+                    shortcut="Ctrl+T"
+                    onSelect={() => {
+                      createNewApiTab();
+                      if (activeTab() === "settings") switchAppMode("api");
+                    }}
+                  />
+                  <UiMenuItem
+                    label={t("apiSidebarNewWs")}
+                    icon="zap"
+                    onSelect={() => {
+                      createNewApiTab({
+                        method: "WS",
+                        name: "WebSocket 会话",
+                        url: "wss://echo.websocket.events",
+                      });
+                      if (activeTab() === "settings") switchAppMode("api");
+                    }}
+                  />
+                  <UiMenuSeparator />
+                  <UiMenuItem
+                    label={t("apiSidebarNewFolder")}
+                    icon="folder"
+                    onSelect={() => {
+                      apiSidebarSection.set("collections");
+                      creatingFolder.set(true);
+                    }}
+                  />
+                </UiMenu>
+
+                <View
+                  testID="api-sidebar-import-btn"
+                  role="button"
+                  accessible
+                  accessibilityLabel={t("apiSidebarImportBtn")}
+                  tooltip={<UiTooltip text={t("apiSidebarImportBtn")} placement="bottom" />}
+                  onPress={() => openApiImportDialog("curl")}
+                  class="w-[28px] h-[28px] rounded-[8px] bg-black/[0.04] hover:bg-black/[0.08] dark:bg-white/[0.06] dark:hover:bg-white/[0.11] border border-black/[0.05] dark:border-white/[0.07] items-center justify-center shrink-0"
+                >
+                  <Icon name="download" size={13} color={dark() ? "#F5F5F7" : "#1D1D1F"} />
+                </View>
+              </View>
+
+              {creatingFolder() && (
+                <View class="flex-row items-center gap-1 shrink-0">
+                  <UiInput
+                    value={newFolderName()}
+                    onChange={(v) => newFolderName.set(v)}
+                    placeholder="输入目录名…"
+                    class="flex-1 min-w-0"
+                  />
+                  <UiToolbarIconButton
+                    icon="check"
+                    tone="accent"
+                    accessibilityLabel="创建目录"
+                    tooltip="创建目录"
+                    onPress={submitNewFolder}
+                  />
+                  <UiToolbarIconButton
+                    icon="x"
+                    accessibilityLabel="取消"
+                    tooltip="取消"
+                    onPress={() => {
+                      newFolderName.set("");
+                      creatingFolder.set(false);
+                    }}
+                  />
+                </View>
+              )}
+
+              {/* Row 2: Collections / History Switcher */}
+              <View class="flex-row items-center gap-1 shrink-0">
+                <AppleSegmented<"collections" | "history">
+                  size="sm"
+                  class="flex-1 min-w-0"
+                  value={apiSidebarSection()}
+                  options={[
+                    { value: "collections", label: t("apiSidebarCollections") },
+                    {
+                      value: "history",
+                      label:
+                        apiHistory().length > 0
+                          ? `${t("apiSidebarHistory")} (${apiHistory().length})`
+                          : t("apiSidebarHistory"),
+                    },
+                  ]}
+                  onChange={(sec) => apiSidebarSection.set(sec)}
+                />
+                {apiSidebarSection() === "history" && apiHistory().length > 0 && (
+                  <UiToolbarIconButton
+                    icon="trash"
+                    accessibilityLabel="清空调试历史"
+                    tooltip="清空调试历史"
+                    onPress={() => apiHistory.set([])}
+                  />
+                )}
+              </View>
+
+              {/* Row 3: Search Filter */}
+              <View class="flex-row items-center gap-1 shrink-0">
+                <UiInput
+                  value={apiSidebarSearch()}
+                  onChange={(v) => apiSidebarSearch.set(v)}
+                  placeholder={t("apiSidebarSearchPlaceholder")}
+                  icon="search"
+                  class="flex-1 min-w-0"
+                />
+                {Boolean(apiSidebarSearch().trim()) && (
+                  <UiToolbarIconButton
+                    icon="x"
+                    accessibilityLabel="清空搜索"
+                    tooltip="清空搜索"
+                    onPress={() => apiSidebarSearch.set("")}
+                  />
+                )}
+              </View>
+
+              {/* Row 4: Collection Tree or History List */}
+              <Scroll class="flex-1 min-h-0" contentClass="flex-col gap-1 pt-0.5 pb-1">
+                {apiSidebarSection() === "collections" ? (() => {
+                  const kw = apiSidebarSearch().trim().toLowerCase();
+                  const filteredReqs = apiSavedRequests().filter(
+                    (r) =>
+                      !kw ||
+                      r.draft.name.toLowerCase().includes(kw) ||
+                      r.draft.url.toLowerCase().includes(kw) ||
+                      r.draft.method.toLowerCase().includes(kw),
+                  );
+                  const activeSavedId = activeApiTab().savedId;
+
+                  const renderSavedRow = (req: ApiSavedRequest, indented: boolean) => {
+                    const isOpen = activeSavedId === req.id && activeTab() !== "settings";
+                    return (
+                      <View
+                        class={`group h-[28px] rounded-[7px] flex-row items-center justify-between gap-1 ${
+                          indented ? "pl-5 pr-1.5" : "px-2"
+                        } ${
+                          isOpen
+                            ? "bg-black/[0.08] dark:bg-white/[0.13]"
+                            : "hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                        }`}
+                      >
+                        <View
+                          role="button"
+                          accessible
+                          accessibilityLabel={`打开接口 ${req.draft.name}`}
+                          onPress={() => {
+                            openSavedRequestInTab(req.id);
+                            if (activeTab() === "settings") switchAppMode("api");
+                          }}
+                          class="flex-1 min-w-0 flex-row items-center gap-1.5"
+                        >
+                          <Text
+                            class="w-[34px] text-[9.5px] font-bold tracking-tight shrink-0"
+                            style={{ color: methodBadgeColor(req.draft.method, dark()) }}
+                          >
+                            {req.draft.method}
+                          </Text>
+                          <Text
+                            class={`text-[11.5px] truncate flex-1 min-w-0 ${
+                              isOpen
+                                ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                                : "text-[#1D1D1F] dark:text-[#E5E5EA]"
+                            }`}
+                          >
+                            {req.draft.name}
+                          </Text>
+                        </View>
+                        <View
+                          role="button"
+                          accessible
+                          accessibilityLabel={`删除接口 ${req.draft.name}`}
+                          onPress={() => deleteSavedApiRequest(req.id)}
+                          class="w-[18px] h-[18px] rounded-[4px] items-center justify-center opacity-0 hover:opacity-100 hover:bg-black/[0.07] dark:hover:bg-white/[0.12] shrink-0"
+                        >
+                          <Icon name="trash" size={10} color={dark() ? "#98989D" : "#5C5C62"} />
+                        </View>
+                      </View>
+                    );
+                  };
+
+                  const rootReqs = filteredReqs.filter(
+                    (r) => !r.folderId || !apiFolders().some((f) => f.id === r.folderId),
+                  );
+
+                  if (apiFolders().length === 0 && filteredReqs.length === 0) {
+                    return (
+                      <View class="px-2.5 py-2.5 rounded-[9px] bg-black/[0.025] dark:bg-white/[0.035] border border-black/[0.04] dark:border-white/[0.05]">
+                        <Text class="text-[11px] leading-[16px] text-[#5C5C62] dark:text-[#98989D]">
+                          暂无匹配的保存接口，点击右上角 + 或导入 cURL / OpenAPI。
+                        </Text>
+                      </View>
+                    );
+                  }
+
+                  return (
+                    <View class="flex-col gap-0.5">
+                      {apiFolders().map((folder) => {
+                        const childReqs = filteredReqs.filter((r) => r.folderId === folder.id);
+                        if (kw && childReqs.length === 0 && !folder.name.toLowerCase().includes(kw)) {
+                          return null;
+                        }
+                        const expanded = kw ? true : folder.expanded;
+                        return (
+                          <View class="flex-col gap-0.5">
+                            <View class="h-[27px] px-1.5 rounded-[7px] flex-row items-center justify-between gap-1 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]">
+                              <View
+                                role="button"
+                                accessible
+                                accessibilityLabel={`折叠或展开目录 ${folder.name}`}
+                                onPress={() => toggleApiFolderExpanded(folder.id)}
+                                class="flex-row items-center gap-1 min-w-0 flex-1"
+                              >
+                                <Icon
+                                  name={expanded ? "chevronDown" : "chevronRight"}
+                                  size={11}
+                                  color={dark() ? "#98989D" : "#5C5C62"}
+                                />
+                                <Icon name="folder" size={12.5} color={accent().icon} />
+                                <Text class="text-[11.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
+                                  {folder.name}
+                                </Text>
+                              </View>
+                              <View class="flex-row items-center gap-1 shrink-0">
+                                <Text class="text-[10px] text-[#8E8E93]" style={TABULAR_NUMS_STYLE}>
+                                  {childReqs.length}
+                                </Text>
+                                <View
+                                  role="button"
+                                  accessible
+                                  accessibilityLabel={`删除目录 ${folder.name}`}
+                                  onPress={() => deleteApiFolder(folder.id)}
+                                  class="w-[18px] h-[18px] rounded-[4px] items-center justify-center opacity-0 hover:opacity-100 hover:bg-black/[0.07] dark:hover:bg-white/[0.12]"
+                                >
+                                  <Icon name="trash" size={10} color={dark() ? "#98989D" : "#5C5C62"} />
+                                </View>
+                              </View>
+                            </View>
+                            {expanded && childReqs.map((r) => renderSavedRow(r, true))}
+                          </View>
+                        );
+                      })}
+                      {rootReqs.map((r) => renderSavedRow(r, false))}
+                    </View>
+                  );
+                })() : (() => {
+                  const kw = apiSidebarSearch().trim().toLowerCase();
+                  const items = apiHistory().filter(
+                    (h) =>
+                      !kw ||
+                      h.draft.name.toLowerCase().includes(kw) ||
+                      h.url.toLowerCase().includes(kw) ||
+                      h.method.toLowerCase().includes(kw),
+                  );
+                  if (items.length === 0) {
+                    return (
+                      <View class="px-2.5 py-2.5 rounded-[9px] bg-black/[0.025] dark:bg-white/[0.035] border border-black/[0.04] dark:border-white/[0.05]">
+                        <Text class="text-[11px] leading-[16px] text-[#5C5C62] dark:text-[#98989D]">
+                          发起 HTTP/WS 调试后，记录将自动保存于此。
+                        </Text>
+                      </View>
+                    );
+                  }
+                  return (
+                    <View class="flex-col gap-0.5">
+                      {items.slice(0, 60).map((h) => (
+                        <View
+                          role="button"
+                          accessible
+                          accessibilityLabel={`打开历史请求 ${h.method} ${h.url}`}
+                          onPress={() => {
+                            openHistoryEntryInTab(h.id);
+                            if (activeTab() === "settings") switchAppMode("api");
+                          }}
+                          class="px-2 py-1.5 rounded-[7px] flex-col gap-0.5 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                        >
+                          <View class="flex-row items-center justify-between gap-1.5">
+                            <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+                              <Text
+                                class="text-[9.5px] font-bold shrink-0"
+                                style={{ color: methodBadgeColor(h.method, dark()) }}
+                              >
+                                {h.method}
+                              </Text>
+                              <Text class="text-[11.5px] font-medium text-[#1D1D1F] dark:text-[#E5E5EA] truncate flex-1 min-w-0">
+                                {formatApiUrlPath(h.url)}
+                              </Text>
+                            </View>
+                            <Text
+                              class={`text-[10px] font-semibold shrink-0 ${
+                                h.status >= 200 && h.status < 300
+                                  ? "text-[#248A3D] dark:text-[#30D158]"
+                                  : h.status >= 400 || !h.ok
+                                    ? "text-[#FF3B30] dark:text-[#FF453A]"
+                                    : "text-[#8E8E93]"
+                              }`}
+                              style={TABULAR_NUMS_STYLE}
+                            >
+                              {h.status > 0 ? String(h.status) : !h.ok ? "ERR" : `${h.durationMs}ms`}
+                            </Text>
+                          </View>
+                          <Text class="text-[10px] text-[#8E8E93] truncate">
+                            {h.url}
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+                  );
+                })()}
+              </Scroll>
+            </View>
           )}
 
           {/* Bottom Pinned Live Throughput + Unified Bypass Control Card */}
@@ -1149,6 +1722,46 @@ export function AppShell() {
                     }
                   />
                 </View>
+              </View>
+            </View>
+          ) : appMode() === "api" && activeTab() !== "settings" ? (
+            <View class={`mt-2 rounded-[12px] p-2.5 ${cardSurfaceClass()} flex-col gap-2 shrink-0`}>
+              <View class="flex-row items-center justify-between gap-1.5">
+                <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+                  <UiStatusDot
+                    tone={
+                      captureConfig().upstreamMode !== "direct"
+                        ? "warning"
+                        : apiRecordToCapture()
+                          ? "success"
+                          : "muted"
+                    }
+                  />
+                  <Text class="text-[11px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate" style={TABULAR_NUMS_STYLE}>
+                    {captureConfig().upstreamMode !== "direct"
+                      ? t("apiSidebarRouteUpstream", {
+                          proto: captureConfig().upstreamMode.toUpperCase(),
+                          port: captureConfig().upstreamPort,
+                        })
+                      : t("apiSidebarRouteDirect")}
+                  </Text>
+                </View>
+                <Text class="text-[10px] text-[#8E8E93] shrink-0" style={TABULAR_NUMS_STYLE}>
+                  {apiTabs().length} Tab
+                </Text>
+              </View>
+
+              <View class="h-[1px] bg-black/[0.05] dark:bg-white/[0.06]" />
+
+              <View class="flex-row items-center justify-between gap-2">
+                <Text class="text-[11.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                  {t("apiSidebarRecordCaptureLabel")}
+                </Text>
+                <UiSwitch
+                  checked={apiRecordToCapture()}
+                  accessibilityLabel={t("apiSidebarRecordCaptureLabel")}
+                  onChange={(v) => updateApiUiPrefs({ recordToCapture: v })}
+                />
               </View>
             </View>
           ) : (
@@ -1321,8 +1934,11 @@ export function AppShell() {
           class="shrink-0 flex-row items-center bg-transparent"
           style={{
             height: desktopAvailable
-              ? Math.max(titleBar().height || 0, appMode() === "capture" && activeTab() !== "settings" ? 36 : 44)
-              : appMode() === "capture" && activeTab() !== "settings"
+              ? Math.max(
+                  titleBar().height || 0,
+                  (appMode() === "capture" || appMode() === "api") && activeTab() !== "settings" ? 36 : 44,
+                )
+              : (appMode() === "capture" || appMode() === "api") && activeTab() !== "settings"
                 ? 36
                 : 44,
             paddingLeft: 16,
@@ -1359,7 +1975,7 @@ export function AppShell() {
           {/* Right Slot: Active Mode Status Pill (Safely Left of Window Caption Controls) */}
           <View class="flex-1 min-w-0 flex-row items-center justify-end">
             <View desktop={{ windowDrag: false }}>
-              {appMode() === "capture" && activeTab() !== "settings" ? null : (
+              {(appMode() === "capture" || appMode() === "api") && activeTab() !== "settings" ? null : (
                 <View
                   role="button"
                   accessible

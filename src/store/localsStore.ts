@@ -18,6 +18,13 @@ export interface CaptureUiLocals {
   inspectorSize: number;
 }
 
+export interface ApiUiLocals {
+  splitAxis: "horizontal" | "vertical";
+  requestPaneSize: number;
+  recordToCapture: boolean;
+  autoCookies: boolean;
+}
+
 export interface LocalsSnapshot {
   version: 1;
   savedAt: number;
@@ -29,6 +36,7 @@ export interface LocalsSnapshot {
   updateMirror: UpdateMirrorId;
   aiRedactCaptureSecrets: boolean;
   captureUi: CaptureUiLocals;
+  apiUi: ApiUiLocals;
 }
 
 export const LOCALS_STORAGE_KEY = "miowire.locals.v1";
@@ -49,6 +57,13 @@ export const DEFAULT_CAPTURE_UI_LOCALS: CaptureUiLocals = {
   inspectorSize: 440,
 };
 
+export const DEFAULT_API_UI_LOCALS: ApiUiLocals = {
+  splitAxis: "horizontal",
+  requestPaneSize: 480,
+  recordToCapture: true,
+  autoCookies: true,
+};
+
 export const DEFAULT_LOCALS: LocalsSnapshot = {
   version: 1,
   savedAt: 0,
@@ -60,12 +75,14 @@ export const DEFAULT_LOCALS: LocalsSnapshot = {
   updateMirror: "ghproxy",
   aiRedactCaptureSecrets: true,
   captureUi: { ...DEFAULT_CAPTURE_UI_LOCALS },
+  apiUi: { ...DEFAULT_API_UI_LOCALS },
 };
 
 function cloneLocals(src: LocalsSnapshot): LocalsSnapshot {
   return {
     ...src,
     captureUi: { ...src.captureUi },
+    apiUi: { ...src.apiUi },
   };
 }
 
@@ -109,23 +126,44 @@ function sanitizeCaptureUi(raw: unknown): Partial<CaptureUiLocals> {
   return out;
 }
 
+function sanitizeApiUi(raw: unknown): Partial<ApiUiLocals> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<ApiUiLocals> = {};
+  if (obj.splitAxis === "horizontal" || obj.splitAxis === "vertical") {
+    out.splitAxis = obj.splitAxis;
+  }
+  if (typeof obj.requestPaneSize === "number" && Number.isFinite(obj.requestPaneSize)) {
+    out.requestPaneSize = Math.max(240, Math.min(1200, Math.round(obj.requestPaneSize)));
+  }
+  if (typeof obj.recordToCapture === "boolean") {
+    out.recordToCapture = obj.recordToCapture;
+  }
+  if (typeof obj.autoCookies === "boolean") {
+    out.autoCookies = obj.autoCookies;
+  }
+  return out;
+}
+
 export function sanitizeLocals(
   raw: unknown,
-): Partial<Omit<LocalsSnapshot, "version" | "savedAt" | "captureUi">> & {
+): Partial<Omit<LocalsSnapshot, "version" | "savedAt" | "captureUi" | "apiUi">> & {
   savedAt?: number;
   captureUi?: Partial<CaptureUiLocals>;
+  apiUi?: Partial<ApiUiLocals>;
 } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const obj = raw as Record<string, unknown>;
-  const out: Partial<Omit<LocalsSnapshot, "version" | "savedAt" | "captureUi">> & {
+  const out: Partial<Omit<LocalsSnapshot, "version" | "savedAt" | "captureUi" | "apiUi">> & {
     savedAt?: number;
     captureUi?: Partial<CaptureUiLocals>;
+    apiUi?: Partial<ApiUiLocals>;
   } = {};
 
   if (typeof obj.savedAt === "number" && Number.isFinite(obj.savedAt)) {
     out.savedAt = obj.savedAt;
   }
-  if (obj.lastAppMode === "shaping" || obj.lastAppMode === "capture") {
+  if (obj.lastAppMode === "shaping" || obj.lastAppMode === "capture" || obj.lastAppMode === "api") {
     out.lastAppMode = obj.lastAppMode;
   }
   if (isShapingTab(obj.lastShapingTab)) {
@@ -150,6 +188,12 @@ export function sanitizeLocals(
     const cap = sanitizeCaptureUi(obj.captureUi);
     if (Object.keys(cap).length > 0) {
       out.captureUi = cap;
+    }
+  }
+  if (obj.apiUi && typeof obj.apiUi === "object" && !Array.isArray(obj.apiUi)) {
+    const api = sanitizeApiUi(obj.apiUi);
+    if (Object.keys(api).length > 0) {
+      out.apiUi = api;
     }
   }
   return out;
@@ -228,8 +272,11 @@ export async function flushLocalsNow(): Promise<void> {
   await persistLocalsNow();
 }
 
-export type LocalsPatch = Partial<Omit<LocalsSnapshot, "version" | "savedAt" | "captureUi">> & {
+export type LocalsPatch = Partial<
+  Omit<LocalsSnapshot, "version" | "savedAt" | "captureUi" | "apiUi">
+> & {
   captureUi?: Partial<CaptureUiLocals>;
+  apiUi?: Partial<ApiUiLocals>;
 };
 
 export function updateLocals(
@@ -259,6 +306,9 @@ export function updateLocals(
     captureUi: patch.captureUi
       ? { ...currentLocals.captureUi, ...sanitizeCaptureUi(patch.captureUi) }
       : currentLocals.captureUi,
+    apiUi: patch.apiUi
+      ? { ...currentLocals.apiUi, ...sanitizeApiUi(patch.apiUi) }
+      : currentLocals.apiUi,
   };
 
   if (opts?.immediate) {
@@ -337,6 +387,10 @@ export async function hydrateLocals(): Promise<{
             !mutatedKeys.has("captureUi") && parsedPartial.captureUi
               ? { ...currentLocals.captureUi, ...parsedPartial.captureUi }
               : currentLocals.captureUi,
+          apiUi:
+            !mutatedKeys.has("apiUi") && parsedPartial.apiUi
+              ? { ...currentLocals.apiUi, ...parsedPartial.apiUi }
+              : currentLocals.apiUi,
         };
       }
     } catch {

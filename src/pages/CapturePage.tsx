@@ -81,6 +81,7 @@ import {
   type CaptureCategory,
   type CaptureViewMode,
 } from "../store/captureStore";
+import { openCapturedFlowInApiLab, saveCapturedFlowToApiCollection } from "../store/apiStore";
 import { driverStatus, pushToast } from "../store/miowireStore";
 import { t } from "../i18n";
 
@@ -923,6 +924,14 @@ function FlowInspectorDrawerBody(props: {
               onPress={() => openEditRepeatDialog(det())}
             />
             <UiToolbarIconButton
+              testID="capture-inspector-to-api"
+              icon="send"
+              tone="accent"
+              accessibilityLabel={t("captureActionSendToApi")}
+              tooltip={t("captureActionSendToApi")}
+              onPress={() => openCapturedFlowInApiLab(det())}
+            />
+            <UiToolbarIconButton
               testID="capture-inspector-curl"
               icon="copy"
               accessibilityLabel={t("captureActionCopyCurl")}
@@ -943,6 +952,16 @@ function FlowInspectorDrawerBody(props: {
                 </View>
               }
             >
+              <UiMenuItem
+                label={t("captureActionSendToApi")}
+                icon="send"
+                onSelect={() => openCapturedFlowInApiLab(det())}
+              />
+              <UiMenuItem
+                label={t("captureActionSaveToApi")}
+                icon="folder"
+                onSelect={() => saveCapturedFlowToApiCollection(det())}
+              />
               <UiMenuItem
                 label={t("captureActionCopyUrl")}
                 icon="copy"
@@ -1822,6 +1841,22 @@ export function CapturePage() {
           selectCaptureFlowAction(f.id);
           const d = selectedFlowDetail();
           if (d && d.summary.id === f.id) openEditRepeatDialog(d);
+        },
+      },
+      {
+        label: t("captureActionSendToApi"),
+        onSelect: () => {
+          selectCaptureFlowAction(f.id);
+          const d = selectedFlowDetail();
+          if (d && d.summary.id === f.id) openCapturedFlowInApiLab(d);
+        },
+      },
+      {
+        label: t("captureActionSaveToApi"),
+        onSelect: () => {
+          selectCaptureFlowAction(f.id);
+          const d = selectedFlowDetail();
+          if (d && d.summary.id === f.id) saveCapturedFlowToApiCollection(d);
         },
       },
       { type: "separator" },

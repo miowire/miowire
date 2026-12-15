@@ -4,18 +4,26 @@
 //! SSE incremental event capture, QUIC (`Alt-Svc`) downgrade to H2, HTTP/SOCKS5 upstream proxy
 //! chaining, >64KB disk body spooling, cURL generation, and HAR 1.2 export.
 
+pub mod api_client;
 pub mod ca;
 pub mod platform;
 pub mod proxy;
+pub mod script;
 pub mod store;
 pub mod ws_sse;
 
+pub use api_client::{ApiExecuteInput, ApiExecuteOutput, WsConnectInput, WsSessionSnapshot, interpolate_template};
 pub use ca::{CaAuthority, CaMetadata, ensure_rustls_crypto_provider};
 pub use platform::{
     DetectedUpstream, PlatformCertStore, PlatformProcessLookup, PlatformProxyConfig, ProcessIdentity,
     current_platform,
 };
 pub use proxy::{ProxyController, ReplayRequest};
+pub use script::{
+    PostResponseScriptInput, PostResponseScriptOutput, PreRequestScriptError,
+    PreRequestScriptInput, PreRequestScriptOutput, ScriptAssertionEntry, ScriptLogEntry,
+    run_post_response_script, run_pre_request_script,
+};
 pub use store::{
     BodyPayloadView, CaptureConfig, CaptureStore, FacetCount, FlowDetail, FlowListResult, FlowQuery,
     FlowSummary, FlowTiming, HeaderEntry, default_spool_dir, host_matches_pattern,
@@ -622,6 +630,203 @@ mod tests {
         let list = store.list(&FlowQuery::default());
         assert_eq!(list.total_count, 1);
         assert_eq!(list.flows[0].id, id2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quickjs_pre_script_crypto_header_mutation_and_timeout_guard() {
+        let out = run_pre_request_script(PreRequestScriptInput {
+            script: r#"
+                const sig = ctx.crypto.hmacSha256("sec", "hello");
+                const m = ctx.crypto.md5("hello");
+                ctx.env.set("sign", sig);
+                ctx.request.headers.set("X-MD5", m);
+                console.log("computed", sig.slice(0, 8));
+            "#
+            .to_owned(),
+            method: "POST".to_owned(),
+            url: "http://127.0.0.1:8080/auth?sign={{sign}}".to_owned(),
+            headers: vec![],
+            body: r#"{"ok":true}"#.to_owned(),
+            env: Default::default(),
+            globals: Default::default(),
+            timeout_ms: 2000,
+        })
+        .unwrap();
+
+        let sign = out.env_updates.get("sign").and_then(|v| v.clone()).unwrap();
+        assert_eq!(sign.len(), 64);
+        assert!(out.headers.iter().any(|h| h.name == "X-MD5" && h.value == "5d41402abc4b2a76b9719d911017c592"));
+        assert_eq!(out.logs.len(), 1);
+        assert!(out.logs[0].message.contains("computed"));
+
+        // Infinite loop must abort cleanly without hanging
+        let start = std::time::Instant::now();
+        let err = run_pre_request_script(PreRequestScriptInput {
+            script: "while (true) {}".to_owned(),
+            method: "GET".to_owned(),
+            url: "http://127.0.0.1/".to_owned(),
+            headers: vec![],
+            body: String::new(),
+            env: Default::default(),
+            globals: Default::default(),
+            timeout_ms: 120,
+        })
+        .unwrap_err();
+        assert!(start.elapsed().as_millis() < 2000);
+        assert!(!err.message.is_empty());
+    }
+
+    #[test]
+    fn api_client_executes_scripts_assertions_capture_and_websocket() {
+        let dir = temp_dir("api_e2e");
+        let ctrl = ProxyController::new(&dir.join("ca"), dir.join("spool")).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let origin_port = rt.block_on(spawn_http_origin(|req| async move {
+            let hdr_sign = req
+                .headers()
+                .get("x-sign")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let path = req.uri().path().to_owned();
+            let payload = serde_json::json!({
+                "ok": true,
+                "path": path,
+                "sign": hdr_sign,
+                "token": "tok_miowire_xyz",
+            })
+            .to_string();
+            hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .header("set-cookie", "sid=cookie_42; Path=/; HttpOnly")
+                .body(http_body_util::Full::new(bytes::Bytes::from(payload)))
+                .unwrap()
+        }));
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("host".to_owned(), format!("http://127.0.0.1:{origin_port}"));
+
+        let res = ctrl.execute_api_request(ApiExecuteInput {
+            request_token: "req_1".to_owned(),
+            method: "POST".to_owned(),
+            url: "{{host}}/v1/login".to_owned(),
+            headers: vec![HeaderEntry {
+                name: "X-Sign".to_owned(),
+                value: "{{dyn_sign}}".to_owned(),
+            }],
+            body: r#"{"u":"alice"}"#.to_owned(),
+            env,
+            globals: Default::default(),
+            pre_script: r#"
+                ctx.env.set("dyn_sign", ctx.crypto.sha256("payload-1"));
+            "#
+            .to_owned(),
+            post_script: r#"
+                const j = ctx.response.json();
+                ctx.env.set("auth_token", j.token);
+                ctx.test("status 200", () => ctx.expect(ctx.response.status).toBe(200));
+                ctx.test("sign echoed", () => ctx.expect(j.sign.length).toBe(64));
+                ctx.test("intentional fail", () => ctx.expect(j.ok).toBe(false));
+            "#
+            .to_owned(),
+            record_to_capture: true,
+            ..Default::default()
+        });
+
+        assert!(res.ok, "unexpected api error: {:?}", res.error);
+        assert_eq!(res.status, 200);
+        assert_eq!(
+            res.env_updates.get("auth_token").and_then(|v| v.as_deref()),
+            Some("tok_miowire_xyz")
+        );
+        assert_eq!(res.assertions.len(), 3);
+        assert!(res.assertions[0].passed);
+        assert!(res.assertions[1].passed);
+        assert!(!res.assertions[2].passed);
+        assert_eq!(res.response_cookies.len(), 1);
+        assert_eq!(res.response_cookies[0].name, "sid");
+        let cap_id = res.capture_flow_id.expect("capture flow should be recorded");
+        let flow_detail = ctrl.store().detail(cap_id).unwrap();
+        assert_eq!(flow_detail.summary.process_name, "MioWire API");
+
+        // Local RFC 6455 WebSocket echo test
+        let ws_port = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                use sha1::{Digest, Sha1};
+                use base64::Engine;
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req_buf = Vec::new();
+                    let mut b = [0u8; 1];
+                    while let Ok(1) = sock.read(&mut b).await {
+                        req_buf.push(b[0]);
+                        if req_buf.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req_s = String::from_utf8_lossy(&req_buf);
+                    let key = req_s
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_owned())
+                        })
+                        .unwrap_or_default();
+                    let mut sha = Sha1::new();
+                    sha.update(key.as_bytes());
+                    sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                    let accept = base64::engine::general_purpose::STANDARD.encode(sha.finalize());
+                    let hs = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    let _ = sock.write_all(hs.as_bytes()).await;
+
+                    // Read 1 client masked text frame and echo it unmasked back
+                    let mut hdr = [0u8; 2];
+                    if sock.read_exact(&mut hdr).await.is_ok() {
+                        let len = (hdr[1] & 0x7F) as usize;
+                        let mut mask = [0u8; 4];
+                        let _ = sock.read_exact(&mut mask).await;
+                        let mut data = vec![0u8; len];
+                        let _ = sock.read_exact(&mut data).await;
+                        for (i, byte) in data.iter_mut().enumerate() {
+                            *byte ^= mask[i & 3];
+                        }
+                        let mut reply = vec![0x81u8, len as u8];
+                        reply.extend_from_slice(&data);
+                        let _ = sock.write_all(&reply).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    }
+                }
+            });
+            port
+        });
+
+        let ws_conn = ctrl.ws_connect(WsConnectInput {
+            url: format!("ws://127.0.0.1:{ws_port}/echo"),
+            ..Default::default()
+        });
+        assert!(ws_conn.ok && ws_conn.connected, "ws connect failed: {}", ws_conn.message);
+        let after_send = ctrl.ws_send(&ws_conn.session_id, "hello-ws", "text").unwrap();
+        assert!(after_send.frames.iter().any(|f| f.direction == "send" && f.preview == "hello-ws"));
+
+        let mut got_echo = false;
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if let Some(polled) = ctrl.ws_poll(&ws_conn.session_id) {
+                if polled.frames.iter().any(|f| f.direction == "recv" && f.preview == "hello-ws") {
+                    got_echo = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_echo, "did not receive WebSocket echo frame");
+        assert!(ctrl.ws_disconnect(&ws_conn.session_id));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

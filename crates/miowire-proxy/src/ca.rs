@@ -10,7 +10,9 @@ use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, SanType,
 };
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::DigitallySignedStruct;
 use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::Sha256;
 
@@ -71,6 +73,55 @@ impl LeafCache {
     }
 }
 
+#[derive(Debug)]
+struct NoCertVerifier;
+
+impl ServerCertVerifier for NoCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![
+            rustls::SignatureScheme::RSA_PKCS1_SHA256,
+            rustls::SignatureScheme::RSA_PKCS1_SHA384,
+            rustls::SignatureScheme::RSA_PKCS1_SHA512,
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+            rustls::SignatureScheme::ECDSA_NISTP521_SHA512,
+            rustls::SignatureScheme::RSA_PSS_SHA256,
+            rustls::SignatureScheme::RSA_PSS_SHA384,
+            rustls::SignatureScheme::RSA_PSS_SHA512,
+            rustls::SignatureScheme::ED25519,
+        ]
+    }
+}
+
 pub struct CaAuthority {
     meta: CaMetadata,
     ca_cert: Certificate,
@@ -79,6 +130,8 @@ pub struct CaAuthority {
     leaf_cache: Mutex<LeafCache>,
     upstream_tls_alpn_h2: Arc<rustls::ClientConfig>,
     upstream_tls_http1: Arc<rustls::ClientConfig>,
+    insecure_tls_alpn_h2: Arc<rustls::ClientConfig>,
+    insecure_tls_http1: Arc<rustls::ClientConfig>,
 }
 
 fn hex_upper(bytes: &[u8]) -> String {
@@ -180,12 +233,29 @@ impl CaAuthority {
             .with_no_client_auth();
         tls_h2.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
-        let mut tls_h1 = rustls::ClientConfig::builder_with_provider(prov)
+        let mut tls_h1 = rustls::ClientConfig::builder_with_provider(prov.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| format!("tls_h1 protocol versions: {e}"))?
             .with_root_certificates(root_store)
             .with_no_client_auth();
         tls_h1.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+        let verifier = Arc::new(NoCertVerifier);
+        let mut insecure_h2 = rustls::ClientConfig::builder_with_provider(prov.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("insecure_h2 protocol versions: {e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier.clone())
+            .with_no_client_auth();
+        insecure_h2.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+        let mut insecure_h1 = rustls::ClientConfig::builder_with_provider(prov)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("insecure_h1 protocol versions: {e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        insecure_h1.alpn_protocols = vec![b"http/1.1".to_vec()];
 
         Ok(Self {
             meta: CaMetadata {
@@ -202,6 +272,8 @@ impl CaAuthority {
             leaf_cache: Mutex::new(LeafCache::new()),
             upstream_tls_alpn_h2: Arc::new(tls_h2),
             upstream_tls_http1: Arc::new(tls_h1),
+            insecure_tls_alpn_h2: Arc::new(insecure_h2),
+            insecure_tls_http1: Arc::new(insecure_h1),
         })
     }
 
@@ -214,6 +286,14 @@ impl CaAuthority {
             self.upstream_tls_alpn_h2.clone()
         } else {
             self.upstream_tls_http1.clone()
+        }
+    }
+
+    pub fn insecure_upstream_client_config(&self, allow_h2: bool) -> Arc<rustls::ClientConfig> {
+        if allow_h2 {
+            self.insecure_tls_alpn_h2.clone()
+        } else {
+            self.insecure_tls_http1.clone()
         }
     }
 

@@ -44,7 +44,7 @@ pub struct ReplayRequest {
     pub body: String,
 }
 
-type ProxyBoxBody = BoxBody<Bytes, hyper::Error>;
+pub(crate) type ProxyBoxBody = BoxBody<Bytes, hyper::Error>;
 
 struct ChannelBody {
     rx: mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>,
@@ -62,13 +62,13 @@ impl Body for ChannelBody {
     }
 }
 
-fn full_body(bytes: impl Into<Bytes>) -> ProxyBoxBody {
+pub(crate) fn full_body(bytes: impl Into<Bytes>) -> ProxyBoxBody {
     Full::new(bytes.into())
         .map_err(|never: Infallible| match never {})
         .boxed()
 }
 
-fn empty_body() -> ProxyBoxBody {
+pub(crate) fn empty_body() -> ProxyBoxBody {
     Empty::<Bytes>::new()
         .map_err(|never: Infallible| match never {})
         .boxed()
@@ -91,14 +91,16 @@ struct ProxyShared {
 }
 
 pub struct ProxyController {
-    runtime: tokio::runtime::Runtime,
-    ca: Arc<CaAuthority>,
-    store: Arc<CaptureStore>,
-    config: Arc<RwLock<CaptureConfig>>,
+    pub(crate) runtime: tokio::runtime::Runtime,
+    pub(crate) ca: Arc<CaAuthority>,
+    pub(crate) store: Arc<CaptureStore>,
+    pub(crate) config: Arc<RwLock<CaptureConfig>>,
     running: Arc<AtomicBool>,
     system_proxy_active: Arc<AtomicBool>,
-    listen_port: Mutex<Option<u16>>,
+    pub(crate) listen_port: Mutex<Option<u16>>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+    pub(crate) api_cancels: Mutex<std::collections::HashMap<String, oneshot::Sender<()>>>,
+    pub(crate) ws_sessions: Mutex<std::collections::HashMap<String, Arc<crate::api_client::WsLiveSession>>>,
 }
 
 impl ProxyController {
@@ -122,6 +124,8 @@ impl ProxyController {
             system_proxy_active: Arc::new(AtomicBool::new(false)),
             listen_port: Mutex::new(None),
             shutdown_tx: Mutex::new(None),
+            api_cancels: Mutex::new(std::collections::HashMap::new()),
+            ws_sessions: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -1275,7 +1279,7 @@ where
     }
 }
 
-async fn send_over_h1<IO>(io: IO, req: Request<ProxyBoxBody>) -> Result<Response<Incoming>, String>
+pub(crate) async fn send_over_h1<IO>(io: IO, req: Request<ProxyBoxBody>) -> Result<Response<Incoming>, String>
 where
     IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
@@ -1291,7 +1295,7 @@ where
         .map_err(|e| format!("http1 send_request failed: {e}"))
 }
 
-async fn send_over_h2<IO>(io: IO, mut req: Request<ProxyBoxBody>) -> Result<Response<Incoming>, String>
+pub(crate) async fn send_over_h2<IO>(io: IO, mut req: Request<ProxyBoxBody>) -> Result<Response<Incoming>, String>
 where
     IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
@@ -1355,7 +1359,7 @@ fn build_upstream_request(req_parts: &Request<()>, req_body_bytes: Vec<u8>, auth
     out
 }
 
-async fn dial_upstream_tcp(
+pub(crate) async fn dial_upstream_tcp(
     target_host: &str,
     target_port: u16,
     cfg: &CaptureConfig,
@@ -1594,7 +1598,7 @@ fn extract_plain_uri_parts<T>(req: &Request<T>) -> (String, String, String) {
     (scheme, authority, pq)
 }
 
-fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
+pub(crate) fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
     let trimmed = authority.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
         if let Some((ip, tail)) = rest.split_once(']') {
@@ -1627,7 +1631,7 @@ fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
     has_upgrade_conn || is_ws
 }
 
-fn collect_headers(headers: &HeaderMap, extra_host: Option<&str>) -> Vec<HeaderEntry> {
+pub(crate) fn collect_headers(headers: &HeaderMap, extra_host: Option<&str>) -> Vec<HeaderEntry> {
     let mut out: Vec<HeaderEntry> = headers
         .iter()
         .map(|(k, v)| HeaderEntry {

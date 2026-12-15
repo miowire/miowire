@@ -6,11 +6,13 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 pub mod agent_api;
+pub mod api_bridge;
 pub mod capture_bridge;
 pub mod expr_engine;
 pub mod shaper_bridge;
 pub mod win_probe;
 use agent_api::AgentApi;
+use api_bridge::ApiRunner;
 use capture_bridge::CaptureProxy;
 use expr_engine::ExprEngine;
 use shaper_bridge::TrafficEngine;
@@ -23,6 +25,7 @@ fn native(registry: &mut Registry) {
         .register::<Badge>()
         .module::<Format>()
         .module::<AgentApi>()
+        .module::<ApiRunner>()
         .module::<CaptureProxy>()
         .module::<ExprEngine>()
         .module::<SystemProbe>()

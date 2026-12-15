@@ -206,6 +206,15 @@
   - **导入导出**：粘贴 `curl` 秒级解析为完整请求；支持 **OpenAPI 3.0 / 3.1 (JSON/YAML)** 一键导入生成集合目录树，支持 **HAR 1.2** 导出；
   - **与流控联动**：可在接口调试窗口选择「经过 MioWire 弱网/抓包通道」或「直连网络」，测弱网下的超时与重连。
 
+### 3.3.1 「接口调试」动效清单（Motion Inventory）
+
+| 界面元素 | 触发机制 | 物理动效规范 | 时长与缓动 / 减动效降级 |
+| :--- | :--- | :--- | :--- |
+| 模式图标 `AnimatedSendIcon` | 切换至「接口调试」(`Ctrl+3`) 或重点击菜单项 | `timing(1, 150ms)` 轻微向右上起飞偏移，随即 `spring(0, damping: 14, stiffness: 280)` 回弹落位 | ~320ms；`reduceMotion()` 开启时跳过动画直接静态定位 |
+| 页面与二级回跳过渡 `UiPageTransition` | 模式切换、`发送到接口调试` 联动跳转或 `← 返回抓包` | 横向轻量位移动效 + 透明度淡入 | `MOTION_SPRING.selection`；`reduceMotion()` 直接切换 |
+| 发送 / 连接确认态反馈 | HTTP 请求发送中 / WebSocket 建连与断开 / cURL 复制 | 主按钮脉冲与图标切换（`send` -> `x` 取消）、标签状态点颜色过渡 | 150ms `transition-all` |
+| 分栏调节手柄 & 标签栏 | `UiSplitPaneGroup` 左右 / 上下分栏切换及多标签页新建/关闭 | 即时零延迟句柄跟随，底部状态点与环境变量切换无卡顿 | 零阻塞同步响应（`120fps`） |
+
 ### 3.4 全局快捷键体系
 
 | 动作 | 快捷键 | 作用域 |
@@ -395,7 +404,7 @@ NSH 桌面壳（GPUI）与 `miowire-proxy` 核心协议栈天然支持 **Windows
 | :--- | :--- | :--- | :--- |
 | **网络流控（22 项）** | `get_status` / `set_engine_state` / `list_pipes` / `create_pipe` / `add_app` / `create_rule` / `list_connections` / `trace_connection` 等 | **已上线** | 高危删改与 `block` 标记 `dangerous: true`，默认保持 `bypassLan`/`bypassDns` |
 | **网络抓包（7 项）** | `get_capture_status` / `set_capture_state` / `list_capture_flows` / `get_capture_flow_detail` / `clear_capture_flows` / `replay_capture_flow` / `export_capture_curl` | **Phase 1 已上线** | 严禁静默安装 Root CA；`locals.json` 中 **`aiRedactCaptureSecrets` 默认开启**（自动掩码 `Authorization`/`Cookie`/`Set-Cookie`/`API Key`，且仅允许用户在设置页手动开关，AI 不可篡改）；历史环同时兜底脱敏 |
-| **接口调试（Phase 2）** | `list_api_collections` / `import_api_spec` / `run_api_request` | Phase 2 规划 | 仅在显式调用时发包，记录至 API 审计历史窗，支持带出 `preRequest`/`postResponse`（`quickjs-jit`）断言结果 |
+| **接口调试（3 项）** | `list_api_collections` / `save_api_request` / `run_api_request` | **Phase 2 已上线** | 仅在显式调用时发包，记录至 `CaptureStore`（可选）与 API 历史，支持 `quickjs-jit` 前后置脚本提取变量及断言结果 |
 
 ### 6.2 AI 新工作流示例
 
@@ -417,7 +426,7 @@ AI 通过 MioWire Local API 可一次性串联完成：
 | :--- | :--- | :--- |
 | **Phase 0：更名与基建重构**<br>（建议 1~2 天） | • GitHub 与仓库原地更名为 `MioWire`（版本 `v0.1.0`）<br>• Crates 重命名 + 拆分空壳 `crates/miowire-proxy`<br>• 旧 `MioPipe` 数据自动单向迁移 + 新图标/双语词条<br>• 新版 Inno Setup (`MioWire.iss`) 与 CI Release 流程适配 | • 原有所有 Rust 单测与 `nsh check` 100% 通过<br>• 旧 MioPipe 管道/规则/AI 配置无损迁移至 MioWire |
 | **Phase 1：抓包核心上线**（**已完成**） | • HTTP/1.1 + H2 + HTTPS MITM（`hyper` + `tokio-rustls` + `rcgen`）<br>• Root CA 生成/检测/一键安装卸载 + Bypass 名单<br>• WebSocket 帧捕获 & SSE 实时事件流<br>• 二级上游代理（HTTP/HTTPS/SOCKS5 + 常见端口探测）<br>• QUIC 一期智能降级（删 `Alt-Svc` + 可选 WinDivert 禁 UDP 443）<br>• 系统代理备份与异常自恢复 + `GetExtendedTcpTable` PID 反查<br>• Reqable 风格「网络抓包」工作台 + 右侧悬浮检查器抽屉 + HAR 导入导出<br>• **AI Local API + Skill 抓包联动（7 项能力 + 默认凭证脱敏）** | • 能稳定抓取 Chrome/Edge/Electron/Node 的 HTTPS、H2、WSS、SSE 与降级后的 H2 流量<br>• 串联 Clash/Mihomo 二级代理无环路正常上网<br>• AI 可检索抓包、查看脱敏详情、修改重发并联动注入弱网 |
-| **Phase 2：接口工作台、改包与统一脚本引擎**（CyberAPI + Reqable 体验） | • 「接口调试」工作台：Collections 目录树、多标签、环境变量、Params/Headers/Auth/Body、WS/SSE 调试台<br>• 导入 cURL & OpenAPI 3.x；导出 cURL<br>• 跨模块一键联动：抓包重发、抓包直接挂载应用/域名弱网<br>• **声明式 Rewrite / Local Mock（80% 静态改包）**<br>• **统一 `quickjs-jit (=0.14.2)` 沙箱脚本系统（API `preRequest`/`postResponse` 签名/变量/断言 + 抓包 `onRequest`/`onResponse` 动态改包）**<br>• AI API 接口调试能力扩展 | • OpenAPI JSON 秒级生成集合树<br>• 接口调试前置签名、响应提取环境变量与断言链跑通，且抓包脚本共享同一份零膨胀 QuickJS 引擎<br>• 能对特定抓包域名一键施加弱网并在 API Lab 中观测延时/失败重连 |
+| **Phase 2：接口工作台、改包与统一脚本引擎**（**接口工作台与 QuickJS 已上线**） | • 「接口调试」工作台：Collections 目录树、多标签、环境变量、Cookie 管理器、Params/Headers/Auth/Body/脚本/耗时、交互式 WS/SSE 调试台<br>• 导入 cURL / OpenAPI 3.x / Postman Collection v2.1；导出 cURL / fetch / Python / Rust<br>• 跨模块双向联动：抓包 `发送到接口调试` / `存到接口集合`、`同步到抓包流`、一键对目标域名施加弱网<br>• **统一 `quickjs-jit (=0.14.2)` 沙箱脚本系统**（`preScript` / `postScript`、`ctx.crypto`、环境变量联动、`ctx.test`/`ctx.expect` 断言）<br>• **AI Local API 接口调试能力（`list_api_collections` / `save_api_request` / `run_api_request`，共 32 项）**<br>• 后续可扩展：抓包声明式 Rewrite / Local Mock 与在线脚本钩子 | • OpenAPI / Postman / cURL 秒级导入并生成集合树<br>• 接口调试前置签名、响应提取环境变量与断言链跑通，共享零膨胀 `quickjs-jit` 引擎<br>• 能对特定抓包域名一键施加弱网并在 API Lab 中观测延时与响应结果 |
 | **Phase 3：全能进阶能力** | • WinDivert 按应用透明抓包（无需程序配置系统代理）<br>• 原生 QUIC / HTTP/3 MITM（`quinn` + `h3`）<br>• 交互式请求/响应断点（Breakpoint） | • 游戏、CLI 或忽略系统代理的程序可勾选进程直接解出 HTTPS/H3 流量 |
 
 ### 7.2 性能与安全红线

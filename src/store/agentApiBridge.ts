@@ -74,6 +74,20 @@ import {
   resolveBindingPipe,
   validateExpression,
 } from "./ruleEngine";
+import {
+  apiSavedRequests,
+  executeDraftHeadless,
+  getApiWorkspaceAiSummary,
+  saveApiRequestFromAi,
+} from "./apiStore";
+import {
+  cloneRequestDraft,
+  createDefaultBody,
+  createDefaultRequestDraft,
+  createEmptyKvRow,
+  normalizeHttpMethodInput,
+  parseQueryRowsFromUrl,
+} from "./apiParsers";
 import type {
   AppPreferences,
   AppRule,
@@ -1760,6 +1774,100 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
       };
     }
 
+    case "list_api_collections": {
+      const folderId = asOptString(args, "folder_id", "folderId");
+      const summary = getApiWorkspaceAiSummary();
+      if (folderId) {
+        return {
+          ...summary,
+          requests: summary.requests.filter((r) => r.folderId === folderId),
+        };
+      }
+      return summary;
+    }
+
+    case "save_api_request": {
+      const headers = parseHeadersInput(args.headers);
+      return saveApiRequestFromAi({
+        requestId: asOptString(args, "request_id", "requestId"),
+        name: asOptString(args, "name"),
+        folderName: asOptString(args, "folder_name", "folderName"),
+        method: asOptString(args, "method"),
+        url: asOptString(args, "url"),
+        headers,
+        body: asOptString(args, "body"),
+        bodyMode: asOptString(args, "body_mode", "bodyMode"),
+        preScript: asOptString(args, "pre_script", "preScript"),
+        postScript: asOptString(args, "post_script", "postScript"),
+        curl: asOptString(args, "curl"),
+        openapiJson: asOptString(args, "openapi_json", "openapiJson"),
+        openInUi: asOptBool(args, "open_in_ui", "openInUi"),
+      });
+    }
+
+    case "run_api_request": {
+      const reqId = asOptString(args, "request_id", "requestId")?.trim();
+      const reqName = asOptString(args, "name")?.trim();
+      let saved = reqId ? apiSavedRequests().find((r) => r.id === reqId) : undefined;
+      if (!saved && reqName) {
+        const lc = reqName.toLowerCase();
+        saved = apiSavedRequests().find((r) => r.draft.name.toLowerCase() === lc);
+      }
+      if ((reqId || reqName) && !saved && !asOptString(args, "url")?.trim()) {
+        throw new CapabilityError(404, "resource_not_found", "未找到指定的已保存接口");
+      }
+
+      const draft = saved ? cloneRequestDraft(saved.draft) : createDefaultRequestDraft();
+      const methodOv = asOptString(args, "method")?.trim();
+      const urlOv = asOptString(args, "url")?.trim();
+      const headersOv = parseHeadersInput(args.headers);
+      const bodyOv = asOptString(args, "body");
+      const preOv = asOptString(args, "pre_script", "preScript");
+      const postOv = asOptString(args, "post_script", "postScript");
+      const timeoutOv = asOptNum(args, "timeout_ms", "timeoutMs");
+      const verifyTlsOv = asOptBool(args, "verify_tls", "verifyTls");
+
+      if (methodOv) draft.method = normalizeHttpMethodInput(methodOv);
+      if (urlOv !== undefined) {
+        draft.url = urlOv;
+        draft.params = parseQueryRowsFromUrl(urlOv);
+      }
+      if (headersOv) {
+        draft.headers = headersOv.map((h) => createEmptyKvRow(h.name, h.value));
+      }
+      if (bodyOv !== undefined) {
+        const mode = bodyOv.trim().startsWith("{") || bodyOv.trim().startsWith("[") ? "json" : "raw";
+        draft.body = createDefaultBody(mode, bodyOv);
+      }
+      if (preOv !== undefined) draft.preScript = preOv;
+      if (postOv !== undefined) draft.postScript = postOv;
+      if (timeoutOv !== undefined) draft.options.timeoutMs = Math.max(500, Math.round(timeoutOv));
+      if (verifyTlsOv !== undefined) draft.options.verifyTls = verifyTlsOv;
+
+      if (!draft.url.trim()) {
+        throw new CapabilityError(400, "validation_error", "请提供已保存接口 `request_id`/`name` 或请求 `url`");
+      }
+
+      const res = await executeDraftHeadless(draft);
+      const redact = aiRedactCaptureSecrets();
+      return {
+        ok: res.ok,
+        phase: res.phase,
+        status: res.status,
+        statusText: res.statusText,
+        protocol: res.protocol,
+        finalUrl: redact ? redactUrlQueryParams(res.finalUrl) : res.finalUrl,
+        timing: res.timing,
+        assertions: res.assertions,
+        consoleLogs: res.consoleLogs,
+        envUpdates: res.envUpdates,
+        unresolvedVars: res.unresolvedVars,
+        captureFlowId: res.captureFlowId ?? null,
+        error: res.error ?? null,
+        responseBody: formatBodyForAi(res.responseBody, 16384),
+      };
+    }
+
     default:
       throw new Error(`未知能力 "${tool}"；请先调用 GET /api/ai/capabilities 查看全部支持的能力`);
   }
@@ -1793,6 +1901,11 @@ function buildScopeSnapshot() {
       rules: ruleList.length,
       connections: connections().length,
       capture_flows: capSt.flowCount,
+      api_requests: apiSavedRequests().length,
+    },
+    api: {
+      saved_requests: apiSavedRequests().length,
+      active_env_name: getApiWorkspaceAiSummary().active_env_name,
     },
     capture: {
       running: capSt.running,
@@ -2159,6 +2272,45 @@ function preflightCapability(tool: string, args: JsonObj) {
       const flowId = Math.round(rawId);
       if (!CaptureProxy.exportCurl(flowId)) {
         throw new CapabilityError(404, "resource_not_found", `未找到抓包记录 #${flowId}`);
+      }
+      break;
+    }
+
+    case "list_api_collections":
+      break;
+
+    case "save_api_request": {
+      mutating = true;
+      parseHeadersInput(args.headers);
+      const reqId = asOptString(args, "request_id", "requestId")?.trim();
+      const url = asOptString(args, "url")?.trim();
+      const curl = asOptString(args, "curl")?.trim();
+      const oa = asOptString(args, "openapi_json", "openapiJson")?.trim();
+      if (!reqId && !url && !curl && !oa) {
+        throw new CapabilityError(400, "validation_error", "请提供 `request_id`、`url`、`curl` 或 `openapi_json`");
+      }
+      wouldChange.push(curl ? "导入 cURL 到接口集合" : oa ? "导入 OpenAPI/Postman 集合" : "保存接口请求");
+      break;
+    }
+
+    case "run_api_request": {
+      mutating = true;
+      parseHeadersInput(args.headers);
+      const reqId = asOptString(args, "request_id", "requestId")?.trim();
+      const name = asOptString(args, "name")?.trim();
+      const url = asOptString(args, "url")?.trim();
+      if (reqId || name) {
+        const hit = apiSavedRequests().find(
+          (r) => (reqId && r.id === reqId) || (name && r.draft.name.toLowerCase() === name.toLowerCase()),
+        );
+        if (!hit && !url) {
+          throw new CapabilityError(404, "resource_not_found", "未找到指定接口，请提供有效 `request_id`/`name` 或 `url`");
+        }
+        wouldChange.push(`执行接口「${hit?.draft.name ?? name ?? reqId}」`);
+      } else if (url) {
+        wouldChange.push(`发送临时 API 请求 ${url}`);
+      } else {
+        throw new CapabilityError(400, "validation_error", "请提供 `request_id`/`name` 或 `url`");
       }
       break;
     }

@@ -1808,6 +1808,7 @@ fn extract_target_hint(args: &Value) -> Option<String> {
     for key in [
         "pipe_name",
         "name",
+        "request_id",
         "rule_id",
         "app_id",
         "pipe_id",
@@ -2443,6 +2444,69 @@ fn capabilities() -> &'static [CapDef] {
             parameters: || json!({ "flow_id": "integer (必填，抓包记录 ID)" }),
             examples: || json!([{ "flow_id": 12 }]),
         },
+        CapDef {
+            name: "list_api_collections",
+            category: "api",
+            summary: "列出接口调试工作台的目录树、已保存请求、当前激活环境及环境变量列表（secret 类型变量自动掩码）。",
+            mutating: false,
+            dangerous: false,
+            tags: &["api", "collection", "environment", "list"],
+            keywords: "接口 调试 集合 文件夹 环境变量 列表 api lab collection env list",
+            include_dsl: false,
+            parameters: || json!({
+                "folder_id": "string (可选，按目录 ID 过滤)"
+            }),
+            examples: || json!([{}]),
+        },
+        CapDef {
+            name: "save_api_request",
+            category: "api",
+            summary: "向接口集合新增或更新请求，或解析导入 cURL 命令 / OpenAPI 3.x JSON 规范生成接口集，可选在界面中打开该标签页。",
+            mutating: true,
+            dangerous: false,
+            tags: &["api", "collection", "save", "import", "curl", "openapi"],
+            keywords: "保存 导入 接口 集合 curl openapi swagger save api request collection",
+            include_dsl: false,
+            parameters: || json!({
+                "request_id": "string (可选，传入则更新已有请求)",
+                "name": "string (新增请求时建议提供)",
+                "folder_name": "string (可选，归档文件夹名)",
+                "method": "GET | POST | PUT | PATCH | DELETE | HEAD | OPTIONS | WS",
+                "url": "string (支持 {{变量}} 占位符)",
+                "headers": "object | Array<{name, value}> (可选)",
+                "body": "string (可选)",
+                "body_mode": "none | json | urlencoded | multipart | raw (可选)",
+                "pre_script": "string (可选，QuickJS 前置签名脚本)",
+                "post_script": "string (可选，QuickJS 响应断言/提变量脚本)",
+                "curl": "string (可选，直接传 cURL 命令自动解析导入)",
+                "openapi_json": "string (可选，OpenAPI 3.x / Postman JSON 导入)",
+                "open_in_ui": "boolean (可选，是否在接口调试界面打开)"
+            }),
+            examples: || json!([{ "name": "健康检查", "method": "GET", "url": "{{base_url}}/api/ai/health", "open_in_ui": true }]),
+        },
+        CapDef {
+            name: "run_api_request",
+            category: "api",
+            summary: "使用当前激活环境变量与 quickjs-jit 前置/后置脚本执行指定已保存接口或临时 HTTP/HTTPS 请求，返回状态码、耗时、断言结果与响应体。",
+            mutating: true,
+            dangerous: false,
+            tags: &["api", "run", "test", "script", "assertion"],
+            keywords: "运行 执行 接口 测试 请求 断言 脚本 quickjs run api test request script",
+            include_dsl: false,
+            parameters: || json!({
+                "request_id": "string (可选，按 ID 执行已保存接口)",
+                "name": "string (可选，按名称匹配已保存接口)",
+                "method": "string (临时请求或覆盖方法，如 GET/POST)",
+                "url": "string (无 request_id/name 时必填，支持 {{变量}})",
+                "headers": "object | Array<{name, value}> (可选)",
+                "body": "string (可选)",
+                "pre_script": "string (可选，覆盖前置脚本)",
+                "post_script": "string (可选，覆盖后置断言/提变量脚本)",
+                "timeout_ms": "integer (可选，默认 30000)",
+                "verify_tls": "boolean (可选，默认 true；自签名本地 HTTPS 可传 false)"
+            }),
+            examples: || json!([{ "method": "GET", "url": "https://httpbin.org/get", "post_script": "ctx.test('status 200', () => ctx.expect(ctx.response.status).toBe(200));" }]),
+        },
     ];
     CAPS
 }
@@ -2580,7 +2644,7 @@ fn build_dsl_reference_json() -> Value {
 pub fn render_skill_markdown() -> String {
     r##"---
 name: miowire
-description: 通过 MioWire 本地 HTTP API 发现并操作当前电脑上的网络控流（管道、应用限速、Wirefilter 规则、连接诊断）与网络抓包（MITM 代理启停、二级代理、流量检索、详情分析、重放与 cURL 导出）。能力目录与参数规范由 API 动态发现，不在本 skill 中硬编码端口或全量参数清单。
+description: 通过 MioWire 本地 HTTP API 发现并操作当前电脑上的网络控流（管道、应用限速、Wirefilter 规则、连接诊断）、网络抓包（MITM 代理、重放、cURL 导出）与接口调试（集合、环境变量、QuickJS 脚本测试）。能力目录与参数规范由 API 动态发现，不在本 skill 中硬编码端口或全量参数清单。
 ---
 
 # MioWire AI API
@@ -2592,7 +2656,8 @@ description: 通过 MioWire 本地 HTTP API 发现并操作当前电脑上的网
 - **全局控流与偏好**：查看/启停流量引擎、切换全局直通（Bypass）、设置临时控流倒计时、调整 LAN/DNS 绕过与安全阀配置。
 - **管道与应用限速**：查询、增删改可复用弱网管道与进程/进程树规则（含子进程继承、阻断与目录通配）。
 - **Wirefilter 规则与诊断**：通过 Wirefilter 表达式（与 Wireshark 常用别名）增删改排优先级，校验语法、查询活跃连接并追踪分层命中链路。
-- **网络抓包与请求重放**：查询/启停抓包代理与录制、串联 Clash/v2rayN 二级代理、配置 QUIC 自动降级与透传白名单、检索 HTTP/HTTPS/WS/SSE 请求、分析头/Body/耗时详情、修改重发请求与导出 cURL，并可联动流控规则对指定进程或域名注入弱网。
+- **网络抓包与请求重放**：查询/启停抓包代理与录制、串联 Clash/v2rayN 二级代理、配置 QUIC 自动降级与透传白名单、检索 HTTP/HTTPS/WS/SSE 请求、分析头/Body/耗时详情、修改重发请求与导出 cURL。
+- **接口调试与脚本自动化**：查询/导入（cURL / OpenAPI）接口集合与环境变量，使用内置 `quickjs-jit` 前置/后置脚本发起接口请求、提取环境变量与执行断言。
 
 以上是能力范围概览，完整能力清单、参数 schema 与 DSL 参考均以 API 实时返回为准；调用前必须通过发现接口确认参数，不得猜测未提供的字段或接口。
 
@@ -2704,7 +2769,23 @@ mod tests {
         let caps_v: Value = serde_json::from_str(&caps_raw).unwrap();
         assert_eq!(caps_v["status"], 200);
         let caps_arr = caps_v["body"]["data"]["capabilities"].as_array().unwrap();
-        assert_eq!(caps_arr.len(), 29);
+        assert_eq!(caps_arr.len(), 32);
+
+        let api_rec_raw = local_http_call_sync(
+            port,
+            None,
+            "GET",
+            "/api/ai/capabilities/recommend?intent=%E6%8E%A5%E5%8F%A3",
+            "",
+        );
+        let api_rec_v: Value = serde_json::from_str(&api_rec_raw).unwrap();
+        assert_eq!(api_rec_v["status"], 200);
+        let api_rec_arr = api_rec_v["body"]["data"]["capabilities"].as_array().unwrap();
+        assert!(
+            api_rec_arr
+                .iter()
+                .any(|c| c["name"] == "run_api_request" || c["name"] == "list_api_collections")
+        );
 
         let cap_rec_raw = local_http_call_sync(
             port,
@@ -2871,6 +2952,7 @@ mod tests {
         assert!(skill_md.contains("47320–47329"));
         assert!(skill_md.contains("/api/ai/health"));
         assert!(skill_md.contains("网络抓包"));
+        assert!(skill_md.contains("接口调试"));
         assert!(!skill_md.contains("Authorization: Bearer"));
 
         let stopped = set_enabled_internal(false, false);

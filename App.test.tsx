@@ -3,7 +3,7 @@ import { AgentApi, CaptureProxy, SystemProbe, TrafficEngine } from "miowire-nati
 
 async function switchModeViaDropdown(
   app: Awaited<ReturnType<typeof open>>,
-  target: "抓包模式" | "流控模式",
+  target: "抓包模式" | "流控模式" | "接口调试",
 ) {
   await app.press("label:切换工作模式");
   await app.waitFor(target);
@@ -1091,3 +1091,200 @@ test("Reopen restores last active mode, shaping tab, and sidebar collapse from l
   await switchModeViaDropdown(app, "流控模式");
   await app.waitFor("新建规则 >> nth=0");
 });
+
+test("API Lab workbench: cURL/OpenAPI import, env variables, quickjs-jit scripts, Capture handoff & AI API", async () => {
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 820,
+    colorScheme: "light",
+  });
+
+  await switchModeViaDropdown(app, "接口调试");
+  await app.waitFor("按 Ctrl + Enter 发送请求");
+  await app.waitFor("集合");
+  await app.waitFor("同步到抓包流");
+
+  // 1. Import cURL command + OpenAPI 3.x spec into sidebar tree
+  await app.press("id:api-import-btn");
+  await app.waitFor("导入接口 (cURL / OpenAPI / Postman)");
+  await app.clear("label:导入接口内容输入框");
+  await app.paste("label:导入接口内容输入框", {
+    text: 'curl -X POST "https://demo.example.com/v1/echo?lang=zh" -H "X-Client: MioWire" -d \'{"hello":"world"}\'',
+  });
+  await app.press("label:确认导入接口");
+  await app.waitFor("/v1/echo");
+  await app.waitFor("text:https://demo.example.com/v1/echo?lang=zh");
+
+  await app.press("id:api-import-btn");
+  await app.waitFor("导入接口 (cURL / OpenAPI / Postman)");
+  await app.press("OpenAPI 3.x");
+  await app.clear("label:导入接口内容输入框");
+  await app.paste("label:导入接口内容输入框", {
+    text: JSON.stringify({
+      openapi: "3.0.3",
+      info: { title: "Demo Spec", version: "1.0" },
+      servers: [{ url: "http://127.0.0.1:47320" }],
+      paths: {
+        "/api/ai/health": {
+          get: {
+            tags: ["Health"],
+            summary: "AI Health",
+          },
+        },
+      },
+    }),
+  });
+  await app.press("label:确认导入接口");
+  await app.waitFor("Health");
+  await app.waitFor("AI Health");
+
+  // 2. Environment & Cookie dialog + CodeGen dialog
+  await app.press("id:api-env-btn");
+  await app.waitFor("环境变量与 Cookie 管理");
+  await app.press("Cookie (0)");
+  await app.waitFor("自动携带与保存 Set-Cookie");
+  await app.press("环境变量 (Env)");
+  await app.press("label:关闭对话框");
+
+  await app.press("id:api-codegen-btn");
+  await app.waitFor("生成请求代码");
+  await app.press("Python");
+  await app.press("Rust");
+  await app.press("label:关闭对话框");
+
+  // 3. Bidirectional Capture <-> API Lab roundtrip (when CaptureProxy native API is mounted)
+  let capAvailable = false;
+  try {
+    CaptureProxy.clearFlows();
+    capAvailable = true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.includes("not available in the test file under --target")) {
+      throw err;
+    }
+  }
+
+  if (capAvailable) {
+    try {
+      await switchModeViaDropdown(app, "抓包模式");
+      await app.waitFor("暂无抓包记录，点击左下角「开启抓包」即可开始监听");
+
+      const handoffHar = JSON.stringify({
+        log: {
+          version: "1.2",
+          entries: [
+            {
+              startedDateTime: "2026-12-15T13:00:00.000Z",
+              time: 21,
+              request: {
+                method: "POST",
+                url: "https://handoff.example.com/v1/check?env=staging",
+                httpVersion: "HTTP/2.0",
+                headers: [{ name: "Content-Type", value: "application/json" }],
+                postData: { mimeType: "application/json", text: '{"ping":true}' },
+              },
+              response: {
+                status: 200,
+                httpVersion: "HTTP/2.0",
+                headers: [{ name: "Content-Type", value: "application/json" }],
+                content: { mimeType: "application/json", text: '{"pong":true}' },
+              },
+              timings: { connect: 3, ssl: 5, wait: 10, receive: 3 },
+            },
+          ],
+        },
+      });
+      expect(CaptureProxy.importHar(handoffHar).ok).toBe(true);
+      await app.waitFor("handoff.example.com/v1/check?env=staging");
+      await app.press("handoff.example.com/v1/check?env=staging");
+      await app.waitFor("id:capture-inspector-to-api");
+      await app.press("id:capture-inspector-to-api");
+
+      await app.waitFor("返回抓包");
+      await app.waitFor("text:https://handoff.example.com/v1/check?env=staging");
+      await app.press("返回抓包");
+      await app.waitFor("handoff.example.com/v1/check?env=staging");
+    } finally {
+      CaptureProxy.clearFlows();
+    }
+  }
+
+  // 4. AI Local API Phase 2 (list_api_collections, save_api_request, run_api_request with quickjs-jit)
+  let apiCfg: ReturnType<typeof AgentApi.startEphemeral> | null = null;
+  try {
+    apiCfg = AgentApi.startEphemeral();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.includes("not available in the test file under --target")) {
+      throw err;
+    }
+  }
+
+  if (apiCfg) {
+    const apiPort = apiCfg.status.boundPort;
+    const instanceId = apiCfg.status.instanceId;
+    const apiCall = async (method: string, path: string, body?: Record<string, unknown>) => {
+      const raw = await AgentApi.localHttpCall(
+        apiPort,
+        method,
+        path,
+        body ? JSON.stringify(body) : "",
+      );
+      return JSON.parse(raw) as {
+        status: number;
+        body: { ok: boolean; data: Record<string, unknown>; error: Record<string, unknown> | null };
+      };
+    };
+
+    try {
+      const rec = await apiCall("GET", "/api/ai/capabilities/recommend?intent=%E6%8E%A5%E5%8F%A3");
+      expect(rec.status).toBe(200);
+      const recCaps = rec.body.data.capabilities as Array<{ name: string }>;
+      expect(recCaps.some((c) => c.name === "run_api_request")).toBe(true);
+
+      const savedRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "save_api_request",
+        arguments: {
+          name: "AI 健康检查",
+          folder_name: "AI 自测集",
+          method: "GET",
+          url: `http://127.0.0.1:${apiPort}/api/ai/health`,
+        },
+      });
+      expect(savedRes.status).toBe(200);
+
+      const listRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "list_api_collections",
+        arguments: {},
+      });
+      expect(listRes.status).toBe(200);
+      const savedRequests = listRes.body.data.requests as Array<{ name: string }>;
+      expect(savedRequests.some((r) => r.name === "AI 健康检查")).toBe(true);
+
+      const runRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "run_api_request",
+        arguments: {
+          method: "GET",
+          url: `http://127.0.0.1:${apiPort}/api/ai/health`,
+          pre_script: 'ctx.request.headers.set("X-Test-Sig", ctx.crypto.sha256("miowire"));',
+          post_script:
+            'const body = ctx.response.json(); ctx.env.set("svc_name", body.data.service); ctx.test("status 200", () => ctx.expect(ctx.response.status).toBe(200)); ctx.test("service miowire", () => ctx.expect(body.data.service).toBe("miowire"));',
+        },
+      });
+      expect(runRes.status).toBe(200);
+      expect(runRes.body.data.status).toBe(200);
+      const assertions = runRes.body.data.assertions as Array<{ name: string; passed: boolean }>;
+      expect(assertions.length).toBe(2);
+      expect(assertions.every((a) => a.passed)).toBe(true);
+      const envUpdates = runRes.body.data.envUpdates as Array<{ key: string; value?: string | null }>;
+      expect(envUpdates.find((u) => u.key === "svc_name")?.value).toBe("miowire");
+    } finally {
+      AgentApi.stopEphemeral();
+      AgentApi.clearHistory();
+      CaptureProxy.clearFlows();
+    }
+  }
+}, 120_000);

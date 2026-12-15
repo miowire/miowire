@@ -380,6 +380,7 @@ export type AnimatedNavIconKind =
   | "filter"
   | "activity"
   | "layers"
+  | "send"
   | "settings";
 
 export interface AnimatedNavIconProps {
@@ -771,6 +772,44 @@ function AnimatedSettingsIcon(props: Omit<AnimatedNavIconProps, "kind">) {
   );
 }
 
+function AnimatedSendIcon(props: Omit<AnimatedNavIconProps, "kind">) {
+  const offset = createAnimatedValue(0);
+  let lastTrigger = 0;
+
+  effect(() => {
+    const n = props.trigger();
+    if (n <= 0 || n === lastTrigger) return;
+    lastTrigger = n;
+    if (reduceMotion()) {
+      offset.set(0);
+      return;
+    }
+    offset.set(0);
+    void offset.timing(1, { duration: 150 }).then(({ finished }) => {
+      if (!finished) return;
+      void offset.spring(0, { damping: 14, stiffness: 280 });
+    });
+  });
+
+  const size = () => props.size ?? 16;
+  const strokeWidth = () => props.strokeWidth ?? 1.8;
+
+  return (
+    <Canvas
+      class={props.class}
+      style={{ width: size(), height: size() }}
+      draw={(cx, dim) => {
+        setupNavIconCanvas(cx, dim, props.color, props.tone, strokeWidth(), 0.06);
+        cx.save();
+        cx.translate(offset.mul(1.8), offset.mul(-1.8));
+        cx.stroke(new Path2D("M22 2L11 13"));
+        cx.stroke(new Path2D("M22 2L15 22L11 13L2 9L22 2Z"));
+        cx.restore();
+      }}
+    />
+  );
+}
+
 /** Single-shot vector animations (mirroring MioBox nav icons) for all sidebar tabs. */
 export function AnimatedNavIcon(props: AnimatedNavIconProps): JSX.Element {
   switch (props.kind) {
@@ -786,6 +825,8 @@ export function AnimatedNavIcon(props: AnimatedNavIconProps): JSX.Element {
       return <AnimatedActivityIcon {...props} />;
     case "layers":
       return <AnimatedLayersIcon {...props} />;
+    case "send":
+      return <AnimatedSendIcon {...props} />;
     case "settings":
       return <AnimatedSettingsIcon {...props} />;
   }

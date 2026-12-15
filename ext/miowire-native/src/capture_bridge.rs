@@ -158,7 +158,7 @@ pub struct CaptureReplayResult {
 static CA_TRUSTED_CACHE: AtomicBool = AtomicBool::new(false);
 static CA_PROBED_ONCE: AtomicBool = AtomicBool::new(false);
 
-fn controller() -> Result<&'static Arc<ProxyController>, String> {
+pub(crate) fn shared_controller() -> Result<&'static Arc<ProxyController>, String> {
     static CTRL: OnceLock<Result<Arc<ProxyController>, String>> = OnceLock::new();
     let res = CTRL.get_or_init(|| {
         let plat = current_platform();
@@ -171,6 +171,10 @@ fn controller() -> Result<&'static Arc<ProxyController>, String> {
         Ok(c) => Ok(c),
         Err(e) => Err(e.clone()),
     }
+}
+
+fn controller() -> Result<&'static Arc<ProxyController>, String> {
+    shared_controller()
 }
 
 fn last_error_slot() -> &'static Mutex<Option<String>> {
@@ -269,7 +273,7 @@ fn map_summary(s: miowire_proxy::FlowSummary) -> CaptureFlowSummary {
     }
 }
 
-fn map_headers(list: Vec<miowire_proxy::HeaderEntry>) -> Vec<CaptureHeaderEntry> {
+pub(crate) fn map_headers(list: Vec<miowire_proxy::HeaderEntry>) -> Vec<CaptureHeaderEntry> {
     list.into_iter()
         .map(|h| CaptureHeaderEntry {
             name: h.name,
@@ -278,7 +282,7 @@ fn map_headers(list: Vec<miowire_proxy::HeaderEntry>) -> Vec<CaptureHeaderEntry>
         .collect()
 }
 
-fn map_body_view(b: miowire_proxy::BodyPayloadView) -> CaptureBodyView {
+pub(crate) fn map_body_view(b: miowire_proxy::BodyPayloadView) -> CaptureBodyView {
     CaptureBodyView {
         size_bytes: b.size_bytes as f64,
         truncated: b.truncated,

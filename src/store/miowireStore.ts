@@ -832,7 +832,7 @@ function currentNavReturnEntry(): NavBackEntry {
   } else {
     label = "返回概览";
   }
-  return { tab, pipeId, appId, ruleId, label };
+  return { mode: appMode(), tab, pipeId, appId, ruleId, label };
 }
 
 export function navigateTab(tab: NavTab): void {
@@ -899,6 +899,10 @@ export function openRuleDetail(id: string, opts?: { pushBack?: boolean }): void 
     navBackStack.update((list) => [...list.slice(-11), entry]);
   }
   inspectedConnectionId.set(null);
+  if (appMode() !== "shaping") {
+    modeSwitchedBeforeHydration = true;
+    appMode.set("shaping");
+  }
   activeTab.set("rules");
   selectedRuleId.set(id);
 }

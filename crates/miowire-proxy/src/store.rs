@@ -1115,7 +1115,7 @@ fn format_hex_preview(bytes: &[u8], limit: usize) -> String {
     out
 }
 
-fn build_body_view(
+pub(crate) fn build_body_view(
     raw: &[u8],
     size_bytes: u64,
     truncated_spool: bool,
