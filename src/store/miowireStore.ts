@@ -805,12 +805,17 @@ export function updatePreferences(patch: Partial<AppPreferences>): void {
 }
 
 function currentNavReturnEntry(): NavBackEntry {
+  const mode = appMode();
   const tab = activeTab();
   const pipeId = selectedPipeId();
   const appId = selectedAppId();
   const ruleId = selectedRuleId();
   let label = "返回";
-  if (tab === "pipes" && pipeId) {
+  if (mode === "api" && tab !== "settings") {
+    label = "返回接口调试";
+  } else if (mode === "capture" && tab !== "settings") {
+    label = "返回抓包";
+  } else if (tab === "pipes" && pipeId) {
     const p = pipes().find((x) => x.id === pipeId);
     label = p ? `返回 ${p.name}` : "返回管道";
   } else if (tab === "pipes") {
@@ -832,18 +837,25 @@ function currentNavReturnEntry(): NavBackEntry {
   } else {
     label = "返回概览";
   }
-  return { mode: appMode(), tab, pipeId, appId, ruleId, label };
+  return { mode, tab, pipeId, appId, ruleId, label };
 }
 
 export function navigateTab(tab: NavTab): void {
-  navBackStack.set([]);
   navigatedBeforeHydration = true;
-  if (tab !== "settings") {
-    modeSwitchedBeforeHydration = true;
-    lastShapingTab.set(tab);
-    appMode.set("shaping");
-    updateLocals({ lastAppMode: "shaping", lastShapingTab: tab }, { immediate: true });
+  if (tab === "settings") {
+    if (activeTab() !== "settings") {
+      navBackStack.set([currentNavReturnEntry()]);
+    }
+    activeTab.set("settings");
+    inspectedConnectionId.set(null);
+    return;
   }
+
+  navBackStack.set([]);
+  modeSwitchedBeforeHydration = true;
+  lastShapingTab.set(tab);
+  appMode.set("shaping");
+  updateLocals({ lastAppMode: "shaping", lastShapingTab: tab }, { immediate: true });
   activeTab.set(tab);
   selectedPipeId.set(null);
   selectedAppId.set(null);
@@ -852,6 +864,15 @@ export function navigateTab(tab: NavTab): void {
   if (uiActive() && (tab === "connections" || tab === "apps" || tab === "overview")) {
     void telemetryPollFn?.();
   }
+}
+
+export function exitSettingsView(): void {
+  if (activeTab() !== "settings") return;
+  if (navBackStack().length > 0) {
+    popNavBack();
+    return;
+  }
+  activeTab.set(lastShapingTab());
 }
 
 export function switchAppMode(mode: AppMode): void {

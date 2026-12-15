@@ -53,6 +53,7 @@ import {
   dismissToast,
   driverStatus,
   engineRunning,
+  exitSettingsView,
   globalBypass,
   globalExpiresAt,
   helperInstalled,
@@ -264,7 +265,10 @@ export function AppShell() {
     "mod+1": () => switchAppMode("shaping"),
     "mod+2": () => switchAppMode("capture"),
     "mod+3": () => switchAppMode("api"),
-    "mod+,": () => navigateTab("settings"),
+    "mod+,": () => {
+      if (activeTab() === "settings") exitSettingsView();
+      else navigateTab("settings");
+    },
     "alt+left": () => popNavBack(),
     "mod+shift+p": () => toggleGlobalBypass(),
   });
@@ -356,10 +360,20 @@ export function AppShell() {
     }
     if (topBack) {
       const navItem = NAV_ITEMS.find((n) => n.id === tab);
+      const title =
+        tab === "settings"
+          ? t("navSettings")
+          : appMode() === "capture"
+            ? t("modeCapture")
+            : appMode() === "api"
+              ? activeApiTab().draft.name || t("modeApiFull")
+              : navItem
+                ? t(navItem.labelKey)
+                : "MioWire";
       return {
         backLabel: topBack.label,
         backAccessibilityLabel: topBack.label,
-        title: navItem ? t(navItem.labelKey) : "MioWire",
+        title,
         onBack: popNavBack,
       };
     }
@@ -672,6 +686,23 @@ export function AppShell() {
             ) : (
               <View class="flex-col items-center gap-1 shrink-0">
                 <View
+                  role="tab"
+                  accessible
+                  accessibilityLabel="返回接口调试"
+                  tooltip={<UiTooltip text={t("modeApi")} placement="right" />}
+                  onPress={() => {
+                    if (activeTab() === "settings") {
+                      exitSettingsView();
+                    } else {
+                      bumpNavIcon("apiMode");
+                    }
+                  }}
+                  style={activeTab() !== "settings" ? { backgroundColor: accent().softBg } : undefined}
+                  class="w-[36px] h-[36px] rounded-[9px] items-center justify-center hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-all duration-150"
+                >
+                  <Icon name="send" size={15} color={activeTab() !== "settings" ? accent().icon : dark() ? "#AEAEB2" : "#515156"} />
+                </View>
+                <View
                   role="button"
                   accessible
                   accessibilityLabel={t("apiSidebarNewHttp")}
@@ -680,10 +711,9 @@ export function AppShell() {
                     createNewApiTab();
                     if (activeTab() === "settings") switchAppMode("api");
                   }}
-                  style={activeTab() !== "settings" ? { backgroundColor: accent().softBg } : undefined}
                   class="w-[36px] h-[36px] rounded-[9px] items-center justify-center hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-all duration-150"
                 >
-                  <Icon name="plus" size={16} color={activeTab() !== "settings" ? accent().icon : dark() ? "#AEAEB2" : "#515156"} />
+                  <Icon name="plus" size={16} color={dark() ? "#AEAEB2" : "#515156"} />
                 </View>
                 <View
                   role="button"
@@ -860,7 +890,7 @@ export function AppShell() {
               tooltip={<UiTooltip text={t("navSettings")} placement="right" />}
               onPress={() => {
                 if (activeTab() === "settings") {
-                  bumpNavIcon("settings");
+                  exitSettingsView();
                 } else {
                   navigateTab("settings");
                 }
@@ -1197,6 +1227,26 @@ export function AppShell() {
             </View>
           ) : (
             <View class="flex-1 flex-col gap-1.5 min-h-0">
+              {activeTab() === "settings" && (
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel="返回接口工作台"
+                  onPress={exitSettingsView}
+                  class="h-[30px] px-2.5 rounded-[8px] bg-[#007AFF]/12 hover:bg-[#007AFF]/18 dark:bg-[#0A84FF]/18 dark:hover:bg-[#0A84FF]/26 border border-[#007AFF]/25 flex-row items-center justify-between gap-1.5 shrink-0"
+                >
+                  <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+                    <Icon name="chevronLeft" size={12} color={accent().icon} />
+                    <Text class="text-[11.5px] font-semibold truncate" style={{ color: accent().icon }}>
+                      返回接口工作台
+                    </Text>
+                  </View>
+                  <Text class="text-[10px] text-[#8E8E93] shrink-0" style={TABULAR_NUMS_STYLE}>
+                    {apiTabs().length} Tab
+                  </Text>
+                </View>
+              )}
+
               {/* Row 1: Environment Switcher + New Request Menu + Import */}
               <View class="flex-row items-center gap-1 shrink-0">
                 <View class="flex-1 min-w-0">
@@ -1347,33 +1397,26 @@ export function AppShell() {
                 </View>
               )}
 
-              {/* Row 2: Collections / History Switcher */}
-              <View class="flex-row items-center gap-1 shrink-0">
-                <AppleSegmented<"collections" | "history">
-                  size="sm"
-                  class="flex-1 min-w-0"
-                  value={apiSidebarSection()}
-                  options={[
-                    { value: "collections", label: t("apiSidebarCollections") },
-                    {
-                      value: "history",
-                      label:
-                        apiHistory().length > 0
-                          ? `${t("apiSidebarHistory")} (${apiHistory().length})`
-                          : t("apiSidebarHistory"),
-                    },
-                  ]}
-                  onChange={(sec) => apiSidebarSection.set(sec)}
-                />
-                {apiSidebarSection() === "history" && apiHistory().length > 0 && (
-                  <UiToolbarIconButton
-                    icon="trash"
-                    accessibilityLabel="清空调试历史"
-                    tooltip="清空调试历史"
-                    onPress={() => apiHistory.set([])}
-                  />
-                )}
-              </View>
+              {/* Row 2: Collections / History Switcher (Fixed Full-Width, No Shift) */}
+              <AppleSegmented<"collections" | "history">
+                size="sm"
+                class="w-full shrink-0"
+                value={apiSidebarSection()}
+                options={[
+                  { value: "collections", label: t("apiSidebarCollections") },
+                  {
+                    value: "history",
+                    label:
+                      apiHistory().length > 0
+                        ? `${t("apiSidebarHistory")} (${apiHistory().length})`
+                        : t("apiSidebarHistory"),
+                  },
+                ]}
+                onChange={(sec) => {
+                  apiSidebarSection.set(sec);
+                  if (activeTab() === "settings") exitSettingsView();
+                }}
+              />
 
               {/* Row 3: Search Filter + Locate Active Tab */}
               <View class="flex-row items-center gap-1 shrink-0">
@@ -1493,6 +1536,26 @@ export function AppShell() {
                   );
                 })()}
               </Scroll>
+
+              {apiSidebarSection() === "history" && apiHistory().length > 0 && (
+                <View class="pt-1 border-t border-black/[0.05] dark:border-white/[0.06] px-1 flex-row items-center justify-between gap-2 shrink-0">
+                  <Text class="text-[11px] text-[#8E8E93]" style={TABULAR_NUMS_STYLE}>
+                    共 {apiHistory().length} 条历史记录
+                  </Text>
+                  <View
+                    role="button"
+                    accessible
+                    accessibilityLabel="清空调试历史"
+                    onPress={() => apiHistory.set([])}
+                    class="px-2 py-1 rounded-[6px] flex-row items-center gap-1 hover:bg-[#FF3B30]/10 dark:hover:bg-[#FF453A]/16"
+                  >
+                    <Icon name="trash" size={11} color={dark() ? "#FF6961" : "#D70015"} />
+                    <Text class="text-[11px] font-medium text-[#D70015] dark:text-[#FF6961]">
+                      清空历史
+                    </Text>
+                  </View>
+                </View>
+              )}
             </View>
           )}
 
@@ -1806,7 +1869,7 @@ export function AppShell() {
             accessibilityLabel="设置"
             onPress={() => {
               if (activeTab() === "settings") {
-                bumpNavIcon("settings");
+                exitSettingsView();
               } else {
                 navigateTab("settings");
               }
@@ -1835,9 +1898,16 @@ export function AppShell() {
               </Text>
             </View>
 
-            {(updatePhase() === "available" || updatePhase() === "ready") && (
+            {activeTab() === "settings" ? (
+              <View class="flex-row items-center gap-0.5 px-1.5 py-0.5 rounded-[5px] bg-black/[0.06] dark:bg-white/[0.10] shrink-0">
+                <Icon name="chevronLeft" size={10.5} color={accent().icon} />
+                <Text class="text-[10.5px] font-semibold" style={{ color: accent().icon }}>
+                  返回
+                </Text>
+              </View>
+            ) : (updatePhase() === "available" || updatePhase() === "ready") ? (
               <View class="w-2 h-2 rounded-full bg-[#007AFF] dark:bg-[#0A84FF] shrink-0" />
-            )}
+            ) : null}
           </View>
         </View>
       </View>

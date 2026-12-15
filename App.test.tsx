@@ -891,7 +891,6 @@ test("Capture UI v3 workbench interactive & visual QA", async () => {
     width: 1280,
     height: 820,
     colorScheme: "light",
-    platform: "windows",
   });
 
   const snap = async (filename: string) => {
@@ -1372,6 +1371,24 @@ test("API Lab workbench: cURL/OpenAPI import, env variables, quickjs-jit scripts
       await app.waitFor("••••••");
       await app.press("耗时");
       await app.waitFor("服务端处理 (TTFB)");
+
+      // History segmented fixed-width + bottom clear bar & effortless Settings return round-trip
+      const segBefore = app.layout("label:分段选择 >> nth=0");
+      await app.press("历史 (1)");
+      await app.waitFor("清空历史");
+      const segAfter = app.layout("label:分段选择 >> nth=0");
+      expect(Math.abs(segAfter!.width - segBefore!.width)).toBeLessThan(1);
+      await app.press("集合");
+
+      await app.press("label:设置");
+      await app.waitFor("返回接口调试");
+      await app.waitFor("返回接口工作台");
+      await app.press("返回接口调试");
+      await app.waitFor("200 OK");
+      await app.press("label:设置");
+      await app.waitFor("通用与外观");
+      await app.press("label:设置");
+      await app.waitFor("200 OK");
     } finally {
       AgentApi.stopEphemeral();
       AgentApi.clearHistory();
