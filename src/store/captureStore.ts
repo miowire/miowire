@@ -661,8 +661,6 @@ export function importCaptureHarAction(harText: string): boolean {
     refreshCaptureFlowsNow(true);
     if (res.ok) {
       harImportDialogOpen.set(false);
-      const first = captureFlows()[0];
-      if (first) selectCaptureFlowAction(first.id);
     }
     pushToast({
       title: res.ok ? "HAR 导入成功" : "HAR 导入失败",

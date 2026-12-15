@@ -1048,6 +1048,7 @@ export const UiSelect = AppleSelect;
 export interface SegmentedOption<T extends string> {
   value: T;
   label: string;
+  testID?: string;
 }
 
 export function AppleSegmented<T extends string>(props: {
@@ -1120,6 +1121,7 @@ export function AppleSegmented<T extends string>(props: {
         const active = () => props.value === opt.value;
         return (
           <View
+            testID={opt.testID}
             role="tab"
             accessible
             accessibilityLabel={opt.label}
@@ -1305,6 +1307,34 @@ export function AppleDrawer(props: {
             {props.footer}
           </View>
         )}
+      </View>
+    </Dialog>
+  );
+}
+
+export function UiFloatingDrawer(props: {
+  open: boolean;
+  onClose: () => void;
+  accessibilityLabel: string;
+  widthClass?: string;
+  children?: JSX.Element;
+}) {
+  return (
+    <Dialog
+      open={props.open}
+      onOpenChange={({ open }) => {
+        if (!open) props.onClose();
+      }}
+      accessibilityLabel={props.accessibilityLabel}
+      backdropClass="bg-black/[0.12] dark:bg-black/[0.36]"
+      class="w-full h-full flex-row justify-end pt-[46px] pr-3 pb-3 pl-8 pointer-events-none"
+    >
+      <View
+        class={`pointer-events-auto relative ${
+          props.widthClass ?? "w-[740px] max-w-[84%]"
+        } h-full flex-col rounded-[14px] overflow-hidden bg-white dark:bg-[#1E1E22] border border-black/[0.09] dark:border-white/[0.12] shadow-[0_16px_48px_rgba(0,0,0,0.22)] dark:shadow-[0_18px_54px_rgba(0,0,0,0.58)]`}
+      >
+        {props.children}
       </View>
     </Dialog>
   );

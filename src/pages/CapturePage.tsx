@@ -11,7 +11,7 @@ import {
   UiBadge,
   UiButton,
   UiDialog,
-  UiEmpty,
+  UiFloatingDrawer,
   UiHelpPopover,
   UiInput,
   UiMenu,
@@ -46,13 +46,10 @@ import {
   captureConfig,
   captureFlows,
   captureHostFilter,
-  captureInspectorMode,
-  captureInspectorSize,
   captureProcessFilter,
   captureSearch,
   captureSearchBody,
   captureSort,
-  captureSplitAxis,
   captureStatus,
   captureTotalCount,
   captureViewMode,
@@ -77,24 +74,29 @@ import {
   sendEditedReplayAction,
   shapeHostFromCapture,
   shapeProcessFromCapture,
-  toggleCaptureProxyAction,
-  toggleCaptureRecordingAction,
   uninstallCaptureCaAction,
   updateCaptureConfigAction,
   updateCaptureUiPrefs,
   upstreamDialogOpen,
   type CaptureCategory,
-  type CaptureInspectorMode,
   type CaptureViewMode,
 } from "../store/captureStore";
 import { driverStatus, pushToast } from "../store/miowireStore";
 import { t } from "../i18n";
 
-type InspectorTab = "overview" | "request" | "response" | "messages" | "timing";
-type SplitMetaTab = "io" | "overview" | "messages";
+type InspectorTab = "response" | "request" | "split" | "overview" | "messages";
 type ReqSubTab = "params" | "headers" | "cookies" | "body";
 type RespSubTab = "body" | "headers" | "cookies" | "preview";
 type BodyViewMode = "pretty" | "raw" | "hex";
+
+// Hoisted drawer/pane UI state so Dialog child re-evaluations never reset active tabs/modes
+const drawerInspectorTab = signal<InspectorTab>("response");
+const drawerWide = signal<boolean>(false);
+const reqPaneSubTab = signal<ReqSubTab>("headers");
+const respPaneSubTab = signal<RespSubTab>("body");
+const payloadBodyMode = signal<BodyViewMode>("pretty");
+const payloadBodyWrap = signal<boolean>(true);
+const sseAggregatedMode = signal<boolean>(false);
 
 interface FlowTableRowData {
   [key: string]: unknown;
@@ -264,14 +266,14 @@ function KeyValueTablePane(props: {
         <Scroll class="flex-1 min-h-0" contentClass="flex-col">
           {props.entries.map((item, idx) => (
             <View
-              class={`px-2.5 py-1 flex-row items-start gap-2.5 border-b border-black/[0.035] dark:border-white/[0.045] ${
+              class={`px-3 py-1.5 flex-row items-start gap-3 border-b border-black/[0.035] dark:border-white/[0.045] ${
                 idx % 2 === 1 ? "bg-black/[0.015] dark:bg-white/[0.02]" : ""
               }`}
             >
-              <Text class="w-[136px] shrink-0 text-[11.5px] font-semibold text-[#515156] dark:text-[#AEAEB2]">
+              <Text class="w-[180px] shrink-0 text-[12px] font-semibold text-[#515156] dark:text-[#AEAEB2]">
                 {item.name}
               </Text>
-              <Text class="flex-1 min-w-0 text-[11.5px] font-mono text-[#1D1D1F] dark:text-[#F5F5F7]">
+              <Text class="flex-1 min-w-0 text-[12px] font-mono text-[#1D1D1F] dark:text-[#F5F5F7]">
                 {item.value || "(empty)"}
               </Text>
             </View>
@@ -286,8 +288,8 @@ function PayloadCodePane(props: {
   body: CaptureFlowDetail["requestBody"];
   findPlaceholder?: string;
 }) {
-  const mode = signal<BodyViewMode>("pretty");
-  const wrap = signal<boolean>(true);
+  const mode = payloadBodyMode;
+  const wrap = payloadBodyWrap;
   const findQuery = signal<string>("");
   const searchResult = signal<EditorSearchResult>({ count: 0, current: null });
   let editorRef: EditorRef | null = null;
@@ -333,7 +335,7 @@ function PayloadCodePane(props: {
           <UiInput
             compact
             clearable
-            class="w-[118px]"
+            class="w-[156px]"
             icon="search"
             value={findQuery()}
             placeholder={props.findPlaceholder ?? t("captureBodySearchPlaceholder")}
@@ -470,7 +472,7 @@ function ImagePreviewPane(props: { body: CaptureFlowDetail["responseBody"] }) {
 }
 
 function RequestSubPane(props: { detail: CaptureFlowDetail }) {
-  const active = signal<ReqSubTab>("headers");
+  const active = reqPaneSubTab;
   const d = () => props.detail;
 
   const effectiveTab = (): ReqSubTab => {
@@ -553,7 +555,7 @@ function RequestSubPane(props: { detail: CaptureFlowDetail }) {
 }
 
 function ResponseSubPane(props: { detail: CaptureFlowDetail }) {
-  const active = signal<RespSubTab>("body");
+  const active = respPaneSubTab;
   const d = () => props.detail;
   const hasImage = () => Boolean(d().responseBody.imageDataUri);
 
@@ -727,7 +729,7 @@ function OverviewAndTimingPane(props: { detail: CaptureFlowDetail }) {
 }
 
 function MessagesStreamPane(props: { detail: CaptureFlowDetail }) {
-  const sseAggregated = signal<boolean>(false);
+  const sseAggregated = sseAggregatedMode;
   const d = () => props.detail;
 
   return (
@@ -813,41 +815,79 @@ function MessagesStreamPane(props: { detail: CaptureFlowDetail }) {
   );
 }
 
-function FlowInspectorPane(props: { detail: CaptureFlowDetail }) {
-  const splitSubView = signal<SplitMetaTab>("io");
-  const inspectorTab = signal<InspectorTab>("response");
+function FlowInspectorDrawerBody(props: {
+  getDetail: () => CaptureFlowDetail;
+  hasPrev: () => boolean;
+  hasNext: () => boolean;
+  onPrev: () => void;
+  onNext: () => void;
+  wide: () => boolean;
+  onToggleWide: () => void;
+}) {
+  const inspectorTab = drawerInspectorTab;
   const dark = () => isDark();
+  const accent = () => useAccentPalette();
 
-  const d = () => props.detail;
-  const s = () => d().summary;
-  const hasMessages = () =>
-    d().wsFrames.length > 0 ||
-    d().sseEvents.length > 0 ||
-    s().protocol === "WS" ||
-    s().protocol === "SSE";
+  const det = props.getDetail;
+  const s = () => det().summary;
+  const hasMessages = () => {
+    const d = det();
+    const sum = d.summary;
+    return (
+      d.wsFrames.length > 0 ||
+      d.sseEvents.length > 0 ||
+      sum.protocol === "WS" ||
+      sum.protocol === "SSE"
+    );
+  };
 
-  const tabOptions = (): Array<{ value: InspectorTab; label: string }> => {
-    const base: Array<{ value: InspectorTab; label: string }> = [
-      { value: "overview", label: t("captureTabOverview") },
-      { value: "request", label: t("captureTabRequest") },
-      { value: "response", label: t("captureTabResponse") },
+  const tabOptions = (): Array<{ value: InspectorTab; label: string; testID: string }> => {
+    const d = det();
+    const base: Array<{ value: InspectorTab; label: string; testID: string }> = [
+      { value: "response", label: t("captureTabResponse"), testID: "capture-tab-response" },
+      { value: "request", label: t("captureTabRequest"), testID: "capture-tab-request" },
+      { value: "split", label: t("captureInspectorSplitTab"), testID: "capture-tab-split" },
+      { value: "overview", label: t("captureInspectorOverviewTiming"), testID: "capture-tab-overview" },
     ];
     if (hasMessages()) {
-      base.push({ value: "messages", label: t("captureTabMessages") });
+      base.push({
+        value: "messages",
+        label: `WS/SSE (${d.wsFrames.length + d.sseEvents.length})`,
+        testID: "capture-tab-messages",
+      });
     }
-    base.push({ value: "timing", label: t("captureTabTiming") });
     return base;
   };
 
+  const activeTab = (): InspectorTab =>
+    inspectorTab() === "messages" && !hasMessages() ? "response" : inspectorTab();
+
   return (
-    <View class={`flex-1 min-w-0 min-h-0 rounded-[12px] ${cardSurfaceClass()} flex-col overflow-hidden`}>
-      {/* Compact 2-Row Inspector Header */}
-      <View class="px-3 py-2 border-b border-black/[0.06] dark:border-white/[0.07] flex-col gap-1.5 shrink-0">
-        {/* Row 1: Badges + Process chip + Icon-Only Action Strip */}
+    <View class="flex-1 min-h-0 flex-col">
+      {/* Drawer Header: Row 1 Stepping + Badges + Actions | Row 2 Full-Width URL | Row 3 Reqable-style Tab Bar */}
+      <View class="px-3.5 pt-2.5 border-b border-black/[0.06] dark:border-white/[0.08] flex-col gap-2 shrink-0">
         <View class="flex-row items-center justify-between gap-2">
           <View class="flex-row items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+            <View class="flex-row items-center gap-0.5 pr-1 border-r border-black/[0.08] dark:border-white/[0.10] shrink-0">
+              <UiToolbarIconButton
+                testID="capture-drawer-prev"
+                icon="chevronUp"
+                disabled={!props.hasPrev()}
+                accessibilityLabel={t("captureInspectorPrevFlow")}
+                tooltip={t("captureInspectorPrevFlow")}
+                onPress={props.onPrev}
+              />
+              <UiToolbarIconButton
+                testID="capture-drawer-next"
+                icon="chevronDown"
+                disabled={!props.hasNext()}
+                accessibilityLabel={t("captureInspectorNextFlow")}
+                tooltip={t("captureInspectorNextFlow")}
+                onPress={props.onNext}
+              />
+            </View>
             <UiBadge label={`#${s().id}`} tone="neutral" />
-            <Text class="text-[12px] font-bold shrink-0" style={{ color: methodColor(s().method, dark()) }}>
+            <Text class="text-[12.5px] font-bold shrink-0" style={{ color: methodColor(s().method, dark()) }}>
               {s().method}
             </Text>
             <UiBadge
@@ -855,9 +895,12 @@ function FlowInspectorPane(props: { detail: CaptureFlowDetail }) {
               tone={statusTone(s().status, s().state)}
             />
             <UiBadge label={s().protocol} tone={protocolTone(s().protocol)} />
+            <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D] shrink-0" style={TABULAR_NUMS_STYLE}>
+              ↓ {formatBytesCompact(s().respBytes)} · {s().state === "active" ? "..." : `${s().durationMs}ms`}
+            </Text>
             {Boolean(s().processName) && (
               <Text class="text-[11px] text-[#5C5C62] dark:text-[#8E8E93] truncate ml-0.5">
-                {s().processName}
+                · {s().processName}
               </Text>
             )}
           </View>
@@ -877,7 +920,7 @@ function FlowInspectorPane(props: { detail: CaptureFlowDetail }) {
               icon="edit"
               accessibilityLabel={t("captureActionEditRepeat")}
               tooltip={t("captureActionEditRepeat")}
-              onPress={() => openEditRepeatDialog(d())}
+              onPress={() => openEditRepeatDialog(det())}
             />
             <UiToolbarIconButton
               testID="capture-inspector-curl"
@@ -885,22 +928,6 @@ function FlowInspectorPane(props: { detail: CaptureFlowDetail }) {
               accessibilityLabel={t("captureActionCopyCurl")}
               tooltip={t("captureActionCopyCurl")}
               onPress={() => void copyCaptureCurlAction(s().id)}
-            />
-            <UiToolbarIconButton
-              testID="capture-inspector-mode"
-              icon="layers"
-              active={captureInspectorMode() === "tabs"}
-              accessibilityLabel="切换双栏与标签页视图"
-              tooltip={
-                captureInspectorMode() === "split"
-                  ? "当前双栏对比（点击切换单标签页）"
-                  : "当前单标签页（点击切换双栏对比）"
-              }
-              onPress={() =>
-                updateCaptureUiPrefs({
-                  inspectorMode: captureInspectorMode() === "split" ? "tabs" : "split",
-                })
-              }
             />
             <UiMenu
               align="end"
@@ -946,105 +973,151 @@ function FlowInspectorPane(props: { detail: CaptureFlowDetail }) {
                   onSelect={() => addBypassHostFromCapture(s().host)}
                 />
               )}
+              <UiMenuSeparator />
+              <UiMenuItem
+                label="删除此条记录"
+                icon="trash"
+                destructive
+                onSelect={() => deleteCaptureFlowAction(s().id)}
+              />
             </UiMenu>
 
             <UiToolbarIconButton
+              testID="capture-drawer-wide"
+              icon="columns"
+              active={props.wide()}
+              accessibilityLabel={t("captureInspectorWideToggle")}
+              tooltip={props.wide() ? "恢复标准详情宽度" : "加宽详情浮窗"}
+              onPress={props.onToggleWide}
+            />
+            <UiToolbarIconButton
+              testID="capture-drawer-close"
               icon="x"
               accessibilityLabel="关闭详情"
-              tooltip="关闭详情面板"
+              tooltip="关闭详情浮窗 (Esc)"
               onPress={() => selectCaptureFlowAction(null)}
             />
           </View>
         </View>
 
-        {/* Row 2: Full-width URL Bar + Inline Split Sub-View Switcher */}
-        <View class="flex-row items-center gap-1.5 min-w-0">
-          <View class="flex-1 min-w-0 flex-row items-center gap-1.5 px-2 h-[26px] rounded-[7px] bg-black/[0.03] dark:bg-white/[0.045]">
-            <Text class="text-[11.5px] font-mono text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
-              {s().url}
-            </Text>
-            <View
-              role="button"
-              accessible
-              accessibilityLabel={t("captureActionCopyUrl")}
-              tooltip={<UiTooltip text={t("captureActionCopyUrl")} placement="bottom" />}
-              onPress={async () => {
-                await Clipboard.writeText(s().url);
-                pushToast({ title: t("captureActionCopyUrl"), description: s().url, tone: "info" });
-              }}
-              class="p-0.5 rounded-[5px] hover:bg-black/[0.06] dark:hover:bg-white/[0.10] shrink-0"
-            >
-              <Icon name="copy" size={11.5} color={dark() ? "#98989D" : "#5C5C62"} />
-            </View>
+        {/* Row 2: Full-width URL Bar */}
+        <View class="flex-row items-center gap-1.5 px-2.5 h-[28px] rounded-[8px] bg-black/[0.035] dark:bg-white/[0.05] min-w-0">
+          <Text class="text-[12px] font-mono text-[#1D1D1F] dark:text-[#F5F5F7] truncate flex-1 min-w-0">
+            {s().url}
+          </Text>
+          <View
+            role="button"
+            accessible
+            accessibilityLabel={t("captureActionCopyUrl")}
+            tooltip={<UiTooltip text={t("captureActionCopyUrl")} placement="bottom" />}
+            onPress={async () => {
+              await Clipboard.writeText(s().url);
+              pushToast({ title: t("captureActionCopyUrl"), description: s().url, tone: "info" });
+            }}
+            class="p-0.5 rounded-[5px] hover:bg-black/[0.06] dark:hover:bg-white/[0.10] shrink-0"
+          >
+            <Icon name="copy" size={12} color={dark() ? "#98989D" : "#5C5C62"} />
           </View>
+        </View>
 
-          {captureInspectorMode() === "split" && (
-            <AppleSegmented<SplitMetaTab>
-              size="sm"
-              class={hasMessages() ? "w-[224px] shrink-0" : "w-[168px] shrink-0"}
-              value={
-                splitSubView() === "messages" && !hasMessages() ? "io" : splitSubView()
-              }
-              options={
-                hasMessages()
-                  ? [
-                      { value: "io", label: t("captureInspectorSplitReqResp") },
-                      { value: "overview", label: t("captureInspectorOverviewTiming") },
-                      { value: "messages", label: `WS/SSE (${d().wsFrames.length + d().sseEvents.length})` },
-                    ]
-                  : [
-                      { value: "io", label: t("captureInspectorSplitReqResp") },
-                      { value: "overview", label: t("captureInspectorOverviewTiming") },
-                    ]
-              }
-              onChange={(v) => splitSubView.set(v)}
-            />
-          )}
+        {/* Row 3: Direct Reactive Tabs (Zero onLayout Race) */}
+        <View class="flex-row items-center gap-1">
+          {tabOptions().map((tab) => {
+            const selected = () => activeTab() === tab.value;
+            return (
+              <View
+                testID={tab.testID}
+                role="tab"
+                accessible
+                accessibilityLabel={tab.label}
+                onPress={() => inspectorTab.set(tab.value)}
+                class={`relative px-3 h-[30px] items-center justify-center rounded-t-[7px] transition-colors ${
+                  selected()
+                    ? "bg-black/[0.05] dark:bg-white/[0.08]"
+                    : "hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                }`}
+              >
+                <Text
+                  class={`text-[12px] ${
+                    selected()
+                      ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
+                      : "font-medium text-[#5C5C62] dark:text-[#98989D]"
+                  }`}
+                >
+                  {tab.label}
+                </Text>
+                {selected() && (
+                  <View
+                    class="absolute left-2 right-2 bottom-0 h-[2px] rounded-full"
+                    style={{ backgroundColor: accent().solid }}
+                  />
+                )}
+              </View>
+            );
+          })}
         </View>
       </View>
 
-      {/* Main Inspector Body */}
-      {captureInspectorMode() === "split" ? (
-        splitSubView() === "overview" ? (
-          <OverviewAndTimingPane detail={d()} />
-        ) : splitSubView() === "messages" && hasMessages() ? (
-          <MessagesStreamPane detail={d()} />
-        ) : (
-          <UiSplitPaneGroup
-            axis={captureSplitAxis() === "horizontal" ? "vertical" : "horizontal"}
-            class="flex-1 min-h-0"
-          >
-            <UiSplitPane size={148} minSize={100}>
-              <RequestSubPane detail={d()} />
-            </UiSplitPane>
-            <UiSplitPane minSize={220}>
-              <ResponseSubPane detail={d()} />
-            </UiSplitPane>
-          </UiSplitPaneGroup>
-        )
-      ) : (
-        <View class="flex-1 min-h-0 flex-col">
-          <View class="px-3 py-1.5 border-b border-black/[0.05] dark:border-white/[0.06] shrink-0">
-            <AppleSegmented<InspectorTab>
-              size="sm"
-              class="w-full"
-              value={
-                inspectorTab() === "messages" && !hasMessages()
-                  ? "overview"
-                  : inspectorTab()
-              }
-              options={tabOptions()}
-              onChange={(tab) => inspectorTab.set(tab)}
-            />
-          </View>
-          {inspectorTab() === "overview" && <OverviewAndTimingPane detail={d()} />}
-          {inspectorTab() === "request" && <RequestSubPane detail={d()} />}
-          {inspectorTab() === "response" && <ResponseSubPane detail={d()} />}
-          {inspectorTab() === "messages" && <MessagesStreamPane detail={d()} />}
-          {inspectorTab() === "timing" && <OverviewAndTimingPane detail={d()} />}
-        </View>
+      {/* Full-Height Body (Response default, Request, Side-by-Side Split, Overview & Timing, WS/SSE) */}
+      {activeTab() === "response" && <ResponseSubPane detail={det()} />}
+      {activeTab() === "request" && <RequestSubPane detail={det()} />}
+      {activeTab() === "split" && (
+        <UiSplitPaneGroup axis="horizontal" class="flex-1 min-h-0">
+          <UiSplitPane minSize={260}>
+            <RequestSubPane detail={det()} />
+          </UiSplitPane>
+          <UiSplitPane minSize={260}>
+            <ResponseSubPane detail={det()} />
+          </UiSplitPane>
+        </UiSplitPaneGroup>
       )}
+      {activeTab() === "overview" && <OverviewAndTimingPane detail={det()} />}
+      {activeTab() === "messages" && <MessagesStreamPane detail={det()} />}
     </View>
+  );
+}
+
+function FlowInspectorDrawer(props: {
+  getDetail: () => CaptureFlowDetail | null;
+  hasPrev: () => boolean;
+  hasNext: () => boolean;
+  onPrev: () => void;
+  onNext: () => void;
+}) {
+  const wideDrawer = drawerWide;
+  const hasDetail = computed(() => Boolean(props.getDetail()));
+  const drawerOpen = computed(() => hasDetail() && !replayDialogOpen());
+
+  effect(() => {
+    if (selectedFlowId() === null) {
+      drawerInspectorTab.set("response");
+      reqPaneSubTab.set("headers");
+      respPaneSubTab.set("body");
+      payloadBodyMode.set("pretty");
+      payloadBodyWrap.set(true);
+      sseAggregatedMode.set(false);
+    }
+  });
+
+  return (
+    <UiFloatingDrawer
+      open={drawerOpen()}
+      onClose={() => selectCaptureFlowAction(null)}
+      accessibilityLabel="抓包请求详情"
+      widthClass={wideDrawer() ? "w-[1060px] max-w-[94%]" : "w-[740px] max-w-[84%]"}
+    >
+      {hasDetail() && (
+        <FlowInspectorDrawerBody
+          getDetail={() => props.getDetail()!}
+          hasPrev={props.hasPrev}
+          hasNext={props.hasNext}
+          onPrev={props.onPrev}
+          onNext={props.onNext}
+          wide={() => wideDrawer()}
+          onToggleWide={() => wideDrawer.update((w) => !w)}
+        />
+      )}
+    </UiFloatingDrawer>
   );
 }
 
@@ -1509,33 +1582,30 @@ export function CapturePage() {
     return list;
   });
 
-  const flowColumns = computed<DataTableColumn[]>(() => {
-    const compact = Boolean(detail());
-    return [
-      { key: "status", title: t("captureColStatus"), width: 58, minWidth: 54, sortable: true, align: "center" },
-      { key: "method", title: t("captureColMethod"), width: 54, minWidth: 50, sortable: true, align: "start" },
-      {
-        key: "url",
-        title: t("captureColUrl"),
-        width: compact ? 220 : 280,
-        minWidth: 160,
-        grow: 1,
-        sortable: true,
-        align: "start",
-      },
-      { key: "type", title: t("captureColType"), width: 52, minWidth: 46, sortable: true, align: "start", hidden: compact },
-      { key: "size", title: t("captureColSize"), width: 56, minWidth: 48, sortable: true, align: "end" },
-      {
-        key: "time",
-        title: t("captureColTime"),
-        width: 64,
-        minWidth: 58,
-        sortable: true,
-        align: "end",
-      },
-      { key: "process", title: t("captureColProcess"), width: 84, minWidth: 68, sortable: true, align: "start", hidden: compact },
-    ];
-  });
+  const flowColumns = computed<DataTableColumn[]>(() => [
+    { key: "status", title: t("captureColStatus"), width: 60, minWidth: 54, sortable: true, align: "center" },
+    { key: "method", title: t("captureColMethod"), width: 58, minWidth: 50, sortable: true, align: "start" },
+    {
+      key: "url",
+      title: t("captureColUrl"),
+      width: 320,
+      minWidth: 180,
+      grow: 1,
+      sortable: true,
+      align: "start",
+    },
+    { key: "type", title: t("captureColType"), width: 64, minWidth: 50, sortable: true, align: "start" },
+    { key: "size", title: t("captureColSize"), width: 64, minWidth: 52, sortable: true, align: "end" },
+    {
+      key: "time",
+      title: t("captureColTime"),
+      width: 66,
+      minWidth: 58,
+      sortable: true,
+      align: "end",
+    },
+    { key: "process", title: t("captureColProcess"), width: 104, minWidth: 72, sortable: true, align: "start" },
+  ]);
 
   const flowTableRows = computed<FlowTableRowData[]>(() =>
     sortedFlows().map((f) => ({
@@ -1741,7 +1811,6 @@ export function CapturePage() {
       flowTableRef?.clearMenuTarget();
       return;
     }
-    selectCaptureFlowAction(f.id);
     const items: (MenuItem | false | null | undefined)[] = [
       {
         label: t("captureActionRepeat"),
@@ -1750,6 +1819,7 @@ export function CapturePage() {
       {
         label: t("captureActionEditRepeat"),
         onSelect: () => {
+          selectCaptureFlowAction(f.id);
           const d = selectedFlowDetail();
           if (d && d.summary.id === f.id) openEditRepeatDialog(d);
         },
@@ -1811,42 +1881,9 @@ export function CapturePage() {
 
   return (
     <View class="flex-1 min-h-0 px-2 pt-0.5 pb-2 flex-col gap-1.5">
-      {/* Row 1: Minimal Icon-Button + Tooltip DevTools Toolbar (Reqable / ProxyPin density) */}
+      {/* Row 1: Clean Icon-Button + Tooltip DevTools Toolbar (Lifecycle moved to Sidebar Bottom Card) */}
       <View class={`px-2 py-1.5 rounded-[12px] ${cardSurfaceClass()} flex-row items-center justify-between gap-2 shrink-0`}>
-        {/* Left Group: Capture Lifecycle */}
-        <View class="flex-row items-center gap-1 shrink-0">
-          <UiToolbarIconButton
-            testID="capture-toggle-proxy"
-            icon={st().running ? "square" : "play"}
-            tone={st().running ? "destructive" : "success"}
-            disabled={captureBusy()}
-            accessibilityLabel={st().running ? t("captureStopBtn") : t("captureStartBtn")}
-            tooltip={st().running ? `${t("captureStopBtn")} (:${st().port})` : t("captureStartBtn")}
-            onPress={() => void toggleCaptureProxyAction()}
-          />
-          <UiToolbarIconButton
-            testID="capture-toggle-recording"
-            icon={st().recording ? "pause" : "play"}
-            tone={st().recording ? "default" : "warning"}
-            disabled={!st().running}
-            accessibilityLabel={st().recording ? t("capturePauseRecBtn") : t("captureResumeRecBtn")}
-            tooltip={st().recording ? t("capturePauseRecBtn") : t("captureResumeRecBtn")}
-            onPress={toggleCaptureRecordingAction}
-          />
-          <UiToolbarIconButton
-            testID="capture-clear-flows"
-            icon="trash"
-            disabled={captureTotalCount() === 0}
-            accessibilityLabel={t("captureClearBtn")}
-            tooltip={t("captureClearBtn")}
-            onPress={clearCaptureFlowsAction}
-          />
-        </View>
-
-        <View class="w-[1px] h-4 bg-black/[0.08] dark:bg-white/[0.10] shrink-0" />
-
-        {/* Center Group: Spacious Search + Body Search Toggle */}
-        <View class="flex-1 min-w-[140px] flex-row items-center gap-1">
+        <View class="flex-1 min-w-[160px] flex-row items-center gap-1">
           <UiInput
             compact
             clearable
@@ -1871,7 +1908,6 @@ export function CapturePage() {
 
         <View class="w-[1px] h-4 bg-black/[0.08] dark:bg-white/[0.10] shrink-0" />
 
-        {/* Right Group: View Switcher + Layout + Proxy Tools (all 28x28 icon-only + tooltip) */}
         <View class="flex-row items-center gap-1 shrink-0">
           <View class="p-0.5 rounded-[8px] bg-black/[0.04] dark:bg-white/[0.06] flex-row items-center gap-0.5">
             <UiToolbarIconButton
@@ -1891,24 +1927,14 @@ export function CapturePage() {
               onPress={() => updateCaptureUiPrefs({ viewMode: "tree" })}
             />
           </View>
+
           <UiToolbarIconButton
-            testID="capture-split-axis"
-            icon={captureSplitAxis() === "horizontal" ? "columns" : "rows"}
-            accessibilityLabel={
-              captureSplitAxis() === "horizontal"
-                ? t("captureLayoutHorizontal")
-                : t("captureLayoutVertical")
-            }
-            tooltip={
-              captureSplitAxis() === "horizontal"
-                ? "当前左右分栏（点击切换上下分栏）"
-                : "当前上下分栏（点击切换左右分栏）"
-            }
-            onPress={() =>
-              updateCaptureUiPrefs({
-                splitAxis: captureSplitAxis() === "horizontal" ? "vertical" : "horizontal",
-              })
-            }
+            testID="capture-clear-flows"
+            icon="trash"
+            disabled={captureTotalCount() === 0}
+            accessibilityLabel={t("captureClearBtn")}
+            tooltip={t("captureClearBtn")}
+            onPress={clearCaptureFlowsAction}
           />
 
           <View class="w-[1px] h-4 bg-black/[0.08] dark:bg-white/[0.10] mx-0.5 shrink-0" />
@@ -2025,107 +2051,118 @@ export function CapturePage() {
         </View>
       )}
 
-      {/* Row 3: Native Resizable 2-Pane Split Workbench */}
-      <UiSplitPaneGroup axis={captureSplitAxis()} class="flex-1 min-h-0">
-        <UiSplitPane minSize={300}>
-          <View class={`flex-1 min-w-0 min-h-0 rounded-[12px] ${cardSurfaceClass()} flex-col overflow-hidden`}>
-            {sortedFlows().length === 0 ? (
-              <View class="flex-1 items-center justify-center p-4">
-                <UiEmpty
-                  icon="activity"
-                  title={st().running ? t("captureWaitingFlowsTitle", { port: st().port }) : t("captureEmptyTitle")}
-                  description={st().running ? t("captureWaitingFlowsDesc") : t("captureEmptyDesc")}
-                  actionLabel={st().running ? t("captureImportHarBtn") : t("captureStartBtn")}
-                  onAction={
-                    st().running
-                      ? () => harImportDialogOpen.set(true)
-                      : () => void toggleCaptureProxyAction()
+      {/* Row 3: Full-Width Flow Table (Never Squeezed; Detail Opens in Floating Right Drawer) */}
+      <View class={`flex-1 min-w-0 min-h-0 rounded-[12px] ${cardSurfaceClass()} flex-col overflow-hidden`}>
+        {sortedFlows().length === 0 ? (
+          <View class="flex-1 min-h-0 flex-col">
+            <View class="h-[26px] px-1 border-b border-black/[0.06] dark:border-white/[0.07] bg-black/[0.02] dark:bg-white/[0.025] flex-row items-center shrink-0">
+              {flowColumns().map((col) => (
+                <View
+                  style={
+                    col.grow
+                      ? { flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: col.minWidth ?? 120 }
+                      : { width: col.width ?? undefined, flexShrink: 0 }
                   }
-                />
-              </View>
-            ) : captureViewMode() === "sequence" ? (
-              <AppleDataTable<FlowTableRowData>
-                testID="capture-flows-table"
-                ref={(r) => {
-                  flowTableRef = r;
-                }}
-                rowHeight={28}
-                headerHeight={26}
-                fontSize={12}
-                accessibilityLabel={t("captureFlows")}
-                columns={flowColumns()}
-                data={flowTableRows()}
-                sort={captureSort()}
-                selection={selectedRowIndex() !== null ? { row: selectedRowIndex() } : null}
-                classes={{
-                  root: "flex-1 min-h-0 border-0 rounded-none bg-transparent shadow-none",
-                  headerCell:
-                    "px-1 text-[11px] font-semibold text-[#515156] dark:text-[#98989D] hover:text-[#1D1D1F] dark:hover:text-[#F5F5F7] hover:bg-black/[0.045] dark:hover:bg-white/[0.065] transition-colors",
-                  cell: "px-1 text-[12px] text-[#1D1D1F] dark:text-[#F5F5F7]",
-                  rowOdd: "bg-black/[0.028] dark:bg-white/[0.032]",
-                }}
-                onSelectionChange={({ selection }) => {
-                  const row = selection?.row;
-                  if (row !== null && row !== undefined) {
-                    const f = sortedFlows()[row];
-                    if (f && selectedFlowId() !== f.id) selectCaptureFlowAction(f.id);
-                  }
-                }}
-                onSortChange={({ sort }) => {
-                  captureSort.set(sort ?? { key: "id", direction: "descending" });
-                }}
-                onColumnPress={({ column }) => {
-                  const col = flowColumns()[column];
-                  if (col?.sortable) captureSort.set(toggleColumnSort(captureSort(), col));
-                }}
-                onRowPress={({ row }) => {
-                  const f = sortedFlows()[row];
-                  if (f) selectCaptureFlowAction(f.id);
-                }}
-                onRowActivate={({ row }) => {
-                  const f = sortedFlows()[row];
-                  if (f) selectCaptureFlowAction(f.id);
-                }}
-                onContextMenu={handleFlowContextMenu}
-                renderCell={renderFlowCell}
-              />
-            ) : (
-              <UiTree
-                class="flex-1 min-h-0"
-                items={treeData().items}
-                expanded={expandedHosts()}
-                onExpandedChange={({ expanded }) => expandedHosts.set(expanded)}
-                selected={selectedFlowId() !== null ? `flow:${selectedFlowId()}` : null}
-                onSelectedChange={({ selected }) => {
-                  if (selected.startsWith("flow:")) {
-                    const id = Number(selected.slice(5));
-                    if (Number.isFinite(id)) selectCaptureFlowAction(id);
-                  }
-                }}
-                onAction={({ id }) => {
-                  if (id.startsWith("flow:")) {
-                    const fid = Number(id.slice(5));
-                    if (Number.isFinite(fid)) selectCaptureFlowAction(fid);
-                  }
-                }}
-                renderItem={renderTreeItem}
-                accessibilityLabel={t("captureViewTree")}
-              />
-            )}
+                  class={`px-1 flex-row items-center ${
+                    col.align === "center"
+                      ? "justify-center"
+                      : col.align === "end"
+                        ? "justify-end"
+                        : "justify-start"
+                  }`}
+                >
+                  <Text class="text-[11px] font-semibold text-[#515156] dark:text-[#98989D] truncate">
+                    {col.title}
+                  </Text>
+                </View>
+              ))}
+            </View>
+            <View class="flex-1 items-center justify-center p-6 gap-2">
+              <Icon name="activity" size={20} color={dark() ? "#636366" : "#AEAEB2"} />
+              <Text class="text-[12.5px] text-[#5C5C62] dark:text-[#8E8E93] text-center max-w-[420px]">
+                {st().running
+                  ? t("captureEmptyFlatListening", { port: st().port })
+                  : t("captureEmptyFlatIdle")}
+              </Text>
+            </View>
           </View>
-        </UiSplitPane>
-
-        <UiSplitPane
-          visible={Boolean(detail())}
-          fixed
-          size={captureInspectorSize()}
-          minSize={340}
-          maxSize={920}
-          onResize={({ size }) => updateCaptureUiPrefs({ inspectorSize: size })}
-        >
-          {detail() && <FlowInspectorPane detail={detail()!} />}
-        </UiSplitPane>
-      </UiSplitPaneGroup>
+        ) : captureViewMode() === "sequence" ? (
+          <AppleDataTable<FlowTableRowData>
+            testID="capture-flows-table"
+            ref={(r) => {
+              flowTableRef = r;
+            }}
+            rowHeight={28}
+            headerHeight={26}
+            fontSize={12}
+            accessibilityLabel={t("captureFlows")}
+            columns={flowColumns()}
+            data={flowTableRows()}
+            sort={captureSort()}
+            selection={selectedRowIndex() !== null ? { row: selectedRowIndex() } : null}
+            classes={{
+              root: "flex-1 min-h-0 border-0 rounded-none bg-transparent shadow-none",
+              headerCell:
+                "px-1 text-[11px] font-semibold text-[#515156] dark:text-[#98989D] hover:text-[#1D1D1F] dark:hover:text-[#F5F5F7] hover:bg-black/[0.045] dark:hover:bg-white/[0.065] transition-colors",
+              cell: "px-1 text-[12px] text-[#1D1D1F] dark:text-[#F5F5F7]",
+              rowOdd: "bg-black/[0.028] dark:bg-white/[0.032]",
+            }}
+            onSelectionChange={({ selection }) => {
+              if (selectedFlowId() === null) return;
+              const row = selection?.row;
+              if (row !== null && row !== undefined) {
+                const f = sortedFlows()[row];
+                if (f && selectedFlowId() !== f.id) selectCaptureFlowAction(f.id);
+              }
+            }}
+            onSortChange={({ sort }) => {
+              captureSort.set(sort ?? { key: "id", direction: "descending" });
+            }}
+            onColumnPress={({ column }) => {
+              const col = flowColumns()[column];
+              if (col?.sortable) captureSort.set(toggleColumnSort(captureSort(), col));
+            }}
+            onRowPress={({ row }) => {
+              const f = sortedFlows()[row];
+              if (f) selectCaptureFlowAction(f.id);
+            }}
+            onDoublePress={({ target }) => {
+              if ("row" in target && typeof target.row === "number") {
+                const f = sortedFlows()[target.row];
+                if (f) selectCaptureFlowAction(f.id);
+              }
+            }}
+            onRowActivate={({ row }) => {
+              const f = sortedFlows()[row];
+              if (f) selectCaptureFlowAction(f.id);
+            }}
+            onContextMenu={handleFlowContextMenu}
+            renderCell={renderFlowCell}
+          />
+        ) : (
+          <UiTree
+            class="flex-1 min-h-0"
+            items={treeData().items}
+            expanded={expandedHosts()}
+            onExpandedChange={({ expanded }) => expandedHosts.set(expanded)}
+            selected={selectedFlowId() !== null ? `flow:${selectedFlowId()}` : null}
+            onSelectedChange={({ selected }) => {
+              if (selected.startsWith("flow:")) {
+                const id = Number(selected.slice(5));
+                if (Number.isFinite(id)) selectCaptureFlowAction(id);
+              }
+            }}
+            onAction={({ id }) => {
+              if (id.startsWith("flow:")) {
+                const fid = Number(id.slice(5));
+                if (Number.isFinite(fid)) selectCaptureFlowAction(fid);
+              }
+            }}
+            renderItem={renderTreeItem}
+            accessibilityLabel={t("captureViewTree")}
+          />
+        )}
+      </View>
 
       {/* Row 4: Sleek DevTools Bottom Status Bar */}
       <View class="h-[24px] px-2.5 rounded-[8px] bg-black/[0.03] dark:bg-white/[0.04] border border-black/[0.05] dark:border-white/[0.06] flex-row items-center justify-between gap-3 shrink-0">
@@ -2153,6 +2190,27 @@ export function CapturePage() {
         </Text>
       </View>
 
+      <FlowInspectorDrawer
+        getDetail={() => detail()}
+        hasPrev={() => (selectedRowIndex() ?? 0) > 0}
+        hasNext={() =>
+          selectedRowIndex() !== null && selectedRowIndex()! < sortedFlows().length - 1
+        }
+        onPrev={() => {
+          const idx = selectedRowIndex();
+          if (idx !== null && idx > 0) {
+            const prev = sortedFlows()[idx - 1];
+            if (prev) selectCaptureFlowAction(prev.id);
+          }
+        }}
+        onNext={() => {
+          const idx = selectedRowIndex();
+          if (idx !== null && idx + 1 < sortedFlows().length) {
+            const next = sortedFlows()[idx + 1];
+            if (next) selectCaptureFlowAction(next.id);
+          }
+        }}
+      />
       <CaCertDialog />
       <UpstreamProxyDialog />
       <EditRepeatDialog />

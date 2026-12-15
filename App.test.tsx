@@ -485,8 +485,8 @@ test("MioWire preserves scroll position on edits and supports bandwidth toggle +
 
   // Verify MyDouyin-style dropdown mode switcher (Shaping <-> Capture) + CapturePage workbench + Settings Capture tab
   await switchModeViaDropdown(app, "抓包模式");
-  await app.waitFor("抓包引擎就绪");
-  await app.waitFor("开启抓包 >> nth=0");
+  await app.waitFor("暂无抓包记录，点击左下角「开启抓包」即可开始监听");
+  await app.waitFor("label:开启抓包");
   await app.press("label:CA 证书管理");
   await app.waitFor("MioWire Root CA 证书向导");
   await app.press("label:关闭对话框");
@@ -598,17 +598,22 @@ test("MioWire preserves scroll position on edits and supports bandwidth toggle +
       await app.waitFor("api.example.com/v2/session");
       await app.waitFor("显示 3 / 共 3 条");
 
-      // Select a row -> dual-pane inspector opens with Request / Response & AppleCodeEditor
+      // Select a row -> floating inspector drawer opens on default Response view, then Request / Edit & Repeat / Close
       await app.press("api.example.com/v2/profile?include=roles&lang=zh");
       await app.waitFor("label:重发");
       await app.waitFor("label:编辑重发");
+      expect(app.texts().some((txt) => txt.includes("plan"))).toBe(true);
+      await app.press("id:capture-tab-request");
       await app.waitFor("Params(2)");
-      await app.waitFor("Cookies(1)");
+      await app.waitFor("Cookies(2)");
 
-      // Open Edit & Repeat modal and cancel cleanly
+      // Open Edit & Repeat modal and cancel cleanly (returns to floating drawer)
       await app.press("label:编辑重发");
       await app.waitFor("编辑并重发请求");
       await app.press("取消");
+      await app.waitFor("label:关闭详情");
+      await app.press("label:关闭详情");
+      await app.waitUntil(() => !app.texts().includes("双栏对比"));
 
       // Toggle Domain Tree view via icon button, then restore Sequence
       await app.press("label:域名树");
@@ -751,9 +756,28 @@ test("Capture UI v3 workbench interactive & visual QA", async () => {
     colorScheme: "light",
   });
 
+  const snap = async (filename: string) => {
+    try {
+      await new Promise((r) => setTimeout(r, 200));
+      await app.screenshot(filename);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        !msg.includes("UNSUPPORTED") &&
+        !msg.includes("not supported") &&
+        !msg.includes("headless") &&
+        !msg.includes("needs a real platform")
+      ) {
+        console.log("screenshot_capture_info:", msg);
+      }
+    }
+  };
+
   try {
     await switchModeViaDropdown(app, "抓包模式");
-    await app.waitFor("开启抓包 >> nth=0");
+    await app.waitFor("暂无抓包记录，点击左下角「开启抓包」即可开始监听");
+    await app.waitFor("label:开启抓包");
+    await snap("_qa_capture_v5_empty_light.png");
 
     // Import HAR via real UI menu & dialog
     await app.press("label:HAR 导入导出");
@@ -765,6 +789,7 @@ test("Capture UI v3 workbench interactive & visual QA", async () => {
 
     await app.waitFor("显示 4 / 共 4 条");
     await app.waitFor("按域名筛选");
+    await snap("_qa_capture_v5_table_light.png");
 
     // 0. Verify unified sidebar collapse/expand across BOTH Capture and Shaping modes
     await app.press("label:收起侧边栏");
@@ -804,26 +829,42 @@ test("Capture UI v3 workbench interactive & visual QA", async () => {
     await app.press("label:同时搜索请求与响应正文");
     await app.waitFor("显示 4 / 共 4 条");
 
-    // 4. Select row -> verify inspector & Edit/Repeat dialog, Split <-> Tabs, Horizontal <-> Vertical split
-    await app.press("api.example.com/v2/profile?include=roles&lang=zh-CN");
+    // 4. Select row -> verify Floating Inspector Drawer (Response default -> Request -> Split View -> Overview & Timing -> Stepping -> Wide -> Edit/Repeat)
+    await app.waitFor("126 B");
+    await new Promise((r) => setTimeout(r, 400));
+    await app.press("126 B");
     await app.waitFor("↓ 126 B · 42ms");
+    expect(app.texts().some((txt) => txt.includes("quota"))).toBe(true);
+    await snap("_qa_capture_v5_drawer_light.png");
+
+    await app.press("id:capture-tab-request");
+    await app.waitFor("Params(2)");
+    await app.waitFor("Cookies(2)");
+
+    await app.press("id:capture-tab-split");
     await app.waitFor("Params(2)");
     await app.waitFor("Cookies(1)");
-    expect(app.texts().some((txt) => txt.includes("quota"))).toBe(true);
+
+    await app.press("id:capture-tab-overview");
+    await app.waitFor("DNS / TCP Connect");
+
+    await app.press("id:capture-tab-response");
+    await app.waitFor("↓ 126 B · 42ms");
+
+    await app.press("label:上一条记录");
+    await app.waitFor("cdn.example.com/assets/app.html");
+    await app.press("label:下一条记录");
+    await app.waitFor("↓ 126 B · 42ms");
+
+    await app.press("label:切换详情宽度");
+    await app.press("label:切换详情宽度");
 
     await app.press("label:编辑重发");
     await app.waitFor("编辑并重发请求");
     await app.press("取消");
 
-    await app.press("label:切换双栏与标签页视图");
-    await app.waitFor("概览");
-    await app.press("label:切换双栏与标签页视图");
-    await app.waitFor("请求 / 响应");
-
-    await app.press("label:左右分栏");
-    await app.waitFor("label:上下分栏");
-    await app.press("label:上下分栏");
-    await app.waitFor("label:左右分栏");
+    await app.press("label:关闭详情");
+    await app.waitUntil(() => !app.texts().includes("双栏对比"));
 
     // 5. CA & Upstream modal roundtrip via icon-only toolbar buttons
     await app.press("label:CA 证书管理");
@@ -834,46 +875,30 @@ test("Capture UI v3 workbench interactive & visual QA", async () => {
     await app.waitFor("抓包代理与二级上游配置");
     await app.press("label:关闭对话框");
 
-    // 6. Capture Light & Dark screenshots (dropdown switcher + expanded 210px & collapsed 56px rail) on real desktop targets
-    try {
-      await new Promise((r) => setTimeout(r, 200));
-      await app.screenshot("_qa_mode_dropdown_light.png");
+    // 6. Dark theme Floating Drawer + Collapsed Rail Visual QA
+    await app.press("label:设置");
+    await app.waitFor("外观与桌面材质");
+    await app.press("深色");
+    await app.press("label:流量流");
+    await app.waitFor("显示 4 / 共 4 条");
+    await app.waitFor("126 B");
+    await new Promise((r) => setTimeout(r, 400));
 
-      await app.press("label:切换工作模式");
-      await app.waitFor("流控模式");
-      await new Promise((r) => setTimeout(r, 150));
-      await app.screenshot("_qa_mode_dropdown_open_light.png");
-      await app.press("抓包模式 >> nth=1");
+    await app.press("126 B");
+    await app.waitFor("↓ 126 B · 42ms");
+    await snap("_qa_capture_v5_drawer_dark.png");
+    await app.press("label:关闭详情");
+    await app.waitUntil(() => !app.texts().includes("双栏对比"));
 
-      await app.press("label:设置");
-      await app.waitFor("外观与桌面材质");
-      await app.press("深色");
-      await app.press("label:流量流");
-      await app.waitFor("显示 4 / 共 4 条");
-      await new Promise((r) => setTimeout(r, 200));
-      await app.screenshot("_qa_mode_dropdown_dark.png");
+    await app.press("label:收起侧边栏");
+    await app.waitFor("label:展开侧边栏");
+    await snap("_qa_capture_v5_collapsed_dark.png");
 
-      await app.press("label:收起侧边栏");
-      await app.waitFor("label:展开侧边栏");
-      await new Promise((r) => setTimeout(r, 200));
-      await app.screenshot("_qa_mode_collapsed_dark.png");
-
-      await app.press("label:展开侧边栏");
-      await app.waitFor("按域名筛选");
-      await app.press("label:设置");
-      await app.press("浅色");
-      await app.press("label:流量流");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (
-        !msg.includes("UNSUPPORTED") &&
-        !msg.includes("not supported") &&
-        !msg.includes("headless") &&
-        !msg.includes("needs a real platform")
-      ) {
-        console.log("screenshot_capture_info:", msg);
-      }
-    }
+    await app.press("label:展开侧边栏");
+    await app.waitFor("按域名筛选");
+    await app.press("label:设置");
+    await app.press("浅色");
+    await app.press("label:流量流");
 
     await app.press("label:清空");
     await switchModeViaDropdown(app, "流控模式");
@@ -922,7 +947,8 @@ test("Reopen restores last active mode, shaping tab, and sidebar collapse from l
     throw err;
   }
 
-  await app.waitFor("开启抓包 >> nth=0");
+  await app.waitFor("暂无抓包记录，点击左下角「开启抓包」即可开始监听");
+  await app.waitFor("label:开启抓包");
   await app.waitFor("label:展开侧边栏");
 
   await switchModeViaDropdown(app, "流控模式");

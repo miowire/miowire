@@ -75,6 +75,7 @@ import {
 } from "../store/miowireStore";
 import {
   caDialogOpen,
+  captureBusy,
   captureCategory,
   captureDomains,
   captureHostFilter,
@@ -84,6 +85,8 @@ import {
   captureTotalCount,
   refreshCaptureCaStatusAction,
   startCapturePolling,
+  toggleCaptureProxyAction,
+  toggleCaptureRecordingAction,
 } from "../store/captureStore";
 import { AppsPage } from "../pages/AppsPage";
 import { CapturePage } from "../pages/CapturePage";
@@ -576,27 +579,42 @@ export function AppShell() {
               <View
                 role="button"
                 accessible
-                accessibilityLabel="查看证书状态"
+                accessibilityLabel={captureStatus().running ? t("captureStopBtn") : t("captureStartBtn")}
                 tooltip={
                   <UiTooltip
-                    text={`${captureStatus().running ? `监听 :${captureStatus().port}` : t("captureStoppedStatus")} · ${captureStatus().caTrusted ? t("captureCaTrusted") : t("captureCaUntrusted")}`}
+                    text={`${captureStatus().running ? `${t("captureStopBtn")} (:${captureStatus().port})` : t("captureStartBtn")} · ${captureStatus().caTrusted ? t("captureCaTrusted") : t("captureCaUntrusted")}`}
                     placement="right"
                   />
                 }
                 onPress={() => {
-                  void refreshCaptureCaStatusAction();
-                  caDialogOpen.set(true);
+                  if (!captureBusy()) void toggleCaptureProxyAction();
                 }}
-                class="w-[36px] h-[36px] rounded-[9px] items-center justify-center relative hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-all duration-150"
+                class={`w-[36px] h-[36px] rounded-[9px] items-center justify-center relative transition-all duration-150 ${
+                  captureStatus().running
+                    ? "bg-[#FF3B30]/14 hover:bg-[#FF3B30]/22"
+                    : "bg-[#34C759]/14 hover:bg-[#34C759]/22"
+                }`}
               >
                 <Icon
-                  name="shield"
-                  size={15}
-                  color={captureStatus().caTrusted ? (dark() ? "#30D158" : "#248A3D") : (dark() ? "#FF9F0A" : "#C96400")}
+                  name={captureStatus().running ? "square" : "play"}
+                  size={14}
+                  color={
+                    captureStatus().running
+                      ? dark()
+                        ? "#FF453A"
+                        : "#FF3B30"
+                      : dark()
+                        ? "#30D158"
+                        : "#248A3D"
+                  }
                 />
                 <View
                   class={`w-[6px] h-[6px] rounded-full absolute right-[4px] top-[4px] ${
-                    captureStatus().running ? "bg-[#34C759] dark:bg-[#30D158]" : "bg-[#AEAEB2]"
+                    !captureStatus().running
+                      ? "bg-[#AEAEB2]"
+                      : captureStatus().recording
+                        ? "bg-[#34C759] dark:bg-[#30D158]"
+                        : "bg-[#FF9500]"
                   }`}
                 />
               </View>
@@ -1012,24 +1030,26 @@ export function AppShell() {
           )}
 
           {appMode() === "capture" && activeTab() !== "settings" ? (
-            <View class={`mt-2 rounded-[12px] p-2.5 ${cardSurfaceClass()} flex-col gap-1.5 shrink-0`}>
+            <View class={`mt-2 rounded-[12px] p-2.5 ${cardSurfaceClass()} flex-col gap-2 shrink-0`}>
               <View class="flex-row items-center justify-between gap-1.5">
                 <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
-                  <UiStatusDot tone={captureStatus().running ? "success" : "muted"} />
+                  <UiStatusDot
+                    tone={
+                      !captureStatus().running
+                        ? "muted"
+                        : captureStatus().recording
+                          ? "success"
+                          : "warning"
+                    }
+                  />
                   <Text class="text-[11.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate" style={TABULAR_NUMS_STYLE}>
-                    {captureStatus().running
-                      ? t("captureRunningStatus", { port: captureStatus().port })
-                      : t("captureStoppedStatus")}
+                    {!captureStatus().running
+                      ? t("captureStoppedStatus")
+                      : captureStatus().recording
+                        ? t("captureRunningStatus", { port: captureStatus().port })
+                        : t("capturePausedStatus", { port: captureStatus().port })}
                   </Text>
                 </View>
-              </View>
-
-              <View class="h-[1px] bg-black/[0.05] dark:bg-white/[0.06]" />
-
-              <View class="flex-row items-center justify-between gap-1.5">
-                <Text class="text-[10.5px] text-[#5C5C62] dark:text-[#98989D] truncate">
-                  {captureStatus().systemProxyActive ? t("captureSysProxyOn") : t("captureSysProxyOff")}
-                </Text>
                 <View
                   role="button"
                   accessible
@@ -1039,9 +1059,95 @@ export function AppShell() {
                     caDialogOpen.set(true);
                   }}
                 >
-                  <Text class={`text-[10.5px] font-medium truncate ${captureStatus().caTrusted ? "text-[#248A3D] dark:text-[#30D158]" : "text-[#C96400] dark:text-[#FF9F0A]"}`}>
+                  <Text
+                    class={`text-[10.5px] font-medium shrink-0 ${
+                      captureStatus().caTrusted
+                        ? "text-[#248A3D] dark:text-[#30D158]"
+                        : "text-[#C96400] dark:text-[#FF9F0A]"
+                    }`}
+                  >
                     {captureStatus().caTrusted ? t("captureCaTrusted") : t("captureCaUntrusted")}
                   </Text>
+                </View>
+              </View>
+
+              <View class="h-[1px] bg-black/[0.05] dark:bg-white/[0.06]" />
+
+              <View class="flex-row items-center gap-1.5">
+                <View
+                  testID="sidebar-capture-toggle-proxy"
+                  role="button"
+                  accessible
+                  accessibilityLabel={captureStatus().running ? t("captureStopBtn") : t("captureStartBtn")}
+                  onPress={() => {
+                    if (!captureBusy()) void toggleCaptureProxyAction();
+                  }}
+                  class={`flex-1 min-w-0 h-[28px] px-2.5 rounded-[8px] flex-row items-center justify-center gap-1.5 transition-all duration-150 active:scale-[0.97] ${
+                    captureBusy() ? "opacity-50" : ""
+                  } ${
+                    captureStatus().running
+                      ? "bg-[#FF3B30]/12 hover:bg-[#FF3B30]/20 border border-[#FF3B30]/30"
+                      : "bg-[#34C759]/15 hover:bg-[#34C759]/22 border border-[#34C759]/35"
+                  }`}
+                >
+                  <Icon
+                    name={captureStatus().running ? "square" : "play"}
+                    size={11}
+                    color={
+                      captureStatus().running
+                        ? dark()
+                          ? "#FF453A"
+                          : "#FF3B30"
+                        : dark()
+                          ? "#30D158"
+                          : "#248A3D"
+                    }
+                  />
+                  <Text
+                    class={`text-[11.5px] font-semibold truncate ${
+                      captureStatus().running
+                        ? "text-[#FF3B30] dark:text-[#FF453A]"
+                        : "text-[#248A3D] dark:text-[#30D158]"
+                    }`}
+                  >
+                    {captureStatus().running ? t("captureStopBtn") : t("captureStartBtn")}
+                  </Text>
+                </View>
+
+                <View
+                  testID="sidebar-capture-toggle-recording"
+                  role="button"
+                  accessible
+                  accessibilityState={!captureStatus().running ? { disabled: true } : undefined}
+                  accessibilityLabel={
+                    captureStatus().recording ? t("capturePauseRecBtn") : t("captureResumeRecBtn")
+                  }
+                  tooltip={
+                    <UiTooltip
+                      text={captureStatus().recording ? t("capturePauseRecBtn") : t("captureResumeRecBtn")}
+                      placement="top"
+                    />
+                  }
+                  onPress={() => {
+                    if (captureStatus().running) toggleCaptureRecordingAction();
+                  }}
+                  class={`w-[28px] h-[28px] rounded-[8px] items-center justify-center transition-colors duration-150 ${
+                    !captureStatus().running ? "opacity-40" : ""
+                  } ${pillSurfaceCls()}`}
+                >
+                  <Icon
+                    name={captureStatus().recording ? "pause" : "play"}
+                    size={11.5}
+                    color={
+                      captureStatus().running && !captureStatus().recording
+                        ? dark()
+                          ? "#FF9F0A"
+                          : "#C96400"
+                        : dark()
+                          ? "#AEAEB2"
+                          : "#515156"
+                    }
+                  />
                 </View>
               </View>
             </View>
