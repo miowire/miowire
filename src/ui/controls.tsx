@@ -40,8 +40,17 @@ import {
   type DataTableRef,
   type DataTableSort,
   type EditorClasses,
+  type EditorCompletionItem,
+  type EditorCompletionRequest,
+  type EditorContextMenuEvent,
+  type EditorDecoration,
+  type EditorDiagnostic,
+  type EditorHoverEvent,
+  type EditorPosition,
   type EditorProps,
+  type EditorRange,
   type EditorRef,
+  type EditorSearch,
   type EditorSearchResult,
   type ResizablePanelGroupProps,
   type ResizablePanelProps,
@@ -1658,8 +1667,17 @@ export const UiDataTable = AppleDataTable;
 
 export type {
   EditorClasses,
+  EditorCompletionItem,
+  EditorCompletionRequest,
+  EditorContextMenuEvent,
+  EditorDecoration,
+  EditorDiagnostic,
+  EditorHoverEvent,
+  EditorPosition,
+  EditorRange,
   EditorProps,
   EditorRef,
+  EditorSearch,
   EditorSearchResult,
   ResizablePanelGroupProps,
   ResizablePanelProps,
@@ -1753,6 +1771,19 @@ export function AppleCodeEditor(props: EditorProps) {
     currentSearchMatch: "bg-[#FF9500]/55 dark:bg-[#FF9F0A]/60 rounded-[2px]",
     indentGuide: "bg-black/[0.07] dark:bg-white/[0.08]",
     placeholder: "text-[#8E8E93] dark:text-[#636366]",
+    matchingBracket: "bg-[#007AFF]/12 dark:bg-[#0A84FF]/20 border border-[#007AFF]/35 dark:border-[#0A84FF]/45 rounded-[2px]",
+    foldPlaceholder: "text-[#8E8E93] bg-black/[0.05] dark:bg-white/[0.08] rounded-[3px] px-1 text-[10.5px]",
+    diagnosticError: "text-[#FF3B30] dark:text-[#FF453A]",
+    diagnosticWarning: "text-[#FF9500] dark:text-[#FF9F0A]",
+    diagnosticInfo: "text-[#007AFF] dark:text-[#0A84FF]",
+    diagnosticHint: "text-[#8E8E93]",
+    completionMenu: "rounded-[10px] border border-black/[0.10] dark:border-white/[0.14] bg-white dark:bg-[#242427] shadow-[0_12px_30px_rgba(0,0,0,0.20)] py-1 px-1",
+    completionItem: "px-2 py-1 rounded-[6px] text-[12px] text-[#1D1D1F] dark:text-[#F5F5F7] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]",
+    selectedCompletionItem: "bg-[#007AFF]/14 dark:bg-[#0A84FF]/24 text-[#1D1D1F] dark:text-[#F5F5F7]",
+    completionMatch: "font-semibold text-[#007AFF] dark:text-[#0A84FF]",
+    completionDetail: "text-[10.5px] font-mono text-[#6E6E73] dark:text-[#98989D]",
+    completionKind: "text-[10px] font-medium text-[#8E8E93]",
+    completionDocumentation: "rounded-[10px] border border-black/[0.10] dark:border-white/[0.14] bg-white dark:bg-[#242427] shadow-[0_12px_30px_rgba(0,0,0,0.20)] p-2.5 text-[11.5px] leading-[17px] text-[#3A3A3C] dark:text-[#D1D1D6]",
   };
 
   return (
@@ -1763,8 +1794,8 @@ export function AppleCodeEditor(props: EditorProps) {
       folding
       highlighting
       scrollBeyondLastLine={false}
-      class={`flex-1 min-h-0 rounded-[8px] border border-black/[0.07] dark:border-white/[0.09] bg-[#F8F8FA] dark:bg-[#141416] text-[#1D1D1F] dark:text-[#E5E5EA] overflow-hidden ${props.class ?? ""}`}
       {...props}
+      class={`flex-1 min-h-0 rounded-[8px] border border-black/[0.07] dark:border-white/[0.09] bg-[#F8F8FA] dark:bg-[#141416] text-[#1D1D1F] dark:text-[#E5E5EA] overflow-hidden ${props.class ?? ""}`}
       classes={{ ...defaultClasses, ...(props.classes ?? {}) }}
     />
   );

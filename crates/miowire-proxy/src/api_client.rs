@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
@@ -23,8 +23,9 @@ use crate::proxy::{
     send_over_h1, send_over_h2, split_host_port,
 };
 use crate::script::{
-    PostResponseScriptInput, PreRequestScriptInput, ScriptAssertionEntry, ScriptLogEntry,
-    generate_uuid_v4, run_post_response_script, run_pre_request_script,
+    PostResponseScriptInput, PreRequestScriptInput, ScriptAssertionEntry, ScriptHttpFetcher,
+    ScriptLogEntry, ScriptSubRequest, ScriptSubResponse, generate_uuid_v4,
+    resolve_dynamic_template_expr, run_post_response_script, run_pre_request_script,
 };
 use crate::store::{
     BodyPayloadView, FlowSummary, FlowTiming, HeaderEntry, MAX_SPOOL_BYTES, build_body_view,
@@ -32,8 +33,14 @@ use crate::store::{
 };
 use crate::ws_sse::{SseEventRecord, SseStreamParser, WsFrameParser, WsFrameRecord};
 
-static API_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 static WS_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NamedScriptStage {
+    pub label: String,
+    pub script: String,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -45,6 +52,8 @@ pub struct ApiExecuteInput {
     pub body: String,
     pub env: BTreeMap<String, String>,
     pub globals: BTreeMap<String, String>,
+    pub pre_scripts: Vec<NamedScriptStage>,
+    pub post_scripts: Vec<NamedScriptStage>,
     pub pre_script: String,
     pub post_script: String,
     pub timeout_ms: u64,
@@ -64,6 +73,8 @@ impl Default for ApiExecuteInput {
             body: String::new(),
             env: BTreeMap::new(),
             globals: BTreeMap::new(),
+            pre_scripts: Vec::new(),
+            post_scripts: Vec::new(),
             pre_script: String::new(),
             post_script: String::new(),
             timeout_ms: 30_000,
@@ -120,47 +131,6 @@ fn empty_body_view() -> BodyPayloadView {
     }
 }
 
-fn format_iso8601_utc(secs: u64, millis: u32) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-
-    // Civil date from Unix days (Howard Hinnant's algorithm)
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
-}
-
-fn resolve_builtin_var(name: &str) -> Option<String> {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    match name {
-        "$timestamp" => Some(dur.as_secs().to_string()),
-        "$timestampMs" => Some(dur.as_millis().to_string()),
-        "$isoTimestamp" => Some(format_iso8601_utc(dur.as_secs(), dur.subsec_millis())),
-        "$uuid" | "$guid" => Some(generate_uuid_v4()),
-        "$randomInt" => {
-            let n = (dur.subsec_nanos() as u64)
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(API_REQ_SEQ.fetch_add(1, Ordering::Relaxed))
-                % 1000;
-            Some(n.to_string())
-        }
-        _ => None,
-    }
-}
-
 pub fn interpolate_template(
     input: &str,
     env: &BTreeMap<String, String>,
@@ -183,7 +153,7 @@ pub fn interpolate_template(
                 out.push_str(val);
             } else if let Some(val) = globals.get(key) {
                 out.push_str(val);
-            } else if let Some(val) = resolve_builtin_var(key) {
+            } else if let Some(val) = resolve_dynamic_template_expr(key) {
                 out.push_str(&val);
             } else {
                 unresolved.insert(key.to_owned());
@@ -307,64 +277,113 @@ impl ProxyController {
         let mut global_updates_all: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut logs: Vec<ScriptLogEntry> = Vec::new();
 
-        // 1. Run pre-request script (QuickJS sandbox)
-        let pre_out = match run_pre_request_script(PreRequestScriptInput {
-            script: input.pre_script.clone(),
-            method: input.method.clone(),
-            url: input.url.clone(),
-            headers: input.headers.clone(),
-            body: input.body.clone(),
-            env: env_map.clone(),
-            globals: globals_map.clone(),
-            timeout_ms: input.script_timeout_ms,
-        }) {
-            Ok(out) => {
-                apply_var_updates(&mut env_map, &out.env_updates);
-                apply_var_updates(&mut globals_map, &out.global_updates);
-                env_updates_all.extend(out.env_updates.clone());
-                global_updates_all.extend(out.global_updates.clone());
-                logs.extend(out.logs.clone());
-                out
+        let cfg = self.config_snapshot();
+        let listen_port = self.listen_port.lock().ok().and_then(|g| *g).unwrap_or(0);
+        let ca = self.ca.clone();
+        let fetcher = make_script_http_fetcher(
+            self.runtime.handle().clone(),
+            cfg.clone(),
+            listen_port,
+            ca.clone(),
+            input.verify_tls,
+        );
+
+        let mut pre_stages: Vec<NamedScriptStage> = input
+            .pre_scripts
+            .iter()
+            .filter(|s| !s.script.trim().is_empty())
+            .cloned()
+            .collect();
+        if !input.pre_script.trim().is_empty() {
+            pre_stages.push(NamedScriptStage {
+                label: String::new(),
+                script: input.pre_script.clone(),
+            });
+        }
+
+        // 1. Run pre-request scripts sequentially (Folder ancestors -> Request script)
+        let mut cur_method = input.method.clone();
+        let mut cur_url = input.url.clone();
+        let mut cur_headers = input.headers.clone();
+        let mut cur_body = input.body.clone();
+
+        for stage in pre_stages {
+            match run_pre_request_script(PreRequestScriptInput {
+                script: stage.script,
+                method: cur_method.clone(),
+                url: cur_url.clone(),
+                headers: cur_headers.clone(),
+                body: cur_body.clone(),
+                env: env_map.clone(),
+                globals: globals_map.clone(),
+                timeout_ms: input.script_timeout_ms,
+                fetcher: Some(fetcher.clone()),
+            }) {
+                Ok(out) => {
+                    apply_var_updates(&mut env_map, &out.env_updates);
+                    apply_var_updates(&mut globals_map, &out.global_updates);
+                    env_updates_all.extend(out.env_updates.clone());
+                    global_updates_all.extend(out.global_updates.clone());
+                    for mut log in out.logs {
+                        if !stage.label.is_empty() {
+                            log.message = format!("[{}] {}", stage.label, log.message);
+                        }
+                        logs.push(log);
+                    }
+                    cur_method = out.method;
+                    cur_url = out.url;
+                    cur_headers = out.headers;
+                    cur_body = out.body;
+                }
+                Err(err) => {
+                    for mut log in err.logs {
+                        if !stage.label.is_empty() {
+                            log.message = format!("[{}] {}", stage.label, log.message);
+                        }
+                        logs.push(log);
+                    }
+                    let err_msg = if stage.label.is_empty() {
+                        err.message
+                    } else {
+                        format!("[{}] {}", stage.label, err.message)
+                    };
+                    return ApiExecuteOutput {
+                        ok: false,
+                        phase: "pre_script_error".to_owned(),
+                        status: 0,
+                        status_text: "Script Error".to_owned(),
+                        protocol: String::new(),
+                        final_url: cur_url,
+                        redirect_count: 0,
+                        request_method_sent: cur_method,
+                        request_headers_sent: cur_headers,
+                        request_body_sent: cur_body,
+                        remote_addr: String::new(),
+                        tls_cipher: String::new(),
+                        response_headers: Vec::new(),
+                        response_cookies: Vec::new(),
+                        response_body: empty_body_view(),
+                        sse_events: Vec::new(),
+                        timing: FlowTiming::default(),
+                        assertions: Vec::new(),
+                        console_logs: logs,
+                        env_updates: env_updates_all,
+                        global_updates: global_updates_all,
+                        unresolved_vars: Vec::new(),
+                        capture_flow_id: None,
+                        error: Some(err_msg),
+                    };
+                }
             }
-            Err(err) => {
-                logs.extend(err.logs);
-                return ApiExecuteOutput {
-                    ok: false,
-                    phase: "pre_script_error".to_owned(),
-                    status: 0,
-                    status_text: "Script Error".to_owned(),
-                    protocol: String::new(),
-                    final_url: input.url,
-                    redirect_count: 0,
-                    request_method_sent: input.method,
-                    request_headers_sent: input.headers,
-                    request_body_sent: input.body,
-                    remote_addr: String::new(),
-                    tls_cipher: String::new(),
-                    response_headers: Vec::new(),
-                    response_cookies: Vec::new(),
-                    response_body: empty_body_view(),
-                    sse_events: Vec::new(),
-                    timing: FlowTiming::default(),
-                    assertions: Vec::new(),
-                    console_logs: logs,
-                    env_updates: env_updates_all,
-                    global_updates: global_updates_all,
-                    unresolved_vars: Vec::new(),
-                    capture_flow_id: None,
-                    error: Some(err.message),
-                };
-            }
-        };
+        }
 
         // 2. Interpolate {{...}} across URL, headers, and body
         let mut unresolved = BTreeSet::new();
-        let resolved_url = interpolate_template(&pre_out.url, &env_map, &globals_map, &mut unresolved)
+        let resolved_url = interpolate_template(&cur_url, &env_map, &globals_map, &mut unresolved)
             .trim()
             .to_owned();
-        let resolved_method = pre_out.method.trim().to_ascii_uppercase();
-        let resolved_headers: Vec<HeaderEntry> = pre_out
-            .headers
+        let resolved_method = cur_method.trim().to_ascii_uppercase();
+        let resolved_headers: Vec<HeaderEntry> = cur_headers
             .into_iter()
             .filter_map(|h| {
                 let k = interpolate_template(&h.name, &env_map, &globals_map, &mut unresolved)
@@ -377,7 +396,7 @@ impl ProxyController {
                 Some(HeaderEntry { name: k, value: v })
             })
             .collect();
-        let resolved_body = interpolate_template(&pre_out.body, &env_map, &globals_map, &mut unresolved);
+        let resolved_body = interpolate_template(&cur_body, &env_map, &globals_map, &mut unresolved);
         let unresolved_vars: Vec<String> = unresolved.into_iter().collect();
 
         if !resolved_url.starts_with("http://") && !resolved_url.starts_with("https://") {
@@ -426,9 +445,8 @@ impl ProxyController {
         } else {
             input.timeout_ms.clamp(200, 300_000)
         });
-        let cfg = self.config_snapshot();
-        let listen_port = self.listen_port.lock().ok().and_then(|g| *g).unwrap_or(0);
-        let ca = self.ca.clone();
+        let cfg_net = cfg.clone();
+        let ca_net = ca.clone();
 
         let method_for_net = resolved_method.clone();
         let url_for_net = resolved_url.clone();
@@ -449,9 +467,9 @@ impl ProxyController {
                     &cur_headers,
                     &cur_body,
                     input.verify_tls,
-                    &cfg,
+                    &cfg_net,
                     listen_port,
-                    &ca,
+                    &ca_net,
                 )
                 .await?;
 
@@ -563,31 +581,66 @@ impl ProxyController {
             None
         };
 
-        // 4. Run post-response script (assertions + variable extraction)
-        let post_out = run_post_response_script(PostResponseScriptInput {
-            script: input.post_script,
-            request_method: final_method.clone(),
-            request_url: final_url.clone(),
-            request_headers: hop.req_headers_sent.clone(),
-            request_body: resolved_body,
-            status: hop.status,
-            status_text: status_text.clone(),
-            duration_ms: hop.timing.total_ms,
-            size_bytes: hop.total_bytes,
-            response_headers: hop.resp_headers.clone(),
-            response_cookies: response_cookies.clone(),
-            response_body: response_body.text.clone(),
-            env: env_map,
-            globals: globals_map,
-            timeout_ms: input.script_timeout_ms,
-        });
+        // 4. Run post-response scripts sequentially (Folder ancestors -> Request script)
+        let mut post_stages: Vec<NamedScriptStage> = input
+            .post_scripts
+            .iter()
+            .filter(|s| !s.script.trim().is_empty())
+            .cloned()
+            .collect();
+        if !input.post_script.trim().is_empty() {
+            post_stages.push(NamedScriptStage {
+                label: String::new(),
+                script: input.post_script,
+            });
+        }
 
-        env_updates_all.extend(post_out.env_updates);
-        global_updates_all.extend(post_out.global_updates);
-        logs.extend(post_out.logs);
+        let mut assertions = Vec::new();
+        let mut first_post_error: Option<String> = None;
+        for stage in post_stages {
+            let post_out = run_post_response_script(PostResponseScriptInput {
+                script: stage.script,
+                request_method: final_method.clone(),
+                request_url: final_url.clone(),
+                request_headers: hop.req_headers_sent.clone(),
+                request_body: resolved_body.clone(),
+                status: hop.status,
+                status_text: status_text.clone(),
+                duration_ms: hop.timing.total_ms,
+                size_bytes: hop.total_bytes,
+                response_headers: hop.resp_headers.clone(),
+                response_cookies: response_cookies.clone(),
+                response_body: response_body.text.clone(),
+                env: env_map.clone(),
+                globals: globals_map.clone(),
+                timeout_ms: input.script_timeout_ms,
+                fetcher: Some(fetcher.clone()),
+            });
+
+            apply_var_updates(&mut env_map, &post_out.env_updates);
+            apply_var_updates(&mut globals_map, &post_out.global_updates);
+            env_updates_all.extend(post_out.env_updates);
+            global_updates_all.extend(post_out.global_updates);
+            assertions.extend(post_out.assertions);
+            for mut log in post_out.logs {
+                if !stage.label.is_empty() {
+                    log.message = format!("[{}] {}", stage.label, log.message);
+                }
+                logs.push(log);
+            }
+            if first_post_error.is_none() {
+                if let Some(err_msg) = post_out.script_error {
+                    first_post_error = Some(if stage.label.is_empty() {
+                        err_msg
+                    } else {
+                        format!("[{}] {}", stage.label, err_msg)
+                    });
+                }
+            }
+        }
 
         ApiExecuteOutput {
-            ok: post_out.script_error.is_none(),
+            ok: first_post_error.is_none(),
             phase: "completed".to_owned(),
             status: hop.status,
             status_text,
@@ -604,15 +657,72 @@ impl ProxyController {
             response_body,
             sse_events: hop.sse_events,
             timing: hop.timing,
-            assertions: post_out.assertions,
+            assertions,
             console_logs: logs,
             env_updates: env_updates_all,
             global_updates: global_updates_all,
             unresolved_vars,
             capture_flow_id,
-            error: post_out.script_error,
+            error: first_post_error,
         }
     }
+}
+
+pub(crate) fn make_script_http_fetcher(
+    handle: tokio::runtime::Handle,
+    cfg: crate::store::CaptureConfig,
+    listen_port: u16,
+    ca: Arc<crate::ca::CaAuthority>,
+    verify_tls: bool,
+) -> ScriptHttpFetcher {
+    Arc::new(move |sub_req: ScriptSubRequest| {
+        let raw_url = sub_req.url.trim().to_owned();
+        if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
+            return Err("ctx.fetch URL 必须以 http:// 或 https:// 开头".to_owned());
+        }
+        let method = if sub_req.method.trim().is_empty() {
+            "GET".to_owned()
+        } else {
+            sub_req.method.trim().to_ascii_uppercase()
+        };
+        let timeout_dur = Duration::from_millis(sub_req.timeout_ms.clamp(100, 15_000));
+        let headers = sub_req.headers;
+        let body_bytes = sub_req.body.into_bytes();
+        let cfg_c = cfg.clone();
+        let ca_c = ca.clone();
+
+        let hop = handle.block_on(async move {
+            tokio::time::timeout(
+                timeout_dur,
+                send_single_http_hop(
+                    &method,
+                    &raw_url,
+                    &headers,
+                    &body_bytes,
+                    verify_tls,
+                    &cfg_c,
+                    listen_port,
+                    &ca_c,
+                ),
+            )
+            .await
+            .map_err(|_| format!("ctx.fetch 请求超时（>{} ms）", timeout_dur.as_millis()))?
+        })?;
+
+        let enc = header_value(&hop.resp_headers, "content-encoding");
+        let decoded = if enc.is_empty() {
+            hop.raw_body
+        } else {
+            crate::store::decode_content_encoding(&hop.raw_body, enc)
+        };
+        let body_text = String::from_utf8_lossy(&decoded).into_owned();
+        Ok(ScriptSubResponse {
+            status: hop.status,
+            status_text: status_reason_phrase(hop.status),
+            headers: hop.resp_headers,
+            body: body_text,
+        })
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

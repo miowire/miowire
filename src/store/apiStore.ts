@@ -2,11 +2,13 @@ import { Buffer } from "buffer";
 import { Clipboard, Storage, signal } from "nsh";
 import {
   ApiRunner,
+  CaptureProxy,
   type ApiRunResult,
   type CaptureFlowDetail,
 } from "miowire-native";
 import type {
   ApiAssertionRule,
+  ApiAuthConfig,
   ApiCollectionFolder,
   ApiCookieEntry,
   ApiEnvColor,
@@ -18,6 +20,7 @@ import type {
   ApiHttpMethod,
   ApiKeyValueRow,
   ApiRequestDraft,
+  ApiRequestOptions,
   ApiRequestTabId,
   ApiResponseSnapshot,
   ApiResponseTabId,
@@ -51,6 +54,7 @@ import {
   syncUrlWithQueryRows,
 } from "./apiParsers";
 import { hydrateLocals, updateLocals } from "./localsStore";
+import { formatJsonWithTemplates } from "./editorIntelliSense";
 import { refreshCaptureFlowsNow, selectCaptureFlowAction } from "./captureStore";
 import {
   appMode,
@@ -267,6 +271,10 @@ export const apiCommandPaletteOpen = signal<boolean>(false);
 export const apiDiffDialogOpen = signal<boolean>(false);
 export const apiDiffLeftId = signal<string>("");
 export const apiDiffRightId = signal<string>("");
+
+export const apiFolderScriptDialogOpen = signal<boolean>(false);
+export const apiFolderScriptTargetId = signal<string | null>(null);
+export const apiFolderScriptPhase = signal<"pre" | "post">("pre");
 
 export interface ApiDeletedUndoSnapshot {
   label: string;
@@ -520,6 +528,13 @@ export function openSavedRequestInTab(savedId: string): void {
   activeApiTabId.set(tab.tabId);
 }
 
+export function clearApiHistory(): number {
+  const prevCount = apiHistory().length;
+  apiHistory.set([]);
+  schedulePersistApi();
+  return prevCount;
+}
+
 export function openHistoryEntryInTab(historyId: string): void {
   const entry = apiHistory().find((h) => h.id === historyId);
   if (!entry) return;
@@ -714,17 +729,16 @@ export function formatActiveJsonBody(): void {
   const tab = activeApiTab();
   const raw = tab.draft.body.rawText.trim();
   if (!raw) return;
-  try {
-    const clean = stripJsonCommentsAndTrailingCommas(raw);
-    const formatted = JSON.stringify(JSON.parse(clean), null, 2);
+  const res = formatJsonWithTemplates(raw);
+  if (res.ok) {
     updateActiveDraft((prev) => ({
       ...prev,
-      body: { ...prev.body, mode: "json", rawText: formatted },
+      body: { ...prev.body, mode: "json", rawText: res.formatted },
     }));
-  } catch (err) {
+  } else {
     pushToast({
       title: "JSON 格式化失败",
-      description: err instanceof Error ? err.message : String(err),
+      description: res.error,
       tone: "warning",
     });
   }
@@ -802,6 +816,8 @@ export function createApiFolder(name: string, parentId: string | null = null): A
     name: name.trim() || "新建目录",
     parentId,
     expanded: true,
+    preScript: "",
+    postScript: "",
   };
   apiFolders.update((list) => [...list, folder]);
   if (parentId) {
@@ -809,6 +825,53 @@ export function createApiFolder(name: string, parentId: string | null = null): A
   }
   schedulePersistApi();
   return folder;
+}
+
+export function openFolderScriptDialog(folderId: string, phase: "pre" | "post" = "pre"): void {
+  apiFolderScriptTargetId.set(folderId);
+  apiFolderScriptPhase.set(phase);
+  apiFolderScriptDialogOpen.set(true);
+}
+
+export function updateApiFolderScripts(
+  folderId: string,
+  patch: Partial<Pick<ApiCollectionFolder, "preScript" | "postScript">>,
+): void {
+  apiFolders.update((list) =>
+    list.map((f) => (f.id === folderId ? { ...f, ...patch } : f)),
+  );
+  schedulePersistApi();
+}
+
+export function getInheritedFolderScripts(folderId: string | null | undefined): {
+  preScripts: Array<{ label: string; script: string }>;
+  postScripts: Array<{ label: string; script: string }>;
+  folderNames: string[];
+} {
+  if (!folderId) return { preScripts: [], postScripts: [], folderNames: [] };
+  const folderMap = new Map(apiFolders().map((f) => [f.id, f]));
+  const chain: ApiCollectionFolder[] = [];
+  const seen = new Set<string>();
+  let cur: string | null = folderId;
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const fld = folderMap.get(cur);
+    if (!fld) break;
+    chain.push(fld);
+    cur = fld.parentId;
+  }
+  chain.reverse();
+  const preScripts: Array<{ label: string; script: string }> = [];
+  const postScripts: Array<{ label: string; script: string }> = [];
+  const folderNames: string[] = [];
+  for (const fld of chain) {
+    const hasPre = Boolean(fld.preScript?.trim());
+    const hasPost = Boolean(fld.postScript?.trim());
+    if (hasPre) preScripts.push({ label: fld.name, script: fld.preScript! });
+    if (hasPost) postScripts.push({ label: fld.name, script: fld.postScript! });
+    if (hasPre || hasPost) folderNames.push(fld.name);
+  }
+  return { preScripts, postScripts, folderNames };
 }
 
 export function isDescendantOrSelfFolder(
@@ -1508,6 +1571,7 @@ function buildExecutionPayload(
   requestToken: string,
   envMap: Record<string, string>,
   globalsMap: Record<string, string>,
+  folderId?: string | null,
 ): string {
   let finalUrl = applyPathParamsToUrl(draft.url.trim(), draft.pathParams);
   const headers = draft.headers
@@ -1573,6 +1637,8 @@ function buildExecutionPayload(
     }
   }
 
+  const inherited = getInheritedFolderScripts(folderId);
+
   return JSON.stringify({
     requestToken,
     method: draft.method,
@@ -1581,6 +1647,8 @@ function buildExecutionPayload(
     body: bodyText,
     env: envMap,
     globals: globalsMap,
+    preScripts: inherited.preScripts,
+    postScripts: inherited.postScripts,
     preScript: draft.preScript,
     postScript: draft.postScript,
     timeoutMs: draft.options.timeoutMs,
@@ -1591,11 +1659,15 @@ function buildExecutionPayload(
   });
 }
 
-export async function executeDraftHeadless(draft: ApiRequestDraft): Promise<ApiRunResult> {
+export async function executeDraftHeadless(
+  draft: ApiRequestDraft,
+  folderId?: string | null,
+  opts?: { savedId?: string | null; showInUi?: boolean },
+): Promise<ApiRunResult> {
   const token = nextApiId("run");
   const envMap = getEnvMap();
   const globalsMap = getGlobalsMap();
-  const payload = buildExecutionPayload(draft, token, envMap, globalsMap);
+  const payload = buildExecutionPayload(draft, token, envMap, globalsMap, folderId);
   const res = await ApiRunner.executeRequest(payload);
   applyVarPatchesToStore(res.envUpdates, res.globalUpdates);
   for (const ext of evaluateDeclarativeExtractions(draft.extractions, res)) {
@@ -1609,6 +1681,68 @@ export async function executeDraftHeadless(draft: ApiRequestDraft): Promise<ApiR
   if (apiRecordToCapture() && res.captureFlowId !== null && res.captureFlowId !== undefined) {
     refreshCaptureFlowsNow(true);
   }
+
+  const snap: ApiResponseSnapshot = {
+    id: nextApiId("snap"),
+    timestampMs: Date.now(),
+    result: res,
+  };
+  apiHistory.update((list) => [
+    {
+      id: nextApiId("hist"),
+      timestampMs: snap.timestampMs,
+      method: draft.method,
+      url: res.finalUrl || draft.url,
+      status: res.status,
+      durationMs: res.timing.totalMs,
+      ok: res.ok,
+      draft: cloneRequestDraft(draft),
+      responseSnapshot: snap,
+    },
+    ...list.slice(0, 59),
+  ]);
+
+  const savedId = opts?.savedId ?? null;
+  if (savedId) {
+    apiTabs.update((list) =>
+      list.map((t) =>
+        t.savedId === savedId
+          ? {
+              ...t,
+              sending: false,
+              requestToken: null,
+              response: res,
+              responseCollapsed: false,
+              recentResponses: [snap, ...t.recentResponses].slice(0, 8),
+            }
+          : t,
+      ),
+    );
+  }
+
+  if (opts?.showInUi) {
+    switchAppMode("api");
+    if (savedId) {
+      openSavedRequestInTab(savedId);
+      mutateTab(activeApiTabId(), (prev) => ({
+        ...prev,
+        response: res,
+        responseCollapsed: false,
+        recentResponses:
+          prev.recentResponses[0]?.id === snap.id
+            ? prev.recentResponses
+            : [snap, ...prev.recentResponses].slice(0, 8),
+      }));
+    } else {
+      const tab = makeTabFromDraft(draft, null, res);
+      apiTabs.update((list) => [...list, tab]);
+      activeApiTabId.set(tab.tabId);
+    }
+    if (res.phase === "pre_script_error" || (res.error && res.status === 0)) {
+      activeApiResponseTab.set("tests");
+    }
+  }
+  schedulePersistApi();
   return res;
 }
 
@@ -1637,10 +1771,11 @@ export async function sendActiveApiRequest(opts?: { skipProdConfirm?: boolean })
     return;
   }
 
+  const saved = tab.savedId ? apiSavedRequests().find((r) => r.id === tab.savedId) : undefined;
   const token = nextApiId("run");
   const envMap = getEnvMap();
   const globalsMap = getGlobalsMap();
-  const payload = buildExecutionPayload(tab.draft, token, envMap, globalsMap);
+  const payload = buildExecutionPayload(tab.draft, token, envMap, globalsMap, saved?.folderId);
 
   mutateTab(tab.tabId, (prev) => ({
     ...prev,
@@ -1868,14 +2003,14 @@ export function openCapturedFlowInApiLab(detail: CaptureFlowDetail): void {
   activeApiRequestTab.set(bodyRaw.trim() ? "body" : "params");
 }
 
-export function saveCapturedFlowToApiCollection(detail: CaptureFlowDetail): void {
+function buildDraftFromCaptureDetail(detail: CaptureFlowDetail): ApiRequestDraft {
   const skip = new Set(["host", "content-length", "content-encoding", "proxy-connection", "connection", "keep-alive"]);
   const hdrs: ApiKeyValueRow[] = detail.requestHeaders
     .filter((h) => !skip.has(h.name.toLowerCase()) && !h.name.startsWith(":"))
     .map((h) => createEmptyKvRow(h.name, h.value));
   const bodyRaw = detail.requestBody.prettyJson ?? detail.requestBody.text ?? "";
   const method = (detail.summary.method.toUpperCase() || "GET") as ApiHttpMethod;
-  const draft = createDefaultRequestDraft({
+  return createDefaultRequestDraft({
     name: `${detail.summary.host}${detail.summary.path.split("?")[0] || "/"}`,
     method,
     url: detail.summary.url,
@@ -1883,6 +2018,10 @@ export function saveCapturedFlowToApiCollection(detail: CaptureFlowDetail): void
     headers: hdrs,
     body: bodyRaw.trim() ? createDefaultBody("json", bodyRaw) : createDefaultBody("none", ""),
   });
+}
+
+export function saveCapturedFlowToApiCollection(detail: CaptureFlowDetail): void {
+  const draft = buildDraftFromCaptureDetail(detail);
   let targetFolder = apiFolders().find((f) => f.name === "抓包归档");
   if (!targetFolder) {
     targetFolder = createApiFolder("抓包归档", null);
@@ -1942,21 +2081,34 @@ export function shapeHostFromApiLab(rawUrl: string): void {
 export function getApiWorkspaceAiSummary() {
   const active = activeEnvironment();
   return {
-    folders: apiFolders().map((f) => ({ id: f.id, name: f.name, parentId: f.parentId })),
+    folders: apiFolders().map((f) => ({
+      id: f.id,
+      name: f.name,
+      parentId: f.parentId,
+      expanded: f.expanded,
+      hasPreScript: Boolean(f.preScript?.trim()),
+      hasPostScript: Boolean(f.postScript?.trim()),
+    })),
     requests: apiSavedRequests().map((r) => ({
       id: r.id,
       folderId: r.folderId,
       name: r.draft.name,
       method: r.draft.method,
       url: r.draft.url,
+      authType: r.draft.auth.type,
+      bodyMode: r.draft.body.mode,
+      assertionsCount: r.draft.assertions.length,
+      extractionsCount: r.draft.extractions.length,
       hasPreScript: Boolean(r.draft.preScript.trim()),
       hasPostScript: Boolean(r.draft.postScript.trim()),
+      docs: r.draft.docs.slice(0, 240),
     })),
     active_env_id: active?.id ?? null,
     active_env_name: active?.name ?? null,
     environments: apiEnvironments().map((e) => ({
       id: e.id,
       name: e.name,
+      isProduction: Boolean(e.isProduction),
       variables: e.variables.map((v) => ({
         key: v.key,
         value: v.secret ? "***" : v.value,
@@ -1970,12 +2122,31 @@ export function getApiWorkspaceAiSummary() {
       enabled: v.enabled,
       secret: v.secret,
     })),
+    runtime_vars: apiRuntimeVars().map((v) => ({
+      key: v.key,
+      value: v.secret ? "***" : v.value,
+      secret: v.secret,
+      sourceLabel: v.sourceLabel ?? null,
+    })),
+    cookies_count: apiCookies().length,
+    history_count: apiHistory().length,
+    open_tabs_count: apiTabs().length,
+    active_tab_id: activeApiTabId(),
+    active_tab_name: activeApiTab().draft.name,
+    ui_prefs: {
+      sidebarSection: apiSidebarSection(),
+      splitAxis: apiSplitAxis(),
+      recordToCapture: apiRecordToCapture(),
+      autoCookies: apiAutoCookies(),
+    },
   };
 }
 
 export function saveApiRequestFromAi(input: {
   requestId?: string;
+  fromCaptureFlowId?: number;
   name?: string;
+  folderId?: string | null;
   folderName?: string;
   method?: string;
   url?: string;
@@ -1984,29 +2155,15 @@ export function saveApiRequestFromAi(input: {
   bodyMode?: string;
   preScript?: string;
   postScript?: string;
+  docs?: string;
+  auth?: Partial<ApiAuthConfig>;
+  assertions?: Array<Partial<ApiAssertionRule> & { target?: ApiAssertionRule["target"] }>;
+  extractions?: Array<Partial<ApiExtractionRule> & { source?: ApiExtractionRule["source"] }>;
+  options?: Partial<ApiRequestOptions>;
   curl?: string;
   openapiJson?: string;
   openInUi?: boolean;
 }): { ok: boolean; saved_id?: string; imported_count?: number; message: string } {
-  if (input.curl) {
-    const parsed = parseCurlCommand(input.curl);
-    if (!parsed) throw new Error("无法解析 cURL 命令");
-    if (input.name) parsed.name = input.name;
-    let folderId: string | null = apiFolders()[0]?.id ?? null;
-    if (input.folderName) {
-      const f = apiFolders().find((x) => x.name === input.folderName) ?? createApiFolder(input.folderName, null);
-      folderId = f.id;
-    }
-    const saved: ApiSavedRequest = { id: nextApiId("req"), folderId, updatedAt: Date.now(), draft: parsed };
-    apiSavedRequests.update((list) => [saved, ...list]);
-    schedulePersistApi();
-    if (input.openInUi) {
-      switchAppMode("api");
-      openSavedRequestInTab(saved.id);
-    }
-    return { ok: true, saved_id: saved.id, message: `已从 cURL 保存「${parsed.name}」` };
-  }
-
   if (input.openapiJson) {
     const imported = importOpenApiOrPostmanJson(input.openapiJson);
     if (!imported || imported.requests.length === 0) {
@@ -2029,18 +2186,43 @@ export function saveApiRequestFromAi(input: {
   const existing = input.requestId
     ? apiSavedRequests().find((r) => r.id === input.requestId)
     : undefined;
+  if (input.requestId && !existing) {
+    throw new Error(`未找到接口 ${input.requestId}`);
+  }
+
   let folderId: string | null = existing?.folderId ?? apiFolders()[0]?.id ?? null;
-  if (input.folderName) {
+  if (input.folderId !== undefined) {
+    if (input.folderId === null || input.folderId === "") {
+      folderId = null;
+    } else {
+      const targetFolder = apiFolders().find((f) => f.id === input.folderId);
+      if (!targetFolder) throw new Error(`未找到目录 ${input.folderId}`);
+      folderId = targetFolder.id;
+    }
+  } else if (input.folderName) {
     const f = apiFolders().find((x) => x.name === input.folderName) ?? createApiFolder(input.folderName, null);
     folderId = f.id;
   }
 
-  const base = existing ? cloneRequestDraft(existing.draft) : createDefaultRequestDraft();
+  let base: ApiRequestDraft;
+  if (input.curl) {
+    const parsed = parseCurlCommand(input.curl);
+    if (!parsed) throw new Error("无法解析 cURL 命令");
+    base = parsed;
+  } else if (input.fromCaptureFlowId !== undefined) {
+    const detail = CaptureProxy.getFlowDetail(input.fromCaptureFlowId);
+    if (!detail) throw new Error(`未找到抓包记录 #${input.fromCaptureFlowId}`);
+    base = buildDraftFromCaptureDetail(detail);
+  } else {
+    base = existing ? cloneRequestDraft(existing.draft) : createDefaultRequestDraft();
+  }
+
   if (input.name) base.name = input.name;
   if (input.method) base.method = input.method.toUpperCase() as ApiHttpMethod;
   if (input.url !== undefined) {
     base.url = input.url;
     base.params = parseQueryRowsFromUrl(input.url);
+    base.pathParams = syncPathParamRows(input.url, base.pathParams);
   }
   if (input.headers) {
     base.headers = input.headers.map((h) => createEmptyKvRow(h.name, h.value));
@@ -2048,22 +2230,61 @@ export function saveApiRequestFromAi(input: {
   if (input.body !== undefined) {
     const mode = (input.bodyMode as ApiRequestDraft["body"]["mode"]) ?? (input.body.trim().startsWith("{") ? "json" : "raw");
     base.body = createDefaultBody(mode, input.body);
+  } else if (input.bodyMode) {
+    base.body = { ...base.body, mode: input.bodyMode as ApiRequestDraft["body"]["mode"] };
   }
   if (input.preScript !== undefined) base.preScript = input.preScript;
   if (input.postScript !== undefined) base.postScript = input.postScript;
+  if (input.docs !== undefined) base.docs = input.docs;
+  if (input.auth) base.auth = { ...base.auth, ...input.auth };
+  if (input.options) base.options = { ...base.options, ...input.options };
+  if (input.assertions) {
+    base.assertions = input.assertions.map((a, idx) => ({
+      id: a.id || nextApiId("asrt"),
+      enabled: a.enabled ?? true,
+      name: a.name || `断言 ${idx + 1}`,
+      target: a.target ?? "status",
+      expression: a.expression ?? "",
+      op: a.op ?? "eq",
+      expected: a.expected ?? "",
+    }));
+  }
+  if (input.extractions) {
+    base.extractions = input.extractions.map((e) => ({
+      id: e.id || nextApiId("ext"),
+      enabled: e.enabled ?? true,
+      variableKey: e.variableKey ?? "",
+      source: e.source ?? "jsonpath",
+      expression: e.expression ?? "",
+    }));
+  }
 
   const savedId = existing?.id ?? nextApiId("req");
   if (existing) {
     apiSavedRequests.update((list) =>
       list.map((r) => (r.id === savedId ? { ...r, folderId, updatedAt: Date.now(), draft: base } : r)),
     );
+    apiTabs.update((list) =>
+      list.map((t) =>
+        t.savedId === savedId ? { ...t, draft: cloneRequestDraft(base), dirty: false } : t,
+      ),
+    );
   } else {
     apiSavedRequests.update((list) => [{ id: savedId, folderId, updatedAt: Date.now(), draft: base }, ...list]);
   }
+  if (folderId) expandAncestorsOfFolder(folderId);
   schedulePersistApi();
   if (input.openInUi) {
     switchAppMode("api");
     openSavedRequestInTab(savedId);
   }
-  return { ok: true, saved_id: savedId, message: `已保存接口「${base.name}」` };
+  return {
+    ok: true,
+    saved_id: savedId,
+    message: input.curl
+      ? `已从 cURL 保存「${base.name}」`
+      : input.fromCaptureFlowId !== undefined
+        ? `已从抓包 #${input.fromCaptureFlowId} 保存「${base.name}」`
+        : `已保存接口「${base.name}」`,
+  };
 }

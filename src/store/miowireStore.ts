@@ -753,6 +753,45 @@ export function setGlobalCountdown(minutes: number | null): void {
   });
 }
 
+export function setEngineStateDirect(opts: {
+  running?: boolean;
+  globalBypass?: boolean;
+  countdownMinutes?: number | null;
+}): void {
+  if (opts.countdownMinutes !== undefined) {
+    if (opts.countdownMinutes === null) {
+      globalExpiresAt.set(null);
+    } else {
+      engineRunning.set(true);
+      globalBypass.set(false);
+      globalExpiresAt.set(Date.now() + opts.countdownMinutes * 60_000);
+    }
+  }
+  if (opts.running !== undefined) {
+    engineRunning.set(opts.running);
+    if (!opts.running) {
+      globalExpiresAt.set(null);
+    }
+  }
+  if (opts.globalBypass !== undefined) {
+    globalBypass.set(opts.globalBypass);
+    if (opts.globalBypass) {
+      globalExpiresAt.set(null);
+    }
+  }
+  syncBackgroundExpiryTimer();
+  try {
+    if (engineRunning()) {
+      applyDriverStatus(TrafficEngine.syncPolicy(buildEnginePolicyJson()));
+    } else {
+      const res = TrafficEngine.stopEngine();
+      applyDriverStatus(res.status);
+    }
+  } catch {
+    // Ignore in non-native sandbox
+  }
+}
+
 export function setItemCountdown(
   kind: "pipe" | "app" | "rule",
   id: string,

@@ -1372,6 +1372,7 @@ dependencies = [
  "hyper-util",
  "quickjs-jit",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "ruzstd",

@@ -41,6 +41,17 @@ pub struct ApiScriptLog {
     pub elapsed_ms: u32,
 }
 
+/// Real-time JavaScript syntax diagnostic emitted by QuickJS compile-only checker.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct ApiScriptDiagnostic {
+    /// Zero-based line index of the syntax error.
+    pub line: u32,
+    /// Zero-based column offset in UTF-16 code units.
+    pub column: u32,
+    /// Human-readable QuickJS compiler error message.
+    pub message: String,
+}
+
 /// Full execution result of an API request including response body, timing, assertions, logs, and variable patches.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct ApiRunResult {
@@ -283,6 +294,15 @@ impl ApiRunner {
         shared_controller()
             .map(|c| c.cancel_api_request(&request_token))
             .unwrap_or(false)
+    }
+
+    /// Validates JavaScript syntax via QuickJS compile-only check without executing code.
+    pub fn validate_script(script: String) -> Option<ApiScriptDiagnostic> {
+        miowire_proxy::validate_js_script(&script).map(|d| ApiScriptDiagnostic {
+            line: d.line,
+            column: d.column,
+            message: d.message,
+        })
     }
 
     /// Opens an interactive WebSocket (`ws://` or `wss://`) debugging session.

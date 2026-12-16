@@ -3,7 +3,6 @@ import { Menu, isAvailable as desktopAvailable, type MenuItem } from "nsh/deskto
 import type { CaptureFlowDetail, CaptureFlowSummary, CaptureHeaderEntry } from "miowire-native";
 import {
   AppleCard,
-  AppleCodeEditor,
   AppleDataTable,
   AppleSegmented,
   Icon,
@@ -38,8 +37,10 @@ import {
   isDark,
   useAccentPalette,
 } from "../ui";
+import { ApiCodeEditor } from "../components/ApiCodeEditor";
 import {
   addBypassHostFromCapture,
+  addCaptureScriptRule,
   caDialogOpen,
   captureBusy,
   captureCategory,
@@ -47,6 +48,7 @@ import {
   captureFlows,
   captureHostFilter,
   captureProcessFilter,
+  captureScriptDialogOpen,
   captureSearch,
   captureSearchBody,
   captureSort,
@@ -56,6 +58,7 @@ import {
   clearCaptureFlowsAction,
   copyCaptureCurlAction,
   deleteCaptureFlowAction,
+  deleteCaptureScriptRule,
   detectLocalUpstreamsAction,
   detectedUpstreams,
   exportCaptureHarAction,
@@ -69,6 +72,7 @@ import {
   replayDialogOpen,
   replayDraft,
   selectCaptureFlowAction,
+  selectedCaptureScriptId,
   selectedFlowDetail,
   selectedFlowId,
   sendEditedReplayAction,
@@ -76,9 +80,11 @@ import {
   shapeProcessFromCapture,
   uninstallCaptureCaAction,
   updateCaptureConfigAction,
+  updateCaptureScriptRule,
   updateCaptureUiPrefs,
   upstreamDialogOpen,
   type CaptureCategory,
+  type CaptureScriptRuleConfig,
   type CaptureViewMode,
 } from "../store/captureStore";
 import { openCapturedFlowInApiLab, saveCapturedFlowToApiCollection } from "../store/apiStore";
@@ -392,7 +398,7 @@ function PayloadCodePane(props: {
         </View>
       </View>
 
-      <AppleCodeEditor
+      <ApiCodeEditor
         ref={(r) => {
           editorRef = r;
         }}
@@ -400,10 +406,9 @@ function PayloadCodePane(props: {
         language={langMeta().lang}
         readOnly
         softWrap={wrap()}
-        folding={mode() !== "hex"}
         class="flex-1 min-h-0 rounded-none border-0 bg-transparent text-[#1D1D1F] dark:text-[#E5E5EA] overflow-hidden"
-        search={findQuery().trim() ? { query: findQuery().trim() } : null}
-        onSearchChange={({ result }) => searchResult.set(result)}
+        externalSearch={findQuery().trim() ? { query: findQuery().trim() } : null}
+        onExternalSearchChange={(result) => searchResult.set(result)}
         accessibilityLabel="抓包正文代码视图"
       />
     </View>
@@ -725,6 +730,35 @@ function OverviewAndTimingPane(props: { detail: CaptureFlowDetail }) {
           );
         })}
       </View>
+
+      {d().scriptLogs && d().scriptLogs.length > 0 && (
+        <>
+          <View class="h-[1px] bg-black/[0.06] dark:bg-white/[0.08]" />
+          <View class="flex-col gap-1.5">
+            <Text class="text-[12px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+              抓包脚本控制台日志 ({d().scriptLogs.length})
+            </Text>
+            {d().scriptLogs.map((log) => (
+              <View class="px-2.5 py-1.5 rounded-[7px] bg-black/[0.03] dark:bg-white/[0.04] flex-row items-start justify-between gap-2">
+                <Text
+                  class={`text-[11px] font-mono flex-1 min-w-0 ${
+                    log.level === "error"
+                      ? "text-[#FF3B30] dark:text-[#FF453A]"
+                      : log.level === "warn"
+                        ? "text-[#C96400] dark:text-[#FF9F0A]"
+                        : "text-[#1D1D1F] dark:text-[#E5E5EA]"
+                  }`}
+                >
+                  {log.message}
+                </Text>
+                <Text class="text-[10px] text-[#8E8E93] shrink-0" style={TABULAR_NUMS_STYLE}>
+                  +{log.elapsedMs}ms
+                </Text>
+              </View>
+            ))}
+          </View>
+        </>
+      )}
     </Scroll>
   );
 }
@@ -1174,9 +1208,8 @@ function EditRepeatDialog() {
             {t("captureReplayHeadersLabel")}
           </Text>
           <View class="h-[110px] flex-col">
-            <AppleCodeEditor
+            <ApiCodeEditor
               value={draft().headersText}
-              lineNumbers
               softWrap
               onChange={({ value }) => replayDraft.update((prev) => ({ ...prev, headersText: value }))}
               accessibilityLabel={t("captureReplayHeadersLabel")}
@@ -1189,11 +1222,11 @@ function EditRepeatDialog() {
             {t("captureReplayBodyLabel")}
           </Text>
           <View class="h-[170px] flex-col">
-            <AppleCodeEditor
+            <ApiCodeEditor
               value={draft().body}
               language="json"
-              lineNumbers
               softWrap
+              showStatusBar
               onChange={({ value }) => replayDraft.update((prev) => ({ ...prev, body: value }))}
               accessibilityLabel={t("captureReplayBodyLabel")}
             />
@@ -1237,11 +1270,11 @@ function HarImportDialog() {
         </Text>
 
         <View class="h-[210px] flex-col">
-          <AppleCodeEditor
+          <ApiCodeEditor
             value={harText()}
             language="json"
-            lineNumbers
             softWrap
+            showStatusBar
             placeholder='{"log":{"version":"1.2","entries":[...]}}'
             onChange={({ value }) => harText.set(value)}
             accessibilityLabel={t("captureImportHarTitle")}
@@ -1545,6 +1578,241 @@ function UpstreamProxyDialog() {
               updateCaptureConfigAction({ bypassHosts: items });
             }}
           />
+        </View>
+      </View>
+    </UiDialog>
+  );
+}
+
+const CAPTURE_SCRIPT_TEMPLATES: Array<{
+  label: string;
+  phase: CaptureScriptRuleConfig["phase"];
+  pattern: string;
+  script: string;
+}> = [
+  {
+    label: "注入鉴权签名头",
+    phase: "request",
+    pattern: "*",
+    script: [
+      "async function onRequest(ctx) {",
+      '  const sig = ctx.crypto.hmacSha256("demo-secret", ctx.request.url);',
+      '  ctx.request.headers.set("X-MioWire-Sig", sig);',
+      '  console.log("已签名请求:", ctx.request.method, ctx.request.url);',
+      "}",
+    ].join("\n"),
+  },
+  {
+    label: "本地 Mock JSON",
+    phase: "request",
+    pattern: "*/mock/*",
+    script: [
+      "async function onRequest(ctx) {",
+      "  ctx.respond({",
+      "    status: 200,",
+      "    json: { ok: true, id: ctx.mock.uuid(), message: \"MioWire Mock Response\" },",
+      "  });",
+      "}",
+    ].join("\n"),
+  },
+  {
+    label: "改写响应体 JSON",
+    phase: "response",
+    pattern: "*",
+    script: [
+      "async function onResponse(ctx) {",
+      "  try {",
+      "    const data = ctx.response.json();",
+      '    if (data && typeof data === "object") {',
+      "      data._patchedByMioWire = true;",
+      "      ctx.response.setJson(data);",
+      "    }",
+      "  } catch (_) {}",
+      "}",
+    ].join("\n"),
+  },
+  {
+    label: "重定向到本地服务",
+    phase: "request",
+    pattern: "https://api.example.com/*",
+    script: [
+      "async function onRequest(ctx) {",
+      '  ctx.request.url = ctx.request.url.replace("https://api.example.com", "http://127.0.0.1:8080");',
+      '  console.log("已重定向:", ctx.request.url);',
+      "}",
+    ].join("\n"),
+  },
+];
+
+function CaptureScriptsDialog() {
+  const rules = () => captureConfig().scriptRules;
+  const activeRule = () => {
+    const sel = selectedCaptureScriptId();
+    return rules().find((r) => r.id === sel) ?? rules()[0] ?? null;
+  };
+  const borderCls = "border-black/[0.07] dark:border-white/[0.08]";
+
+  return (
+    <UiDialog
+      open={captureScriptDialogOpen()}
+      onOpenChange={(o) => captureScriptDialogOpen.set(o)}
+      title="抓包流量重写与本地 Mock 脚本"
+      widthClass="w-[820px] max-w-[96%]"
+    >
+      <View class="h-[460px] flex-row gap-3 min-h-0">
+        {/* Left: Rule List */}
+        <View class={`w-[228px] shrink-0 rounded-[9px] border ${borderCls} flex-col overflow-hidden bg-black/[0.015] dark:bg-white/[0.02]`}>
+          <View class={`h-[34px] px-2.5 border-b ${borderCls} flex-row items-center justify-between shrink-0`}>
+            <Text class="text-[11.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+              重写规则 ({rules().length})
+            </Text>
+            <UiButton
+              size="xs"
+              variant="primary"
+              icon="plus"
+              label="新建规则"
+              accessibilityLabel="新建抓包脚本规则"
+              onPress={() => addCaptureScriptRule()}
+            />
+          </View>
+
+          <Scroll class="flex-1 min-h-0" contentClass="p-1.5 flex-col gap-1">
+            {rules().length === 0 ? (
+              <View class="p-3 flex-col gap-1.5">
+                <Text class="text-[11.5px] leading-[17px] text-[#5C5C62] dark:text-[#98989D]">
+                  暂未配置抓包脚本；点击右上角「新建规则」或直接在右侧一键应用常用模板。
+                </Text>
+              </View>
+            ) : (
+              rules().map((r) => {
+                const selected = () => activeRule()?.id === r.id;
+                return (
+                  <View
+                    role="button"
+                    accessible
+                    accessibilityLabel={`选择抓包规则 ${r.name}`}
+                    onPress={() => selectedCaptureScriptId.set(r.id)}
+                    class={`px-2 py-1.5 rounded-[7px] flex-row items-center justify-between gap-1.5 ${
+                      selected()
+                        ? "bg-[#007AFF]/14 dark:bg-[#0A84FF]/22"
+                        : "hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                    }`}
+                  >
+                    <View class="flex-col min-w-0 flex-1">
+                      <Text class="text-[11.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                        {r.name}
+                      </Text>
+                      <Text class="text-[10px] font-mono text-[#8E8E93] truncate">
+                        {r.phase} · {r.urlPattern || "*"}
+                      </Text>
+                    </View>
+                    <UiSwitch
+                      checked={r.enabled}
+                      accessibilityLabel={`启用规则 ${r.name}`}
+                      onChange={(enabled) => updateCaptureScriptRule(r.id, { enabled })}
+                    />
+                  </View>
+                );
+              })
+            )}
+          </Scroll>
+        </View>
+
+        {/* Right: Rule Editor */}
+        <View class="flex-1 min-w-0 flex-col gap-2 min-h-0">
+          <View class="flex-row items-center gap-1 flex-wrap shrink-0">
+            <Text class="text-[11px] text-[#8E8E93] mr-1">快捷模板:</Text>
+            {CAPTURE_SCRIPT_TEMPLATES.map((tpl) => (
+              <UiButton
+                size="xs"
+                variant="secondary"
+                label={tpl.label}
+                onPress={() => {
+                  const cur = activeRule();
+                  if (!cur) {
+                    addCaptureScriptRule({
+                      name: tpl.label,
+                      phase: tpl.phase,
+                      urlPattern: tpl.pattern,
+                      script: tpl.script,
+                    });
+                  } else {
+                    updateCaptureScriptRule(cur.id, {
+                      phase: tpl.phase,
+                      urlPattern: tpl.pattern,
+                      script: tpl.script,
+                    });
+                  }
+                }}
+              />
+            ))}
+          </View>
+
+          {(() => {
+            const r = activeRule();
+            if (!r) {
+              return (
+                <View class={`flex-1 rounded-[9px] border ${borderCls} items-center justify-center p-6 flex-col gap-2`}>
+                  <Text class="text-[12.5px] font-medium text-[#5C5C62] dark:text-[#98989D]">
+                    点击左侧「新建规则」或上方任意快捷模板开始编写抓包脚本
+                  </Text>
+                </View>
+              );
+            }
+            return (
+              <View class="flex-1 min-h-0 flex-col gap-2">
+                <View class="flex-row items-center gap-2 shrink-0">
+                  <UiInput
+                    compact
+                    class="w-[156px]"
+                    value={r.name}
+                    placeholder="规则名称"
+                    accessibilityLabel="抓包规则名称"
+                    onChange={(name) => updateCaptureScriptRule(r.id, { name })}
+                  />
+                  <UiInput
+                    compact
+                    code
+                    class="flex-1 min-w-0"
+                    value={r.urlPattern}
+                    placeholder="URL 通配符（如 *api.example.com/* 或 *）"
+                    accessibilityLabel="抓包规则 URL 匹配"
+                    onChange={(urlPattern) => updateCaptureScriptRule(r.id, { urlPattern })}
+                  />
+                  <AppleSegmented<"request" | "response" | "both">
+                    size="sm"
+                    class="w-[164px] shrink-0"
+                    value={r.phase}
+                    options={[
+                      { value: "request", label: "请求" },
+                      { value: "response", label: "响应" },
+                      { value: "both", label: "双向" },
+                    ]}
+                    onChange={(phase) => updateCaptureScriptRule(r.id, { phase })}
+                  />
+                  <UiToolbarIconButton
+                    icon="trash"
+                    accessibilityLabel={`删除抓包规则 ${r.name}`}
+                    tooltip="删除规则"
+                    onPress={() => deleteCaptureScriptRule(r.id)}
+                  />
+                </View>
+
+                <View class="flex-1 min-h-0 flex-col">
+                  <ApiCodeEditor
+                    value={r.script}
+                    language="javascript"
+                    scriptScope="capture"
+                    softWrap
+                    showStatusBar
+                    placeholder="// 编写 async function onRequest(ctx) 或 async function onResponse(ctx)"
+                    onChange={({ value }) => updateCaptureScriptRule(r.id, { script: value })}
+                    accessibilityLabel="抓包重写脚本编辑器"
+                  />
+                </View>
+              </View>
+            );
+          })()}
         </View>
       </View>
     </UiDialog>
@@ -1986,6 +2254,18 @@ export function CapturePage() {
             }}
           />
           <UiToolbarIconButton
+            testID="capture-scripts-btn"
+            icon="code"
+            dotTone={cfg().scriptRules.some((r) => r.enabled) ? "accent" : null}
+            accessibilityLabel="抓包脚本重写"
+            tooltip={
+              cfg().scriptRules.some((r) => r.enabled)
+                ? `抓包流量重写与 Mock 脚本（已启用 ${cfg().scriptRules.filter((r) => r.enabled).length} 条）`
+                : "抓包流量重写与本地 Mock 脚本"
+            }
+            onPress={() => captureScriptDialogOpen.set(true)}
+          />
+          <UiToolbarIconButton
             testID="capture-upstream-btn"
             icon="sliders"
             dotTone={cfg().upstreamMode === "direct" ? null : "accent"}
@@ -2248,6 +2528,7 @@ export function CapturePage() {
       />
       <CaCertDialog />
       <UpstreamProxyDialog />
+      <CaptureScriptsDialog />
       <EditRepeatDialog />
       <HarImportDialog />
     </View>

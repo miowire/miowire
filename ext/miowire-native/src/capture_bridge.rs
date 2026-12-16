@@ -133,18 +133,43 @@ pub struct CaptureFlowTiming {
     pub total_ms: u32,
 }
 
+/// Console log entry emitted by live MITM capture request/response scripts.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct CaptureScriptLog {
+    /// Log severity level (`log` | `info` | `warn` | `error` | `debug`).
+    pub level: String,
+    /// Formatted log line text.
+    pub message: String,
+    /// Elapsed milliseconds since script sandbox started.
+    pub elapsed_ms: u32,
+}
+
+/// Complete inspected flow detail including headers, decoded bodies, frames, logs, and timing.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct CaptureFlowDetail {
+    /// High-level request/response summary.
     pub summary: CaptureFlowSummary,
+    /// Captured HTTP request headers.
     pub request_headers: Vec<CaptureHeaderEntry>,
+    /// Captured HTTP response headers.
     pub response_headers: Vec<CaptureHeaderEntry>,
+    /// Parsed URL query string key/value parameters.
     pub query_params: Vec<CaptureHeaderEntry>,
+    /// Parsed `Cookie` entries from request headers.
     pub request_cookies: Vec<CaptureHeaderEntry>,
+    /// Parsed `Set-Cookie` entries from response headers.
     pub response_cookies: Vec<CaptureHeaderEntry>,
+    /// Decoded HTTP request body view.
     pub request_body: CaptureBodyView,
+    /// Decoded HTTP response body view.
     pub response_body: CaptureBodyView,
+    /// Captured WebSocket frames when upgraded.
     pub ws_frames: Vec<CaptureWsFrame>,
+    /// Captured Server-Sent Events when `Content-Type` is `text/event-stream`.
     pub sse_events: Vec<CaptureSseEvent>,
+    /// Console logs and errors emitted by capture rewrite/mock scripts for this flow.
+    pub script_logs: Vec<CaptureScriptLog>,
+    /// Connection, TLS, TTFB, download, and total durations in milliseconds.
     pub timing: CaptureFlowTiming,
 }
 
@@ -331,6 +356,15 @@ fn map_detail(d: FlowDetail) -> CaptureFlowDetail {
                 event: e.event,
                 data: e.data,
                 timestamp_ms: e.timestamp_ms as f64,
+            })
+            .collect(),
+        script_logs: d
+            .script_logs
+            .into_iter()
+            .map(|l| CaptureScriptLog {
+                level: l.level,
+                message: l.message,
+                elapsed_ms: l.elapsed_ms,
             })
             .collect(),
         timing: CaptureFlowTiming {

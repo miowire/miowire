@@ -1989,25 +1989,60 @@ fn capabilities() -> &'static [CapDef] {
         CapDef {
             name: "update_preferences",
             category: "settings",
-            summary: "更新 MioWire 外观、桌面材质、LAN/DNS 绕过或安全阀配置。",
+            summary: "更新 MioWire 外观、材质、托盘、悬浮球、自启动、LAN/DNS 绕过、安全阀以及三大模式 UI 布局偏好（立即同步界面与本地配置）。",
             mutating: true,
             dangerous: false,
-            tags: &["settings", "preferences"],
-            keywords: "修改 设置 主题 强调色 材质 绕过 队列 preferences theme backdrop bypass",
+            tags: &["settings", "preferences", "ui", "tray", "bypass"],
+            keywords: "修改 设置 主题 强调色 材质 托盘 悬浮球 侧边栏 自启动 绕过 队列 分栏 偏好 preferences theme backdrop tray bypass ui",
             include_dsl: false,
             parameters: || json!({
                 "language": "zh-CN | en-US",
                 "appearance": "system | light | dark",
                 "accentColor": "blue | graphite | purple | orange | green",
-                "windowBackdrop": "mica | acrylic | none",
+                "windowBackdrop": "auto | mica | acrylic | none",
+                "updateMirror": "ghproxy | official",
                 "minimizeToTray": "boolean",
+                "sidebarCollapsed": "boolean",
+                "windowVisible": "boolean",
+                "connectionsPaused": "boolean (暂停/恢复流控连接表实时刷新)",
                 "bypassLan": "boolean",
+                "bypassLoopback": "boolean",
                 "bypassDns": "boolean",
                 "maxQueueMb": "integer (16..512)",
                 "confirmDangerousRules": "boolean",
-                "defaultConflictMode": "override | stack"
+                "defaultConflictMode": "override | stack",
+                "capture_ui_prefs": "object ({ splitAxis?, viewMode?, inspectorMode?, searchBody?, inspectorSize?, search?, category?, hostFilter?, processFilter? })",
+                "api_ui_prefs": "object ({ sidebarSection?, splitAxis?, recordToCapture?, autoCookies?, activeRequestTab?, activeResponseTab?, sidebarSearch? })"
             }),
-            examples: || json!([{ "bypassLan": true, "bypassDns": true, "maxQueueMb": 64 }]),
+            examples: || json!([{ "sidebarCollapsed": true, "bypassLan": true, "api_ui_prefs": { "recordToCapture": true } }]),
+        },
+        CapDef {
+            name: "navigate_ui",
+            category: "system",
+            summary: "在 MioWire 三大模式（流量控制 / 网络抓包 / 接口调试）、设置页、侧边标签、详情页、搜索框及窗口显隐间即时切换并同步 UI 状态。",
+            mutating: true,
+            dangerous: false,
+            tags: &["ui", "navigate", "mode", "settings", "tab"],
+            keywords: "切换 页面 模式 导航 设置 搜索 返回 窗口 详情 navigate ui mode tab settings capture api shaping",
+            include_dsl: false,
+            parameters: || json!({
+                "mode": "shaping | capture | api (可选，切换顶部模式选择器)",
+                "in_settings": "boolean (可选，true 进入设置视图，false 退出设置返回主模式)",
+                "settings_section": "general | engine | capture | ai | data (可选，进入设置页后定位到的分区)",
+                "shaping_tab": "overview | pipes | apps | rules | connections (可选，切换流控导航页签)",
+                "detail_kind": "pipe | app | rule (可选，打开对应详情页，需配 detail_id)",
+                "detail_id": "string (可选)",
+                "capture_flow_id": "integer (可选，在抓包界面选中并打开指定流详情)",
+                "api_tab_id": "string (可选，激活指定打开的接口标签页)",
+                "api_request_id": "string (可选，在接口调试中打开已保存接口)",
+                "api_request_tab": "params | body | headers | auth | assert | scripts | docs | settings (可选)",
+                "api_response_tab": "body | headers | cookies | wire | tests | timing (可选)",
+                "api_sidebar_section": "collections | history (可选)",
+                "search_query": "string (可选，更新流控全局搜索关键字)",
+                "window_visible": "boolean (可选，显示/隐藏主窗口)",
+                "back": "boolean (可选，执行界面返回上一页)"
+            }),
+            examples: || json!([{ "mode": "capture" }, { "in_settings": true, "settings_section": "capture" }]),
         },
         CapDef {
             name: "list_pipes",
@@ -2311,14 +2346,31 @@ fn capabilities() -> &'static [CapDef] {
         CapDef {
             name: "export_config",
             category: "settings",
-            summary: "导出 MioWire 完整 JSON 配置快照（管道、应用、规则、偏好设置）。",
+            summary: "导出 MioWire 流控 JSON 快照（管道、应用、规则、偏好）或 API 工作区 JSON 快照（集合、目录、环境、全局变量）。",
             mutating: false,
             dangerous: false,
-            tags: &["export", "backup"],
-            keywords: "导出 备份 配置 json export config",
+            tags: &["export", "backup", "api", "shaping"],
+            keywords: "导出 备份 配置 json 接口集合 export config workspace",
             include_dsl: false,
-            parameters: || json!({}),
-            examples: || json!([{}]),
+            parameters: || json!({
+                "scope": "all | shaping | api (可选，默认 all；all 同时返回流控与 API 工作区导出 JSON)"
+            }),
+            examples: || json!([{ "scope": "all" }]),
+        },
+        CapDef {
+            name: "import_config",
+            category: "settings",
+            summary: "导入 MioWire 流控 JSON 配置快照或重置全部偏好设置（会覆盖当前配置，请先 dryRun 确认）。",
+            mutating: true,
+            dangerous: true,
+            tags: &["import", "restore", "reset", "settings"],
+            keywords: "导入 恢复 重置 配置 备份 import config reset preferences",
+            include_dsl: false,
+            parameters: || json!({
+                "action": "import_shaping | reset_preferences (默认 import_shaping)",
+                "config_json": "string (当 action=import_shaping 时必填，完整的配置快照 JSON)"
+            }),
+            examples: || json!([{ "action": "reset_preferences" }]),
         },
         CapDef {
             name: "get_capture_status",
@@ -2349,15 +2401,63 @@ fn capabilities() -> &'static [CapDef] {
                 "port": "integer (可选，1024..65535，默认 9080)",
                 "system_proxy": "boolean (可选，是否自动接管系统代理)",
                 "decrypt_https": "boolean (可选，是否开启 HTTPS MITM 解密；需用户已在界面安装信任 Root CA)",
+                "upstream_bypass": "string[] (可选，不走二级上游代理的域名/IP 通配符列表)",
                 "strip_alt_svc": "boolean (可选，剥离 Alt-Svc 响应头引导从 H3 降级为 H2)",
                 "block_quic_udp443": "boolean (可选，抓包运行期间通过驱动阻断 UDP 443 强制 QUIC 降级)",
                 "upstream_mode": "direct | http | socks5 (可选，二级上游代理模式)",
                 "upstream_host": "string (可选，如 127.0.0.1)",
                 "upstream_port": "integer (可选，如 7890 或 10808)",
                 "bypass_hosts": "string[] (可选，HTTPS 透传不解密域名通配符列表)",
+                "open_script_dialog": "boolean (可选，是否在抓包界面打开/关闭重写脚本编辑弹窗)",
                 "switch_ui": "boolean (可选，是否将 MioWire 主界面切换到网络抓包模式)"
             }),
             examples: || json!([{ "running": true, "system_proxy": true, "upstream_mode": "http", "upstream_host": "127.0.0.1", "upstream_port": 7890 }]),
+        },
+        CapDef {
+            name: "manage_capture_scripts",
+            category: "capture",
+            summary: "查看、添加、修改、启停或删除网络抓包 QuickJS 请求/响应重写脚本规则（修改后实时下发代理数据面并刷新界面）。",
+            mutating: true,
+            dangerous: false,
+            tags: &["capture", "script", "rewrite", "intercept", "quickjs"],
+            keywords: "抓包 脚本 重写 拦截 mock 修改 请求 响应 quickjs capture script rewrite intercept",
+            include_dsl: false,
+            parameters: || json!({
+                "action": "list | add | update | delete | toggle | clear (默认 list)",
+                "rule_id": "string (update/delete/toggle 必填)",
+                "name": "string (add 建议提供，规则名称)",
+                "enabled": "boolean (可选，默认 true)",
+                "url_pattern": "string (匹配 URL 通配符/子串，如 *api.example.com*)",
+                "method_filter": "string (可选，留空/ALL 匹配全部，或 GET/POST 等)",
+                "phase": "onRequest | onResponse | both (可选，默认 onRequest)",
+                "code": "string (QuickJS 脚本代码，支持 async function onRequest(ctx)/onResponse(ctx))",
+                "open_dialog_in_ui": "boolean (可选，是否在抓包界面打开脚本弹窗并选中该规则)",
+                "switch_ui": "boolean (可选，是否切换到抓包模式)"
+            }),
+            examples: || json!([{
+                "action": "add",
+                "name": "注入调试头",
+                "url_pattern": "*httpbin.org*",
+                "phase": "onRequest",
+                "code": "function onRequest(ctx) { ctx.headers['X-MioWire-Rewrite'] = '1'; }"
+            }]),
+        },
+        CapDef {
+            name: "import_export_capture_har",
+            category: "capture",
+            summary: "导出已抓包请求为标准 HAR 1.2 JSON，或导入外部 HAR 1.2 文件到抓包列表并实时刷新界面。",
+            mutating: true,
+            dangerous: false,
+            tags: &["capture", "har", "import", "export"],
+            keywords: "抓包 har 导出 导入 归档 export import capture har json",
+            include_dsl: false,
+            parameters: || json!({
+                "action": "export | import (必填)",
+                "har_json": "string (action=import 时必填，HAR 1.2 JSON 字符串)",
+                "limit": "integer (可选，导出条数上限，默认 200)",
+                "switch_ui": "boolean (可选，import 后是否切换到抓包界面)"
+            }),
+            examples: || json!([{ "action": "export", "limit": 50 }]),
         },
         CapDef {
             name: "list_capture_flows",
@@ -2461,21 +2561,28 @@ fn capabilities() -> &'static [CapDef] {
         CapDef {
             name: "save_api_request",
             category: "api",
-            summary: "向接口集合新增或更新请求，或解析导入 cURL 命令 / OpenAPI 3.x JSON 规范生成接口集，可选在界面中打开该标签页。",
+            summary: "向接口集合新增或更新请求（完整支持鉴权、声明式断言、变量提取、文档与目录树），也可从 cURL / OpenAPI JSON / 抓包流 ID 导入并同步已打开标签页。",
             mutating: true,
             dangerous: false,
-            tags: &["api", "collection", "save", "import", "curl", "openapi"],
-            keywords: "保存 导入 接口 集合 curl openapi swagger save api request collection",
+            tags: &["api", "collection", "save", "import", "curl", "openapi", "capture"],
+            keywords: "保存 导入 接口 集合 curl openapi swagger 抓包 鉴权 断言 提取 save api request collection",
             include_dsl: false,
             parameters: || json!({
-                "request_id": "string (可选，传入则更新已有请求)",
+                "request_id": "string (可选，传入则更新已有请求并实时同步已打开标签页)",
+                "from_capture_flow_id": "integer (可选，从指定抓包记录直接转为集合接口)",
                 "name": "string (新增请求时建议提供)",
-                "folder_name": "string (可选，归档文件夹名)",
+                "folder_id": "string | null (可选，指定目标目录 ID，null 放到根目录)",
+                "folder_name": "string (可选，按目录名查找或新建文件夹)",
                 "method": "GET | POST | PUT | PATCH | DELETE | HEAD | OPTIONS | WS",
-                "url": "string (支持 {{变量}} 占位符)",
+                "url": "string (支持 {{变量}} 占位符与 :pathParam)",
                 "headers": "object | Array<{name, value}> (可选)",
                 "body": "string (可选)",
                 "body_mode": "none | json | urlencoded | multipart | raw (可选)",
+                "auth": "object ({ type: 'none'|'bearer'|'basic'|'apikey', bearerToken?, basicUsername?, basicPassword?, apiKeyName?, apiKeyValue?, apiKeyIn? })",
+                "assertions": "Array<{ name?, target: 'status'|'jsonpath'|'header'|'body'|'durationMs', expression?, op: 'eq'|'neq'|'contains'|'lt'|'gt'|'exists'|'notEmpty', expected?, enabled? }>",
+                "extractions": "Array<{ variableKey, source: 'jsonpath'|'header'|'cookie', expression, enabled? }>",
+                "options": "object ({ timeoutMs?, followRedirects?, verifyTls? })",
+                "docs": "string (可选，接口 Markdown 说明文档)",
                 "pre_script": "string (可选，QuickJS 前置签名脚本)",
                 "post_script": "string (可选，QuickJS 响应断言/提变量脚本)",
                 "curl": "string (可选，直接传 cURL 命令自动解析导入)",
@@ -2487,25 +2594,126 @@ fn capabilities() -> &'static [CapDef] {
         CapDef {
             name: "run_api_request",
             category: "api",
-            summary: "使用当前激活环境变量与 quickjs-jit 前置/后置脚本执行指定已保存接口或临时 HTTP/HTTPS 请求，返回状态码、耗时、断言结果与响应体。",
+            summary: "使用当前环境变量、鉴权、quickjs-jit 前/后置脚本及声明式断言执行已保存接口或临时请求，并实时同步打开的标签页结果与历史记录。",
             mutating: true,
             dangerous: false,
             tags: &["api", "run", "test", "script", "assertion"],
             keywords: "运行 执行 接口 测试 请求 断言 脚本 quickjs run api test request script",
             include_dsl: false,
             parameters: || json!({
-                "request_id": "string (可选，按 ID 执行已保存接口)",
+                "request_id": "string (可选，按 ID 执行已保存接口；若界面已打开该接口将同步刷新其响应区)",
                 "name": "string (可选，按名称匹配已保存接口)",
                 "method": "string (临时请求或覆盖方法，如 GET/POST)",
                 "url": "string (无 request_id/name 时必填，支持 {{变量}})",
+                "params": "object | Array<{name, value}> (可选，附加/覆盖 Query 参数)",
                 "headers": "object | Array<{name, value}> (可选)",
                 "body": "string (可选)",
+                "body_mode": "none | json | urlencoded | multipart | raw (可选)",
+                "auth": "object (可选，临时覆盖鉴权配置)",
+                "assertions": "Array<object> (可选，覆盖或追加声明式断言)",
+                "extractions": "Array<object> (可选，覆盖声明式变量提取)",
                 "pre_script": "string (可选，覆盖前置脚本)",
                 "post_script": "string (可选，覆盖后置断言/提变量脚本)",
                 "timeout_ms": "integer (可选，默认 30000)",
-                "verify_tls": "boolean (可选，默认 true；自签名本地 HTTPS 可传 false)"
+                "follow_redirects": "boolean (可选，默认 true)",
+                "verify_tls": "boolean (可选，默认 true；自签名本地 HTTPS 可传 false)",
+                "open_in_ui": "boolean (可选，执行后切换界面并展示该请求与实时响应结果)"
             }),
             examples: || json!([{ "method": "GET", "url": "https://httpbin.org/get", "post_script": "ctx.test('status 200', () => ctx.expect(ctx.response.status).toBe(200));" }]),
+        },
+        CapDef {
+            name: "manage_api_folder",
+            category: "api",
+            summary: "创建、重命名、移动、展开/折叠、删除接口集合目录，或配置目录级公共 QuickJS 前置/后置脚本。",
+            mutating: true,
+            dangerous: false,
+            tags: &["api", "folder", "collection", "script", "tree"],
+            keywords: "目录 文件夹 集合 分组 公共脚本 移动 排序 重命名 api folder collection tree script",
+            include_dsl: false,
+            parameters: || json!({
+                "action": "list | create | rename | update_scripts | move | delete | toggle_expand | open_script_dialog (默认 list)",
+                "folder_id": "string (除 list/create 外通常必填)",
+                "name": "string (create/rename 必填)",
+                "parent_id": "string | null (create/move 可选，父目录 ID)",
+                "position": "inside | before | after (move 可选，默认 inside)",
+                "pre_script": "string (update_scripts 可选，QuickJS 目录前置脚本)",
+                "post_script": "string (update_scripts 可选，QuickJS 目录后置脚本)",
+                "expanded": "boolean (toggle_expand 可选)",
+                "open_in_ui": "boolean (可选，切换到接口调试模式并展开目标目录)"
+            }),
+            examples: || json!([{ "action": "create", "name": "用户中心" }]),
+        },
+        CapDef {
+            name: "delete_api_request",
+            category: "api",
+            summary: "删除已保存的接口，关闭接口调试标签页，或清空请求历史记录（危险操作建议先 dryRun）。",
+            mutating: true,
+            dangerous: true,
+            tags: &["api", "delete", "history", "tab"],
+            keywords: "删除 移除 清空 接口 历史 标签页 delete api request history tab",
+            include_dsl: false,
+            parameters: || json!({
+                "action": "delete_request | close_tab | clear_history (必填)",
+                "request_id": "string (action=delete_request 必填)",
+                "tab_id": "string (action=close_tab 必填)"
+            }),
+            examples: || json!([{ "action": "clear_history" }]),
+        },
+        CapDef {
+            name: "manage_api_environment",
+            category: "api",
+            summary: "查看/切换激活环境、增删改环境变量（含 Postman 环境 JSON 导入）、全局变量、运行时提取变量及 Cookie 罐，顶部环境切换器与面板实时同步。",
+            mutating: true,
+            dangerous: false,
+            tags: &["api", "environment", "variable", "cookie", "postman"],
+            keywords: "环境 切换 变量 全局变量 运行时变量 cookie postman environment vars",
+            include_dsl: false,
+            parameters: || json!({
+                "action": "list | set_active | upsert_env | delete_env | import_postman_env | set_global_vars | clear_runtime_vars | clear_cookies (默认 list)",
+                "env_id": "string | null (set_active/upsert_env/delete_env 可选或必填)",
+                "name": "string (upsert_env 新建环境名称)",
+                "is_production": "boolean (可选，标记生产环境，修改请求触发安全确认)",
+                "color": "green | blue | orange | red | purple | cyan (可选)",
+                "variables": "Array<{key, value, enabled?, secret?}> | object (upsert_env 或 set_global_vars 使用)",
+                "postman_env_json": "string (action=import_postman_env 必填)"
+            }),
+            examples: || json!([{ "action": "upsert_env", "name": "Staging", "variables": { "base_url": "https://staging.example.com" } }]),
+        },
+        CapDef {
+            name: "validate_js_script",
+            category: "api",
+            summary: "使用 MioWire 内置 QuickJS 引擎即时预编译校验抓包重写脚本、接口前置/后置脚本或目录公共脚本的语法错误与入口函数。",
+            mutating: false,
+            dangerous: false,
+            tags: &["script", "quickjs", "validate", "lint"],
+            keywords: "校验 脚本 语法 编译 quickjs validate syntax lint",
+            include_dsl: false,
+            parameters: || json!({
+                "kind": "capture | api_pre | api_post | api_folder_pre | api_folder_post (必填)",
+                "code": "string (必填，要检查的 JavaScript 代码)"
+            }),
+            examples: || json!([{ "kind": "api_post", "code": "ctx.test('ok', () => ctx.expect(ctx.response.status).toBe(200));" }]),
+        },
+        CapDef {
+            name: "generate_api_code",
+            category: "api",
+            summary: "将已保存接口、指定抓包请求或临时请求描述导出为 cURL / JavaScript fetch / Python requests / Rust reqwest 代码片段。",
+            mutating: false,
+            dangerous: false,
+            tags: &["api", "code", "curl", "fetch", "python", "rust"],
+            keywords: "生成 代码 片段 curl fetch python rust reqwest generate code",
+            include_dsl: false,
+            parameters: || json!({
+                "target": "curl | fetch | python | rust (可选，默认 curl)",
+                "request_id": "string (可选，基于已保存接口生成)",
+                "from_capture_flow_id": "integer (可选，基于指定抓包流生成)",
+                "method": "string (临时请求可传，默认 GET)",
+                "url": "string (临时请求可传)",
+                "headers": "object | Array<{name, value}> (可选)",
+                "body": "string (可选)",
+                "body_mode": "none | json | urlencoded | multipart | raw (可选)"
+            }),
+            examples: || json!([{ "target": "curl", "method": "GET", "url": "https://httpbin.org/get" }]),
         },
     ];
     CAPS
@@ -2653,11 +2861,11 @@ description: 通过 MioWire 本地 HTTP API 发现并操作当前电脑上的网
 
 ## 能力范围概览
 
-- **全局控流与偏好**：查看/启停流量引擎、切换全局直通（Bypass）、设置临时控流倒计时、调整 LAN/DNS 绕过与安全阀配置。
+- **全局控流、界面导航与偏好**：查看/启停流量引擎、切换全局直通与临时倒计时，即时切换三大模式/设置页/标签与 UI 布局（如侧边栏折叠、分栏方向），修改 LAN/DNS 绕过、安全阀、导入导出与重置配置。
 - **管道与应用限速**：查询、增删改可复用弱网管道与进程/进程树规则（含子进程继承、阻断与目录通配）。
 - **Wirefilter 规则与诊断**：通过 Wirefilter 表达式（与 Wireshark 常用别名）增删改排优先级，校验语法、查询活跃连接并追踪分层命中链路。
-- **网络抓包与请求重放**：查询/启停抓包代理与录制、串联 Clash/v2rayN 二级代理、配置 QUIC 自动降级与透传白名单、检索 HTTP/HTTPS/WS/SSE 请求、分析头/Body/耗时详情、修改重发请求与导出 cURL。
-- **接口调试与脚本自动化**：查询/导入（cURL / OpenAPI）接口集合与环境变量，使用内置 `quickjs-jit` 前置/后置脚本发起接口请求、提取环境变量与执行断言。
+- **网络抓包、重写脚本与 HAR**：查询/启停抓包代理与录制、串联 Clash/v2rayN 二级代理、配置 QUIC 自动降级与透传白名单、管理 QuickJS 请求/响应重写脚本、导入导出 HAR 1.2、检索与分析流详情、重发请求与导出 cURL。
+- **接口调试、环境与脚本**：管理目录树与目录公共脚本、全字段保存与从抓包/cURL/OpenAPI 导入接口、管理环境/全局/运行时变量与 Cookie、预校验 QuickJS 脚本语法、生成多语言请求代码并用内置 `quickjs-jit` 前/后置脚本执行与同步 UI 结果。
 
 以上是能力范围概览，完整能力清单、参数 schema 与 DSL 参考均以 API 实时返回为准；调用前必须通过发现接口确认参数，不得猜测未提供的字段或接口。
 
@@ -2769,7 +2977,27 @@ mod tests {
         let caps_v: Value = serde_json::from_str(&caps_raw).unwrap();
         assert_eq!(caps_v["status"], 200);
         let caps_arr = caps_v["body"]["data"]["capabilities"].as_array().unwrap();
-        assert_eq!(caps_arr.len(), 32);
+        assert_eq!(caps_arr.len(), 41);
+
+        for (intent, expected_a, expected_b) in [
+            ("%E9%87%8D%E5%86%99", "manage_capture_scripts", "validate_js_script"),
+            ("%E7%8E%AF%E5%A2%83", "manage_api_environment", "save_api_request"),
+        ] {
+            let rec_raw = local_http_call_sync(
+                port,
+                None,
+                "GET",
+                &format!("/api/ai/capabilities/recommend?intent={intent}"),
+                "",
+            );
+            let rec_v: Value = serde_json::from_str(&rec_raw).unwrap();
+            assert_eq!(rec_v["status"], 200);
+            let rec_arr = rec_v["body"]["data"]["capabilities"].as_array().unwrap();
+            assert!(
+                rec_arr.iter().any(|c| c["name"] == expected_a || c["name"] == expected_b),
+                "intent={intent} missing {expected_a}/{expected_b}"
+            );
+        }
 
         let api_rec_raw = local_http_call_sync(
             port,

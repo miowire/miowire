@@ -12,6 +12,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::script::ScriptLogEntry;
 use crate::ws_sse::{SseEventRecord, WsFrameRecord};
 
 pub const INLINE_BODY_LIMIT: usize = 64 * 1024;
@@ -25,6 +26,18 @@ pub fn current_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CaptureScriptRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub url_pattern: String,
+    pub methods: Vec<String>,
+    pub phase: String, // "request" | "response" | "both"
+    pub script: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +55,7 @@ pub struct CaptureConfig {
     pub upstream_bypass: Vec<String>,
     pub bypass_hosts: Vec<String>,
     pub max_flows: usize,
+    pub script_rules: Vec<CaptureScriptRule>,
 }
 
 impl Default for CaptureConfig {
@@ -63,6 +77,7 @@ impl Default for CaptureConfig {
                 "*.1password.com".to_owned(),
             ],
             max_flows: 5000,
+            script_rules: Vec::new(),
         }
     }
 }
@@ -137,6 +152,8 @@ pub struct FlowDetail {
     pub response_body: BodyPayloadView,
     pub ws_frames: Vec<WsFrameRecord>,
     pub sse_events: Vec<SseEventRecord>,
+    #[serde(default)]
+    pub script_logs: Vec<ScriptLogEntry>,
     pub timing: FlowTiming,
 }
 
@@ -214,6 +231,7 @@ pub struct StoredFlow {
     response_spool: BodyStorage,
     pub ws_frames: Vec<WsFrameRecord>,
     pub sse_events: Vec<SseEventRecord>,
+    pub script_logs: Vec<ScriptLogEntry>,
     pub timing: FlowTiming,
 }
 
@@ -343,6 +361,7 @@ impl CaptureStore {
             response_spool: BodyStorage::Empty,
             ws_frames: Vec::new(),
             sse_events: Vec::new(),
+            script_logs: Vec::new(),
             timing: FlowTiming::default(),
         };
 
@@ -403,6 +422,21 @@ impl CaptureStore {
                     flow.sse_events.push(ev);
                 }
                 flow.summary.message_count = flow.sse_events.len();
+            }
+        }
+        self.bump_revision();
+    }
+
+    pub fn append_script_logs(&self, id: u64, mut logs: Vec<ScriptLogEntry>) {
+        if logs.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            if let Some(flow) = g.flows.get_mut(&id) {
+                flow.script_logs.append(&mut logs);
+                if flow.script_logs.len() > 300 {
+                    flow.script_logs.truncate(300);
+                }
             }
         }
         self.bump_revision();
@@ -597,6 +631,7 @@ impl CaptureStore {
             response_body: resp_view,
             ws_frames: flow.ws_frames.clone(),
             sse_events: flow.sse_events.clone(),
+            script_logs: flow.script_logs.clone(),
             timing: flow.timing.clone(),
         })
     }

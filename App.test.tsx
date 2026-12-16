@@ -5,6 +5,7 @@ async function switchModeViaDropdown(
   app: Awaited<ReturnType<typeof open>>,
   target: "抓包模式" | "流控模式" | "接口调试",
 ) {
+  if (app.shows(target)) return;
   await app.press("label:切换工作模式");
   await app.waitFor(target);
   await app.press(target);
@@ -1374,7 +1375,7 @@ test("API Lab workbench: cURL/OpenAPI import, env variables, quickjs-jit scripts
 
       // History segmented fixed-width + bottom clear bar & effortless Settings return round-trip
       const segBefore = app.layout("label:分段选择 >> nth=0");
-      await app.press("历史 (1)");
+      await app.press("历史 (2)");
       await app.waitFor("清空历史");
       const segAfter = app.layout("label:分段选择 >> nth=0");
       expect(Math.abs(segAfter!.width - segBefore!.width)).toBeLessThan(1);
@@ -1389,10 +1390,347 @@ test("API Lab workbench: cURL/OpenAPI import, env variables, quickjs-jit scripts
       await app.waitFor("通用与外观");
       await app.press("label:设置");
       await app.waitFor("200 OK");
+
+      // Live folder inherited preScript + async/await ctx.fetch + jwtSign/jwtVerify E2E execution against local AI server
+      await app.rightClick("label:折叠或展开目录 AI 自测集");
+      await app.waitFor("目录公共脚本…");
+      await app.press("目录公共脚本…");
+      await app.waitFor("前置公共脚本");
+      await app.clear("label:目录前置公共脚本编辑器");
+      await app.paste("label:目录前置公共脚本编辑器", {
+        text: 'ctx.request.headers.set("X-Folder-Hook", "inherited-ok");',
+      });
+      await app.press("label:完成");
+      await app.waitUntil(() => app.texts().includes("fx"));
+
+      await app.press("label:打开接口 AI 健康检查");
+      await app.press("label:请求 脚本");
+      await app.waitFor("继承 1 目录脚本");
+      await app.clear("label:接口调试前置脚本编辑器");
+      await app.paste("label:接口调试前置脚本编辑器", {
+        text: `await ctx.sleep(5);\nconst pre = await ctx.fetch("http://127.0.0.1:${apiPort}/api/ai/health");\nconst tok = ctx.crypto.jwtSign({ svc: pre.json().data.service, id: ctx.mock.uuid() }, "k123");\nconst v = ctx.crypto.jwtVerify(tok, "k123");\nctx.request.headers.set("X-Async-Fetch", String(v.valid) + ":" + v.payload.svc);`,
+      });
+      await app.press("label:发送请求");
+      await app.waitUntil(() => app.texts().some((s) => s.includes("200 OK")), { timeout: 6000 });
+      await app.press("实际请求");
+      await app.waitUntil(
+        () =>
+          app.texts().some((s) => s.includes("inherited-ok")) &&
+          app.texts().some((s) => s.includes("true:miowire")),
+        { timeout: 4000 },
+      );
+
+      // 4b. Live AI API -> UI synchronization across preferences, navigation, engine, capture scripts/HAR, env, folder & open tabs
+      const sidebarHideRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "update_preferences",
+        arguments: { sidebarCollapsed: true },
+      });
+      expect(sidebarHideRes.status).toBe(200);
+      await app.waitFor("label:展开侧边栏");
+
+      const sidebarShowRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "update_preferences",
+        arguments: { sidebarCollapsed: false },
+      });
+      expect(sidebarShowRes.status).toBe(200);
+      await app.waitFor("label:收起侧边栏");
+
+      const navOverviewRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "navigate_ui",
+        arguments: { mode: "shaping", shaping_tab: "overview" },
+      });
+      expect(navOverviewRes.status).toBe(200);
+      await app.waitFor("引擎态势概览");
+
+      const bypassOnRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "set_engine_state",
+        arguments: { global_bypass: true },
+      });
+      expect(bypassOnRes.status).toBe(200);
+      await app.waitFor("已暂停未限速");
+
+      const bypassOffRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "set_engine_state",
+        arguments: { global_bypass: false, engine_running: true },
+      });
+      expect(bypassOffRes.status).toBe(200);
+
+      // QuickJS syntax check + dryRun rejection + capture script live dialog sync
+      const badScriptCheck = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "validate_js_script",
+        arguments: { kind: "capture", code: "function broken( {" },
+      });
+      expect(badScriptCheck.status).toBe(200);
+      expect((badScriptCheck.body.data as { valid: boolean }).valid).toBe(false);
+
+      const dryRunBadCaptureScript = await apiCall("POST", "/api/ai/invoke?mode=dryRun", {
+        instance_id: instanceId,
+        capability: "manage_capture_scripts",
+        arguments: {
+          action: "add",
+          name: "坏语法测试",
+          url_pattern: "*127.0.0.1*",
+          code: "function broken( {",
+        },
+      });
+      expect(dryRunBadCaptureScript.status).toBe(400);
+
+      const addCapScriptRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "manage_capture_scripts",
+        arguments: {
+          action: "add",
+          name: "AI 动态注入头",
+          url_pattern: "*127.0.0.1*",
+          phase: "onRequest",
+          code: 'function onRequest(ctx) { ctx.request.headers.set("X-AI-Cap", "1"); }',
+          open_dialog_in_ui: true,
+          switch_ui: true,
+        },
+      });
+      expect(addCapScriptRes.status).toBe(200);
+      const addedRuleId = (addCapScriptRes.body.data as { rule_id: string }).rule_id;
+      await app.waitFor("抓包流量重写与本地 Mock 脚本");
+      await app.waitFor("AI 动态注入头");
+      await app.press("label:关闭对话框");
+
+      const delCapScriptRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "manage_capture_scripts",
+        arguments: { action: "delete", rule_id: addedRuleId },
+      });
+      expect(delCapScriptRes.status).toBe(200);
+
+      // HAR import -> UI flow list sync -> HAR export roundtrip
+      const sampleHar = JSON.stringify({
+        log: {
+          version: "1.2",
+          entries: [
+            {
+              startedDateTime: "2026-01-01T00:00:00.000Z",
+              time: 12,
+              request: {
+                method: "GET",
+                url: "https://example.com/ai-har-sync-check",
+                httpVersion: "HTTP/1.1",
+                headers: [{ name: "Accept", value: "application/json" }],
+                queryString: [],
+                headersSize: -1,
+                bodySize: 0,
+              },
+              response: {
+                status: 200,
+                statusText: "OK",
+                httpVersion: "HTTP/1.1",
+                headers: [{ name: "Content-Type", value: "application/json" }],
+                content: { size: 11, mimeType: "application/json", text: '{"ok":true}' },
+                redirectURL: "",
+                headersSize: -1,
+                bodySize: 11,
+              },
+            },
+          ],
+        },
+      });
+      const harImportRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "import_export_capture_har",
+        arguments: { action: "import", har_json: sampleHar, switch_ui: true },
+      });
+      expect(harImportRes.status).toBe(200);
+      await app.waitFor("example.com");
+
+      const harExportRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "import_export_capture_har",
+        arguments: { action: "export", limit: 10 },
+      });
+      expect(harExportRes.status).toBe(200);
+      expect((harExportRes.body.data as { har_json: string }).har_json).toContain("ai-har-sync-check");
+
+      // API Env + Folder + live open-tab save & run sync + codegen
+      const prevEnvId = (listRes.body.data as { active_env_id: string | null }).active_env_id;
+      const upsertEnvRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "manage_api_environment",
+        arguments: {
+          action: "upsert_env",
+          name: "AI 预发环境",
+          variables: { base_url: `http://127.0.0.1:${apiPort}` },
+        },
+      });
+      expect(upsertEnvRes.status).toBe(200);
+      const aiEnvId = (upsertEnvRes.body.data as { env_id: string }).env_id;
+
+      const folderCreateRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "manage_api_folder",
+        arguments: { action: "create", name: "AI 自动化目录", open_in_ui: true },
+      });
+      expect(folderCreateRes.status).toBe(200);
+      const aiFolderId = (folderCreateRes.body.data as { folder_id: string }).folder_id;
+      await app.waitFor("AI 预发环境");
+      await app.waitFor("AI 自动化目录");
+
+      const folderScriptRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "manage_api_folder",
+        arguments: {
+          action: "update_scripts",
+          folder_id: aiFolderId,
+          pre_script: 'ctx.request.headers.set("X-AI-Folder", "1");',
+        },
+      });
+      expect(folderScriptRes.status).toBe(200);
+
+      // Update ALREADY-OPEN saved tab without open_in_ui -> URL input & assertions update immediately
+      const savedReqId = (savedRes.body.data as { saved_id: string }).saved_id;
+      const openHealthTabRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "navigate_ui",
+        arguments: { mode: "api", api_request_id: savedReqId },
+      });
+      expect(openHealthTabRes.status).toBe(200);
+      await app.waitUntil(() => Boolean(app.value("id:api-url-input")?.includes("/api/ai/health")));
+
+      const liveUpdateReqRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "save_api_request",
+        arguments: {
+          request_id: savedReqId,
+          url: `http://127.0.0.1:${apiPort}/api/ai/health?live_sync=1`,
+          assertions: [{ name: "状态码为 200", target: "status", op: "eq", expected: "200" }],
+          open_in_ui: false,
+        },
+      });
+      expect(liveUpdateReqRes.status).toBe(200);
+      await app.waitUntil(() => Boolean(app.value("id:api-url-input")?.includes("live_sync=1")));
+
+      // Run saved request via API (open_in_ui: false) -> open UI tab updates with 200 OK & assertions
+      const headlessSyncRun = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "run_api_request",
+        arguments: { request_id: savedReqId, open_in_ui: false },
+      });
+      expect(headlessSyncRun.status).toBe(200);
+      const headlessAssertions = headlessSyncRun.body.data.assertions as Array<{ name: string; passed: boolean }>;
+      expect(headlessAssertions.some((a) => a.name === "状态码为 200" && a.passed)).toBe(true);
+      await app.waitUntil(() => app.texts().some((s) => s.includes("200 OK")), { timeout: 6000 });
+      await app.waitFor("断言 1/1");
+
+      const codegenRes = await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "generate_api_code",
+        arguments: { request_id: savedReqId, target: "python" },
+      });
+      expect(codegenRes.status).toBe(200);
+      expect((codegenRes.body.data as { code: string }).code).toContain("requests.");
+
+      // Cleanup synthetic folder/env so section 5 sees clean workspace
+      await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "manage_api_folder",
+        arguments: { action: "delete", folder_id: aiFolderId },
+      });
+      await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "manage_api_environment",
+        arguments: { action: "set_active", env_id: prevEnvId },
+      });
+      await apiCall("POST", "/api/ai/invoke", {
+        instance_id: instanceId,
+        capability: "manage_api_environment",
+        arguments: { action: "delete_env", env_id: aiEnvId },
+      });
     } finally {
       AgentApi.stopEphemeral();
       AgentApi.clearHistory();
       CaptureProxy.clearFlows();
     }
   }
+
+  // 5. IDE Code Editor, Folder Script Inheritance Dialog & Capture MITM Scripts UI (runs in both headless & --target windows)
+  await switchModeViaDropdown(app, "接口调试");
+  await app.press("label:打开接口 查询与变量演示");
+
+  // IDE JSON Body Editor: live JSON error, template-safe format, Find & Replace
+  await app.press("label:请求 Body");
+  await app.press("JSON");
+  await app.waitFor("JSON 语法正常 · 注释/变量就绪");
+  await app.clear("label:请求体编辑器");
+  await app.paste("label:请求体编辑器", { text: '{"broken": ' });
+  await app.waitFor("label:语法错误第 1 行");
+
+  await app.clear("label:请求体编辑器");
+  await app.paste("label:请求体编辑器", {
+    text: '// demo comment\n{"id":"{{$uuid}}","port":{{port}}}',
+  });
+  await app.waitFor("1 个未定义变量（发包保留原文）");
+      await app.press("label:格式化 JSON 请求体");
+  const formattedJson = app.value("label:请求体编辑器");
+  expect(formattedJson).toContain("{{port}}");
+  expect(formattedJson).toContain('"id": "{{$uuid}}"');
+
+  await app.press("label:打开编辑器查找");
+  await app.waitFor("label:编辑器查找输入框");
+  await app.type("label:编辑器查找输入框", "uuid");
+  await app.press("label:展开或收起替换");
+  await app.waitFor("label:编辑器替换输入框");
+  await app.press("label:关闭编辑器查找");
+  await app.press("none");
+
+  // Folder inherited preScript UI + JS QuickJS live diagnostics + formatter
+  await app.rightClick("label:折叠或展开目录 快速体验示例");
+  await app.waitFor("目录公共脚本…");
+  await app.press("目录公共脚本…");
+  await app.waitFor("前置公共脚本");
+  await app.clear("label:目录前置公共脚本编辑器");
+  await app.paste("label:目录前置公共脚本编辑器", {
+    text: 'ctx.request.headers.set("X-Folder-Hook", "inherited-ok");',
+  });
+  await app.waitFor("QuickJS 语法正常 · 智能补全");
+  await app.press("label:完成");
+  await app.waitUntil(() => app.texts().includes("fx"));
+
+  await app.press("label:打开接口 查询与变量演示");
+  await app.press("label:请求 脚本");
+  await app.waitFor("继承 1 目录脚本");
+  await app.clear("label:接口调试前置脚本编辑器");
+  await app.paste("label:接口调试前置脚本编辑器", { text: "function broken( {" });
+  await app.waitFor("label:语法错误第 1 行");
+
+  await app.clear("label:接口调试前置脚本编辑器");
+  await app.paste("label:接口调试前置脚本编辑器", {
+    text: 'await ctx.sleep(5);\nconst tok = ctx.crypto.jwtSign({ svc: "miowire", id: ctx.mock.uuid() }, "k123");\nctx.request.headers.set("X-Demo-Jwt", tok);',
+  });
+  await app.waitFor("QuickJS 语法正常 · 智能补全");
+  await app.press("label:格式化脚本代码");
+
+  // Capture Mode CaptureScriptsDialog & Dark Mode Visual QA snapshots
+  await switchModeViaDropdown(app, "抓包模式");
+  await app.press("id:capture-scripts-btn");
+  await app.waitFor("抓包流量重写与本地 Mock 脚本");
+  await app.press("本地 Mock JSON");
+  await app.waitFor("QuickJS 语法正常 · 智能补全");
+  await app.press("label:关闭对话框");
+
+  await app.press("label:设置");
+  await app.press("深色");
+  await app.press("label:设置");
+  await app.press("id:capture-scripts-btn");
+  await app.waitFor("抓包流量重写与本地 Mock 脚本");
+  await app.press("label:删除抓包规则 本地 Mock JSON");
+  await app.press("label:关闭对话框");
+
+  await switchModeViaDropdown(app, "接口调试");
+  await app.press("label:请求 脚本");
+  await app.press("label:设置");
+  await app.press("浅色");
+  await app.press("label:设置");
 }, 120_000);

@@ -1,6 +1,7 @@
 import { Clipboard, signal } from "nsh";
 import {
   AgentApi,
+  ApiRunner,
   CaptureProxy,
   type AgentApiActionResult,
   type AgentApiStatus,
@@ -18,29 +19,44 @@ import {
   apps,
   captureQuicBlockActive,
   connections,
+  connectionsPaused,
   createFilterRule,
   createPipeGroup,
   deleteAppRule,
   deleteFilterRule,
   deletePipeGroup,
+  driverStatus,
   engineRunning,
+  exitSettingsView,
+  exportConfigSnapshotJson,
   getAppRuntime,
   globalBypass,
   globalExpiresAt,
   helperInstalled,
+  importConfigSnapshotJson,
   moveRulePriority,
+  navigateTab,
   nowTickMs,
+  openAppDetail,
+  openPipeDetail,
+  openRuleDetail,
   pickDirectoryPath,
   pipes,
+  popNavBack,
   preferences,
   pushToast,
   refreshRunningProcesses,
+  resetAllPreferences,
   rules,
   runningProcesses,
+  searchQuery,
+  selectedAppId,
   selectedPipeId,
   selectedRuleId,
+  setEngineStateDirect,
   setGlobalCountdown,
   setItemCountdown,
+  settingsActiveSection,
   switchAppMode,
   systemLiveDownBps,
   systemLiveUpBps,
@@ -48,20 +64,39 @@ import {
   updateFilterRule,
   updatePipeGroup,
   updatePreferences,
+  windowVisible,
 } from "./miowireStore";
 import {
+  addCaptureScriptRule,
+  captureCategory,
   captureConfig,
+  captureHostFilter,
+  captureInspectorMode,
+  captureInspectorSize,
+  captureProcessFilter,
+  captureScriptDialogOpen,
+  captureSearch,
+  captureSearchBody,
+  captureSplitAxis,
   captureStatus,
+  captureViewMode,
   clearCaptureFlowsAction,
   deleteCaptureFlowAction,
+  deleteCaptureScriptRule,
+  importCaptureHarAction,
   refreshCaptureFlowsNow,
   refreshCaptureStatusSync,
   selectCaptureFlowAction,
+  selectedCaptureScriptId,
   selectedFlowId,
   startCaptureProxyAction,
   stopCaptureProxyAction,
   updateCaptureConfigAction,
+  updateCaptureScriptRule,
+  updateCaptureUiPrefs,
+  type CaptureCategory,
   type CaptureClientConfig,
+  type CaptureScriptRuleConfig,
 } from "./captureStore";
 import {
   buildExpressionFromVisual,
@@ -75,19 +110,75 @@ import {
   validateExpression,
 } from "./ruleEngine";
 import {
+  activeApiRequestTab,
+  activeApiResponseTab,
+  activeApiTab,
+  activeApiTabId,
+  apiActiveEnvId,
+  apiAutoCookies,
+  apiCookies,
+  apiEnvironments,
+  apiFolderScriptDialogOpen,
+  apiFolders,
+  apiGlobalVars,
+  apiHistory,
+  apiRecordToCapture,
+  apiRuntimeVars,
   apiSavedRequests,
+  apiSidebarSearch,
+  apiSidebarSection,
+  apiSplitAxis,
+  apiTabs,
+  clearAllApiCookies,
+  clearAllRuntimeVars,
+  clearApiHistory,
+  closeApiTab,
+  createApiEnvironment,
+  createApiFolder,
+  deleteApiEnvironment,
+  deleteApiFolder,
+  deleteSavedApiRequest,
   executeDraftHeadless,
+  expandAncestorsOfFolder,
   getApiWorkspaceAiSummary,
+  importPostmanEnvironmentIntoStore,
+  moveApiTreeNode,
+  openFolderScriptDialog,
+  openSavedRequestInTab,
+  renameApiFolder,
   saveApiRequestFromAi,
+  setActiveApiEnv,
+  toggleApiFolderExpanded,
+  updateApiFolderScripts,
+  updateEnvironmentMeta,
+  updateEnvironmentVariables,
 } from "./apiStore";
 import {
   cloneRequestDraft,
+  createDefaultAuth,
   createDefaultBody,
   createDefaultRequestDraft,
   createEmptyKvRow,
+  generateCodeSnippet,
+  nextApiId,
   normalizeHttpMethodInput,
   parseQueryRowsFromUrl,
+  syncPathParamRows,
 } from "./apiParsers";
+import { evaluateDeclarativeAssertions } from "./apiJsonTools";
+import type {
+  ApiAssertionRule,
+  ApiAuthConfig,
+  ApiEnvColor,
+  ApiEnvVarRow,
+  ApiExtractionRule,
+  ApiRequestDraft,
+  ApiRequestOptions,
+  ApiRequestTabId,
+  ApiResponseTabId,
+  ApiSidebarSection,
+  ApiSplitAxis,
+} from "../types/api";
 import type {
   AppPreferences,
   AppRule,
@@ -505,6 +596,9 @@ function sanitizeCaptureConfigForAi(cfg: CaptureClientConfig) {
     upstreamBypass: cfg.upstreamBypass,
     bypassHosts: cfg.bypassHosts,
     maxFlows: cfg.maxFlows,
+    scriptRulesCount: cfg.scriptRules.length,
+    enabledScriptRulesCount: cfg.scriptRules.filter((r) => r.enabled).length,
+    scriptRules: cfg.scriptRules,
   };
 }
 
@@ -531,9 +625,174 @@ function buildCaptureConfigPatch(args: JsonObj): Partial<CaptureClientConfig> {
   if (upHost !== undefined) patch.upstreamHost = upHost.trim() || "127.0.0.1";
   const upPort = asOptNum(args, "upstream_port", "upstreamPort");
   if (upPort !== undefined) patch.upstreamPort = Math.max(1, Math.min(65535, Math.round(upPort)));
+  const upBypass = asOptStringArray(args, "upstream_bypass", "upstreamBypass");
+  if (upBypass !== undefined) patch.upstreamBypass = upBypass;
   const bypassHosts = asOptStringArray(args, "bypass_hosts", "bypassHosts");
   if (bypassHosts !== undefined) patch.bypassHosts = bypassHosts;
   return patch;
+}
+
+function assertValidJsScript(code: string | undefined, label: string): void {
+  if (!code || !code.trim()) return;
+  const diag = ApiRunner.validateScript(code);
+  if (diag) {
+    throw new CapabilityError(
+      400,
+      "script_syntax_error",
+      `${label}语法错误 (第 ${diag.line + 1} 行): ${diag.message}`,
+    );
+  }
+}
+
+function normalizeCapturePhase(raw: string): CaptureScriptRuleConfig["phase"] {
+  if (raw === "onRequest" || raw === "request") return "request";
+  if (raw === "onResponse" || raw === "response") return "response";
+  if (raw === "both") return "both";
+  throw new CapabilityError(400, "validation_error", "`phase` 仅支持 onRequest | onResponse | both");
+}
+
+function normalizeCaptureMethods(args: JsonObj): string[] {
+  const rawArr = args.methods;
+  if (Array.isArray(rawArr)) {
+    return rawArr.map((m) => String(m).trim().toUpperCase()).filter((m) => m && m !== "ALL");
+  }
+  const filter = asOptString(args, "method_filter", "methodFilter")?.trim();
+  if (!filter || filter.toUpperCase() === "ALL") return [];
+  return filter
+    .split(",")
+    .map((m) => m.trim().toUpperCase())
+    .filter((m) => m && m !== "ALL");
+}
+
+function parseKvRowsInput(raw: unknown): Array<{ name: string; value: string }> | undefined {
+  return parseHeadersInput(raw);
+}
+
+function parseAssertionsInput(
+  raw: unknown,
+): Array<Partial<ApiAssertionRule>> | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new CapabilityError(400, "validation_error", "`assertions` 必须是数组");
+  }
+  return raw.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new CapabilityError(400, "validation_error", "`assertions` 每一项必须是对象");
+    }
+    return item as Partial<ApiAssertionRule>;
+  });
+}
+
+function parseExtractionsInput(
+  raw: unknown,
+): Array<Partial<ApiExtractionRule>> | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new CapabilityError(400, "validation_error", "`extractions` 必须是数组");
+  }
+  return raw.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new CapabilityError(400, "validation_error", "`extractions` 每一项必须是对象");
+    }
+    return item as Partial<ApiExtractionRule>;
+  });
+}
+
+function parseEnvVarsInput(raw: unknown, existingVars: ApiEnvVarRow[] = []): ApiEnvVarRow[] {
+  const secretKeys = new Set(existingVars.filter((v) => v.secret).map((v) => v.key));
+  if (Array.isArray(raw)) {
+    return raw
+      .filter((item): item is JsonObj => Boolean(item) && typeof item === "object" && !Array.isArray(item))
+      .map((item) => {
+        const key = String(item.key ?? "").trim();
+        return {
+          id: typeof item.id === "string" && item.id ? item.id : nextApiId("var"),
+          key,
+          value: String(item.value ?? ""),
+          enabled: typeof item.enabled === "boolean" ? item.enabled : true,
+          secret: typeof item.secret === "boolean" ? item.secret : secretKeys.has(key),
+        };
+      })
+      .filter((r) => r.key.length > 0);
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const map = new Map<string, ApiEnvVarRow>();
+    for (const v of existingVars) {
+      if (v.key.trim()) map.set(v.key.trim(), { ...v });
+    }
+    for (const [k, val] of Object.entries(raw as JsonObj)) {
+      const trimmed = k.trim();
+      if (!trimmed) continue;
+      if (val === null) {
+        map.delete(trimmed);
+      } else {
+        const prev = map.get(trimmed);
+        map.set(trimmed, {
+          id: prev?.id ?? nextApiId("var"),
+          key: trimmed,
+          value: String(val ?? ""),
+          enabled: prev?.enabled ?? true,
+          secret: prev?.secret ?? false,
+        });
+      }
+    }
+    return [...map.values()];
+  }
+  throw new CapabilityError(400, "validation_error", "`variables` 必须是对象或 `{ key, value }[]` 数组");
+}
+
+function buildApiEnvAndGlobalsMaps(redactSecrets: boolean): {
+  envMap: Record<string, string>;
+  globalsMap: Record<string, string>;
+} {
+  const envMap: Record<string, string> = {};
+  const active = apiEnvironments().find((e) => e.id === apiActiveEnvId());
+  if (active) {
+    for (const v of active.variables) {
+      if (!v.enabled || !v.key.trim()) continue;
+      envMap[v.key.trim()] = redactSecrets && v.secret ? "[REDACTED]" : v.value;
+    }
+  }
+  for (const rv of apiRuntimeVars()) {
+    if (!rv.key.trim()) continue;
+    envMap[rv.key.trim()] = redactSecrets && rv.secret ? "[REDACTED]" : rv.value;
+  }
+  const globalsMap: Record<string, string> = {};
+  for (const g of apiGlobalVars()) {
+    if (!g.enabled || !g.key.trim()) continue;
+    globalsMap[g.key.trim()] = redactSecrets && g.secret ? "[REDACTED]" : g.value;
+  }
+  return { envMap, globalsMap };
+}
+
+function redactHarJson(harRaw: string): string {
+  try {
+    const parsed = JSON.parse(harRaw) as {
+      log?: {
+        entries?: Array<{
+          request?: { url?: string; headers?: CaptureHeaderEntry[]; queryString?: CaptureHeaderEntry[]; cookies?: CaptureHeaderEntry[] };
+          response?: { headers?: CaptureHeaderEntry[]; cookies?: CaptureHeaderEntry[] };
+        }>;
+      };
+    };
+    const entries = parsed.log?.entries;
+    if (!Array.isArray(entries)) return harRaw;
+    for (const entry of entries) {
+      if (entry.request) {
+        if (typeof entry.request.url === "string") entry.request.url = redactUrlQueryParams(entry.request.url);
+        if (Array.isArray(entry.request.headers)) entry.request.headers = redactHeadersList(entry.request.headers, true);
+        if (Array.isArray(entry.request.queryString)) entry.request.queryString = redactQueryList(entry.request.queryString, true);
+        if (Array.isArray(entry.request.cookies)) entry.request.cookies = redactCookiesList(entry.request.cookies, true);
+      }
+      if (entry.response) {
+        if (Array.isArray(entry.response.headers)) entry.response.headers = redactHeadersList(entry.response.headers, true);
+        if (Array.isArray(entry.response.cookies)) entry.response.cookies = redactCookiesList(entry.response.cookies, true);
+      }
+    }
+    return JSON.stringify(parsed);
+  } catch {
+    return harRaw;
+  }
 }
 
 const INLINE_PIPE_KEYS = [
@@ -781,6 +1040,13 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
   switch (tool) {
     case "get_status": {
       return {
+        appMode: appMode(),
+        inSettings: activeTab() === "settings",
+        settingsSection: settingsActiveSection(),
+        windowVisible: windowVisible(),
+        connectionsPaused: connectionsPaused(),
+        driverMode: driverStatus().mode,
+        driverActive: driverStatus().active,
         engineRunning: engineRunning(),
         globalBypass: globalBypass(),
         globalExpiresAt: globalExpiresAt(),
@@ -802,12 +1068,19 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
     case "set_engine_state": {
       const running = asOptBool(args, "engine_running", "engineRunning");
       const bypass = asOptBool(args, "global_bypass", "globalBypass");
-      if (running !== undefined) engineRunning.set(running);
-      if (bypass !== undefined) globalBypass.set(bypass);
-      if (Object.prototype.hasOwnProperty.call(args, "countdown_minutes")) {
-        const mins = args.countdown_minutes;
-        setGlobalCountdown(mins === null ? null : Math.max(1, Math.round(Number(mins))));
-      }
+      const hasCountdown = hasAnyKey(args, ["countdown_minutes", "countdownMinutes"]);
+      const rawMins = hasCountdown ? (args.countdown_minutes ?? args.countdownMinutes) : undefined;
+      const countdownMinutes =
+        rawMins === undefined
+          ? undefined
+          : rawMins === null
+            ? null
+            : Math.max(1, Math.round(Number(rawMins)));
+      setEngineStateDirect({
+        running,
+        globalBypass: bypass,
+        ...(countdownMinutes !== undefined ? { countdownMinutes } : {}),
+      });
       pushToast({
         title: "AI 已更新全局引擎状态",
         description: `${engineRunning() ? "运行中" : "已停止"} · ${globalBypass() ? "控流已暂停" : "控流生效"}`,
@@ -817,6 +1090,8 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
         engineRunning: engineRunning(),
         globalBypass: globalBypass(),
         globalExpiresAt: globalExpiresAt(),
+        driverActive: driverStatus().active,
+        driverMode: driverStatus().mode,
       };
     }
 
@@ -844,8 +1119,12 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
       if (backdrop === "auto" || backdrop === "mica" || backdrop === "acrylic" || backdrop === "none") {
         patch.windowBackdrop = backdrop;
       }
+      const mirror = asOptString(args, "updateMirror", "update_mirror");
+      if (mirror === "ghproxy" || mirror === "official") patch.updateMirror = mirror;
       const minTray = asOptBool(args, "minimizeToTray", "minimize_to_tray");
       if (minTray !== undefined) patch.minimizeToTray = minTray;
+      const sidebarCollapsed = asOptBool(args, "sidebarCollapsed", "sidebar_collapsed");
+      if (sidebarCollapsed !== undefined) patch.sidebarCollapsed = sidebarCollapsed;
       const bLan = asOptBool(args, "bypassLan", "bypass_lan");
       if (bLan !== undefined) patch.bypassLan = bLan;
       const bLoopback = asOptBool(args, "bypassLoopback", "bypass_loopback");
@@ -859,9 +1138,196 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
       const defConflict = asOptString(args, "defaultConflictMode", "default_conflict_mode");
       if (defConflict === "override" || defConflict === "stack") patch.defaultConflictMode = defConflict;
 
-      updatePreferences(patch);
+      if (Object.keys(patch).length > 0) {
+        updatePreferences(patch);
+      }
+
+      const winVis = asOptBool(args, "windowVisible", "window_visible");
+      if (winVis !== undefined) windowVisible.set(winVis);
+      const connPaused = asOptBool(args, "connectionsPaused", "connections_paused");
+      if (connPaused !== undefined) connectionsPaused.set(connPaused);
+
+      const capUiRaw = (args.capture_ui_prefs ?? args.captureUiPrefs) as JsonObj | undefined;
+      if (capUiRaw && typeof capUiRaw === "object" && !Array.isArray(capUiRaw)) {
+        const capPatch: Record<string, unknown> = {};
+        if (capUiRaw.splitAxis === "horizontal" || capUiRaw.splitAxis === "vertical") capPatch.splitAxis = capUiRaw.splitAxis;
+        if (capUiRaw.viewMode === "sequence" || capUiRaw.viewMode === "tree") capPatch.viewMode = capUiRaw.viewMode;
+        if (capUiRaw.inspectorMode === "split" || capUiRaw.inspectorMode === "tabs") capPatch.inspectorMode = capUiRaw.inspectorMode;
+        if (typeof capUiRaw.searchBody === "boolean") capPatch.searchBody = capUiRaw.searchBody;
+        if (typeof capUiRaw.inspectorSize === "number") capPatch.inspectorSize = capUiRaw.inspectorSize;
+        if (Object.keys(capPatch).length > 0) {
+          updateCaptureUiPrefs(capPatch);
+        }
+        if (typeof capUiRaw.search === "string") captureSearch.set(capUiRaw.search);
+        if (typeof capUiRaw.category === "string") captureCategory.set(capUiRaw.category as CaptureCategory);
+        if (typeof capUiRaw.hostFilter === "string") captureHostFilter.set(capUiRaw.hostFilter);
+        if (typeof capUiRaw.processFilter === "string") captureProcessFilter.set(capUiRaw.processFilter);
+      }
+
+      const apiUiRaw = (args.api_ui_prefs ?? args.apiUiPrefs) as JsonObj | undefined;
+      if (apiUiRaw && typeof apiUiRaw === "object" && !Array.isArray(apiUiRaw)) {
+        let localChanged = false;
+        if (apiUiRaw.sidebarSection === "collections" || apiUiRaw.sidebarSection === "history") {
+          apiSidebarSection.set(apiUiRaw.sidebarSection as ApiSidebarSection);
+        }
+        if (typeof apiUiRaw.sidebarSearch === "string") apiSidebarSearch.set(apiUiRaw.sidebarSearch);
+        if (apiUiRaw.splitAxis === "horizontal" || apiUiRaw.splitAxis === "vertical") {
+          apiSplitAxis.set(apiUiRaw.splitAxis as ApiSplitAxis);
+          localChanged = true;
+        }
+        if (typeof apiUiRaw.recordToCapture === "boolean") {
+          apiRecordToCapture.set(apiUiRaw.recordToCapture);
+          localChanged = true;
+        }
+        if (typeof apiUiRaw.autoCookies === "boolean") {
+          apiAutoCookies.set(apiUiRaw.autoCookies);
+          localChanged = true;
+        }
+        if (typeof apiUiRaw.activeRequestTab === "string") {
+          activeApiRequestTab.set(apiUiRaw.activeRequestTab as ApiRequestTabId);
+        }
+        if (typeof apiUiRaw.activeResponseTab === "string") {
+          activeApiResponseTab.set(apiUiRaw.activeResponseTab as ApiResponseTabId);
+        }
+        if (localChanged) {
+          updateLocals({
+            apiUi: {
+              splitAxis: apiSplitAxis(),
+              requestPaneSize: 0,
+              recordToCapture: apiRecordToCapture(),
+              autoCookies: apiAutoCookies(),
+            },
+          });
+        }
+      }
+
       pushToast({ title: "AI 已更新偏好设置", tone: "info" });
-      return preferences();
+      return {
+        ...preferences(),
+        preferences: preferences(),
+        windowVisible: windowVisible(),
+        connectionsPaused: connectionsPaused(),
+      };
+    }
+
+    case "navigate_ui": {
+      if (asOptBool(args, "back")) {
+        popNavBack();
+      }
+      const winVis = asOptBool(args, "window_visible", "windowVisible");
+      if (winVis !== undefined) windowVisible.set(winVis);
+
+      const searchStr = asOptString(args, "search_query", "searchQuery");
+      if (searchStr !== undefined) searchQuery.set(searchStr);
+
+      const mode = asOptString(args, "mode");
+      if (mode !== undefined) {
+        if (mode !== "shaping" && mode !== "capture" && mode !== "api") {
+          throw new CapabilityError(400, "validation_error", "`mode` 仅支持 shaping | capture | api");
+        }
+        switchAppMode(mode);
+      }
+
+      const shapingTabRaw = asOptString(args, "shaping_tab", "shapingTab");
+      if (shapingTabRaw !== undefined) {
+        const mapped = shapingTabRaw === "diagnostics" || shapingTabRaw === "logs" ? "connections" : shapingTabRaw;
+        if (
+          mapped !== "overview" &&
+          mapped !== "pipes" &&
+          mapped !== "apps" &&
+          mapped !== "rules" &&
+          mapped !== "connections"
+        ) {
+          throw new CapabilityError(400, "validation_error", "`shaping_tab` 仅支持 overview | pipes | apps | rules | connections");
+        }
+        navigateTab(mapped);
+      }
+
+      const detailKind = asOptString(args, "detail_kind", "detailKind");
+      const detailId = asOptString(args, "detail_id", "detailId")?.trim();
+      if (detailKind !== undefined) {
+        if (!detailId) throw new CapabilityError(400, "validation_error", "打开详情页需要提供 `detail_id`");
+        if (detailKind === "pipe") {
+          if (!pipes().some((p) => p.id === detailId)) throw new CapabilityError(404, "resource_not_found", `未找到管道 ${detailId}`);
+          switchAppMode("shaping");
+          openPipeDetail(detailId);
+        } else if (detailKind === "app") {
+          if (!apps().some((a) => a.id === detailId)) throw new CapabilityError(404, "resource_not_found", `未找到应用 ${detailId}`);
+          switchAppMode("shaping");
+          openAppDetail(detailId);
+        } else if (detailKind === "rule") {
+          if (!rules().some((r) => r.id === detailId)) throw new CapabilityError(404, "resource_not_found", `未找到规则 ${detailId}`);
+          openRuleDetail(detailId);
+        } else {
+          throw new CapabilityError(400, "validation_error", "`detail_kind` 仅支持 pipe | app | rule");
+        }
+      }
+
+      const capFlowId = asOptNum(args, "capture_flow_id", "captureFlowId");
+      if (capFlowId !== undefined) {
+        const flowId = Math.round(capFlowId);
+        if (!CaptureProxy.getFlowDetail(flowId)) {
+          throw new CapabilityError(404, "resource_not_found", `未找到抓包记录 #${flowId}`);
+        }
+        switchAppMode("capture");
+        selectCaptureFlowAction(flowId);
+      }
+
+      const apiReqId = asOptString(args, "api_request_id", "apiRequestId")?.trim();
+      if (apiReqId !== undefined) {
+        if (!apiSavedRequests().some((r) => r.id === apiReqId)) {
+          throw new CapabilityError(404, "resource_not_found", `未找到已保存接口 ${apiReqId}`);
+        }
+        switchAppMode("api");
+        openSavedRequestInTab(apiReqId);
+      }
+
+      const apiTabId = asOptString(args, "api_tab_id", "apiTabId")?.trim();
+      if (apiTabId !== undefined) {
+        if (!apiTabs().some((t) => t.tabId === apiTabId)) {
+          throw new CapabilityError(404, "resource_not_found", `未找到接口标签页 ${apiTabId}`);
+        }
+        switchAppMode("api");
+        activeApiTabId.set(apiTabId);
+      }
+
+      const apiReqTab = asOptString(args, "api_request_tab", "apiRequestTab");
+      if (apiReqTab !== undefined) activeApiRequestTab.set(apiReqTab as ApiRequestTabId);
+      const apiRespTab = asOptString(args, "api_response_tab", "apiResponseTab");
+      if (apiRespTab !== undefined) activeApiResponseTab.set(apiRespTab as ApiResponseTabId);
+      const apiSideSec = asOptString(args, "api_sidebar_section", "apiSidebarSection");
+      if (apiSideSec === "collections" || apiSideSec === "history") {
+        apiSidebarSection.set(apiSideSec);
+      }
+
+      const rawSettingsSection = asOptString(args, "settings_section", "settingsSection");
+      if (rawSettingsSection !== undefined) {
+        const sec = rawSettingsSection === "proxy" ? "capture" : rawSettingsSection;
+        if (sec !== "general" && sec !== "engine" && sec !== "capture" && sec !== "ai" && sec !== "data") {
+          throw new CapabilityError(400, "validation_error", "`settings_section` 仅支持 general | engine | capture | ai | data");
+        }
+        settingsActiveSection.set(sec);
+      }
+      const inSettings = asOptBool(args, "in_settings", "inSettings");
+      if (inSettings === true || (inSettings === undefined && rawSettingsSection !== undefined)) {
+        navigateTab("settings");
+      } else if (inSettings === false) {
+        exitSettingsView();
+      }
+
+      return {
+        app_mode: appMode(),
+        active_tab: activeTab(),
+        in_settings: activeTab() === "settings",
+        settings_section: settingsActiveSection(),
+        window_visible: windowVisible(),
+        selected_pipe_id: selectedPipeId(),
+        selected_app_id: selectedAppId(),
+        selected_rule_id: selectedRuleId(),
+        selected_capture_flow_id: selectedFlowId(),
+        active_api_tab_id: activeApiTabId(),
+        api_sidebar_section: apiSidebarSection(),
+      };
     }
 
     case "list_pipes": {
@@ -1465,13 +1931,62 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
     }
 
     case "export_config": {
+      const scope = asOptString(args, "scope") ?? "all";
+      if (scope !== "all" && scope !== "shaping" && scope !== "api") {
+        throw new CapabilityError(400, "validation_error", "`scope` 仅支持 all | shaping | api");
+      }
+      const redact = aiRedactCaptureSecrets();
+      const apiWorkspace = {
+        folders: apiFolders(),
+        requests: apiSavedRequests(),
+        activeEnvId: apiActiveEnvId(),
+        environments: redact
+          ? apiEnvironments().map((e) => ({
+              ...e,
+              variables: e.variables.map((v) => ({ ...v, value: v.secret ? "***" : v.value })),
+            }))
+          : apiEnvironments(),
+        globalVars: redact
+          ? apiGlobalVars().map((v) => ({ ...v, value: v.secret ? "***" : v.value }))
+          : apiGlobalVars(),
+      };
+      if (scope === "api") {
+        return {
+          exportedAt: nowTickMs(),
+          scope,
+          api_workspace: apiWorkspace,
+        };
+      }
       return {
         exportedAt: nowTickMs(),
+        scope,
         preferences: preferences(),
         pipes: pipes().map(serializePipe),
         apps: apps().map(serializeApp),
         rules: rules().map(serializeRule),
+        shaping_snapshot_json: exportConfigSnapshotJson(),
+        ...(scope === "all" ? { api_workspace: apiWorkspace } : {}),
       };
+    }
+
+    case "import_config": {
+      const action = asOptString(args, "action") ?? "import_shaping";
+      if (action === "reset_preferences") {
+        resetAllPreferences();
+        return { ok: true, action, preferences: preferences(), message: "已重置全部偏好设置" };
+      }
+      if (action !== "import_shaping") {
+        throw new CapabilityError(400, "validation_error", "`action` 仅支持 import_shaping | reset_preferences");
+      }
+      const rawJson = asOptString(args, "config_json", "configJson");
+      if (!rawJson?.trim()) {
+        throw new CapabilityError(400, "validation_error", "缺少配置快照 `config_json`");
+      }
+      const res = importConfigSnapshotJson(rawJson);
+      if (!res.ok) {
+        throw new CapabilityError(400, "validation_error", res.message);
+      }
+      return { ok: true, action, message: res.message };
     }
 
     case "get_capture_status": {
@@ -1493,6 +2008,7 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
     case "set_capture_state": {
       const running = asOptBool(args, "running");
       const recording = asOptBool(args, "recording");
+      const openScriptDialog = asOptBool(args, "open_script_dialog", "openScriptDialog");
       const switchUi = asOptBool(args, "switch_ui", "switchUi") ?? false;
       const prevCfg = captureConfig();
       const patch = buildCaptureConfigPatch(args);
@@ -1522,8 +2038,11 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
         const st = CaptureProxy.setRecording(recording);
         captureStatus.set(st);
       }
-      if (switchUi) {
+      if (switchUi || openScriptDialog === true) {
         switchAppMode("capture");
+      }
+      if (openScriptDialog !== undefined) {
+        captureScriptDialogOpen.set(openScriptDialog);
       }
 
       refreshCaptureStatusSync();
@@ -1540,6 +2059,136 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
         credentials_redacted: aiRedactCaptureSecrets(),
         ...(caWarning ? { ca_warning: caWarning } : {}),
       };
+    }
+
+    case "manage_capture_scripts": {
+      const action = asOptString(args, "action") ?? "list";
+      const switchUi = asOptBool(args, "switch_ui", "switchUi") ?? false;
+      const openDialog = asOptBool(args, "open_dialog_in_ui", "openDialogInUi") ?? false;
+      if (switchUi || openDialog) switchAppMode("capture");
+
+      if (action === "list") {
+        if (openDialog) captureScriptDialogOpen.set(true);
+        return { rules: captureConfig().scriptRules };
+      }
+
+      if (action === "clear") {
+        const prevCount = captureConfig().scriptRules.length;
+        updateCaptureConfigAction({ scriptRules: [] });
+        selectedCaptureScriptId.set(null);
+        return { ok: true, cleared_count: prevCount, rules: [] };
+      }
+
+      const rawCode = asOptString(args, "code", "script");
+      if (rawCode !== undefined) assertValidJsScript(rawCode, "抓包重写脚本");
+
+      if (action === "add") {
+        const phase = normalizeCapturePhase(asOptString(args, "phase") ?? "onRequest");
+        const methods = normalizeCaptureMethods(args);
+        const created = addCaptureScriptRule({
+          name: asOptString(args, "name")?.trim() || undefined,
+          enabled: asOptBool(args, "enabled") ?? true,
+          urlPattern: asOptString(args, "url_pattern", "urlPattern") ?? "*",
+          methods,
+          phase,
+          ...(rawCode !== undefined ? { script: rawCode } : {}),
+        });
+        if (openDialog) {
+          selectedCaptureScriptId.set(created.id);
+          captureScriptDialogOpen.set(true);
+        }
+        return { ok: true, rule: created, rule_id: created.id, rules: captureConfig().scriptRules };
+      }
+
+      const ruleId = asOptString(args, "rule_id", "ruleId")?.trim();
+      if (!ruleId) throw new CapabilityError(400, "validation_error", "缺少重写规则 ID `rule_id`");
+      const existing = captureConfig().scriptRules.find((r) => r.id === ruleId);
+      if (!existing) throw new CapabilityError(404, "resource_not_found", `未找到抓包重写规则 ${ruleId}`);
+
+      if (action === "delete") {
+        deleteCaptureScriptRule(ruleId);
+        return { ok: true, deleted_rule_id: ruleId, rules: captureConfig().scriptRules };
+      }
+
+      if (action === "toggle") {
+        const nextEnabled = asOptBool(args, "enabled") ?? !existing.enabled;
+        updateCaptureScriptRule(ruleId, { enabled: nextEnabled });
+        if (openDialog) {
+          selectedCaptureScriptId.set(ruleId);
+          captureScriptDialogOpen.set(true);
+        }
+        return {
+          ok: true,
+          rule: captureConfig().scriptRules.find((r) => r.id === ruleId),
+          rules: captureConfig().scriptRules,
+        };
+      }
+
+      if (action === "update") {
+        const patch: Partial<CaptureScriptRuleConfig> = {};
+        const name = asOptString(args, "name")?.trim();
+        if (name) patch.name = name;
+        const en = asOptBool(args, "enabled");
+        if (en !== undefined) patch.enabled = en;
+        const urlPat = asOptString(args, "url_pattern", "urlPattern");
+        if (urlPat !== undefined) patch.urlPattern = urlPat;
+        if (hasAnyKey(args, ["methods", "method_filter", "methodFilter"])) {
+          patch.methods = normalizeCaptureMethods(args);
+        }
+        const ph = asOptString(args, "phase");
+        if (ph !== undefined) patch.phase = normalizeCapturePhase(ph);
+        if (rawCode !== undefined) patch.script = rawCode;
+        updateCaptureScriptRule(ruleId, patch);
+        if (openDialog) {
+          selectedCaptureScriptId.set(ruleId);
+          captureScriptDialogOpen.set(true);
+        }
+        return {
+          ok: true,
+          rule: captureConfig().scriptRules.find((r) => r.id === ruleId),
+          rules: captureConfig().scriptRules,
+        };
+      }
+
+      throw new CapabilityError(400, "validation_error", "`action` 仅支持 list | add | update | delete | toggle | clear");
+    }
+
+    case "import_export_capture_har": {
+      const action = asOptString(args, "action");
+      if (action === "export") {
+        const limit = Math.max(1, Math.min(1000, Math.round(asOptNum(args, "limit") ?? 200)));
+        const explicitIds = Array.isArray(args.flow_ids ?? args.flowIds)
+          ? ((args.flow_ids ?? args.flowIds) as unknown[]).map((x) => Math.round(Number(x))).filter((n) => Number.isFinite(n) && n >= 0)
+          : CaptureProxy.listFlows(JSON.stringify({ search: "", searchBody: false, category: "all", host: "", process: "", limit })).flows.map((f) => f.id);
+        const rawHar = CaptureProxy.exportHar(JSON.stringify(explicitIds));
+        const harJson = aiRedactCaptureSecrets() ? redactHarJson(rawHar) : rawHar;
+        return {
+          ok: true,
+          action,
+          count: explicitIds.length,
+          redacted: aiRedactCaptureSecrets(),
+          har_json: harJson,
+        };
+      }
+      if (action === "import") {
+        const harJson = asOptString(args, "har_json", "harJson");
+        if (!harJson?.trim()) {
+          throw new CapabilityError(400, "validation_error", "请提供 HAR 1.2 内容 `har_json`");
+        }
+        const ok = importCaptureHarAction(harJson);
+        if (!ok) {
+          throw new CapabilityError(400, "validation_error", "HAR 解析或导入失败，请确认格式为有效的 HAR 1.2 JSON");
+        }
+        if (asOptBool(args, "switch_ui", "switchUi")) {
+          switchAppMode("capture");
+        }
+        return {
+          ok: true,
+          action,
+          flow_count: captureStatus().flowCount,
+        };
+      }
+      throw new CapabilityError(400, "validation_error", "`action` 仅支持 export | import");
     }
 
     case "list_capture_flows": {
@@ -1788,17 +2437,44 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
 
     case "save_api_request": {
       const headers = parseHeadersInput(args.headers);
+      const preScript = asOptString(args, "pre_script", "preScript");
+      const postScript = asOptString(args, "post_script", "postScript");
+      assertValidJsScript(preScript, "前置脚本");
+      assertValidJsScript(postScript, "后置脚本");
+      const rawCaptureId = asOptNum(args, "from_capture_flow_id", "fromCaptureFlowId");
+      const hasFolderId = hasAnyKey(args, ["folder_id", "folderId"]);
+      const rawFolderId = args.folder_id ?? args.folderId;
+      const folderId = !hasFolderId
+        ? undefined
+        : rawFolderId === null
+          ? null
+          : typeof rawFolderId === "string"
+            ? rawFolderId
+            : undefined;
       return saveApiRequestFromAi({
         requestId: asOptString(args, "request_id", "requestId"),
+        fromCaptureFlowId: rawCaptureId !== undefined ? Math.round(rawCaptureId) : undefined,
         name: asOptString(args, "name"),
+        folderId,
         folderName: asOptString(args, "folder_name", "folderName"),
         method: asOptString(args, "method"),
         url: asOptString(args, "url"),
         headers,
         body: asOptString(args, "body"),
         bodyMode: asOptString(args, "body_mode", "bodyMode"),
-        preScript: asOptString(args, "pre_script", "preScript"),
-        postScript: asOptString(args, "post_script", "postScript"),
+        auth:
+          args.auth && typeof args.auth === "object" && !Array.isArray(args.auth)
+            ? (args.auth as Partial<ApiAuthConfig>)
+            : undefined,
+        assertions: parseAssertionsInput(args.assertions),
+        extractions: parseExtractionsInput(args.extractions),
+        options:
+          args.options && typeof args.options === "object" && !Array.isArray(args.options)
+            ? (args.options as Partial<ApiRequestOptions>)
+            : undefined,
+        docs: asOptString(args, "docs"),
+        preScript,
+        postScript,
         curl: asOptString(args, "curl"),
         openapiJson: asOptString(args, "openapi_json", "openapiJson"),
         openInUi: asOptBool(args, "open_in_ui", "openInUi"),
@@ -1820,35 +2496,87 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
       const draft = saved ? cloneRequestDraft(saved.draft) : createDefaultRequestDraft();
       const methodOv = asOptString(args, "method")?.trim();
       const urlOv = asOptString(args, "url")?.trim();
+      const paramsOv = parseKvRowsInput(args.params);
       const headersOv = parseHeadersInput(args.headers);
       const bodyOv = asOptString(args, "body");
+      const bodyModeOv = asOptString(args, "body_mode", "bodyMode");
       const preOv = asOptString(args, "pre_script", "preScript");
       const postOv = asOptString(args, "post_script", "postScript");
+      assertValidJsScript(preOv, "前置脚本");
+      assertValidJsScript(postOv, "后置脚本");
+      const assertionsOv = parseAssertionsInput(args.assertions);
+      const extractionsOv = parseExtractionsInput(args.extractions);
       const timeoutOv = asOptNum(args, "timeout_ms", "timeoutMs");
+      const followOv = asOptBool(args, "follow_redirects", "followRedirects");
       const verifyTlsOv = asOptBool(args, "verify_tls", "verifyTls");
+      const openInUi = asOptBool(args, "open_in_ui", "openInUi") ?? false;
 
       if (methodOv) draft.method = normalizeHttpMethodInput(methodOv);
       if (urlOv !== undefined) {
         draft.url = urlOv;
         draft.params = parseQueryRowsFromUrl(urlOv);
+        draft.pathParams = syncPathParamRows(urlOv, draft.pathParams);
+      }
+      if (paramsOv) {
+        draft.params = paramsOv.map((p) => createEmptyKvRow(p.name, p.value));
       }
       if (headersOv) {
         draft.headers = headersOv.map((h) => createEmptyKvRow(h.name, h.value));
       }
       if (bodyOv !== undefined) {
-        const mode = bodyOv.trim().startsWith("{") || bodyOv.trim().startsWith("[") ? "json" : "raw";
+        const mode =
+          (bodyModeOv as ApiRequestDraft["body"]["mode"]) ??
+          (bodyOv.trim().startsWith("{") || bodyOv.trim().startsWith("[") ? "json" : "raw");
         draft.body = createDefaultBody(mode, bodyOv);
+      } else if (bodyModeOv) {
+        draft.body = { ...draft.body, mode: bodyModeOv as ApiRequestDraft["body"]["mode"] };
+      }
+      if (args.auth && typeof args.auth === "object" && !Array.isArray(args.auth)) {
+        draft.auth = { ...createDefaultAuth(), ...draft.auth, ...(args.auth as Partial<ApiAuthConfig>) };
+      }
+      if (assertionsOv) {
+        draft.assertions = assertionsOv.map((a, idx) => ({
+          id: a.id || nextApiId("asrt"),
+          enabled: a.enabled ?? true,
+          name: a.name || `断言 ${idx + 1}`,
+          target: a.target ?? "status",
+          expression: a.expression ?? "",
+          op: a.op ?? "eq",
+          expected: a.expected ?? "",
+        }));
+      }
+      if (extractionsOv) {
+        draft.extractions = extractionsOv.map((e) => ({
+          id: e.id || nextApiId("ext"),
+          enabled: e.enabled ?? true,
+          variableKey: e.variableKey ?? "",
+          source: e.source ?? "jsonpath",
+          expression: e.expression ?? "",
+        }));
       }
       if (preOv !== undefined) draft.preScript = preOv;
       if (postOv !== undefined) draft.postScript = postOv;
       if (timeoutOv !== undefined) draft.options.timeoutMs = Math.max(500, Math.round(timeoutOv));
+      if (followOv !== undefined) draft.options.followRedirects = followOv;
       if (verifyTlsOv !== undefined) draft.options.verifyTls = verifyTlsOv;
 
       if (!draft.url.trim()) {
         throw new CapabilityError(400, "validation_error", "请提供已保存接口 `request_id`/`name` 或请求 `url`");
       }
 
-      const res = await executeDraftHeadless(draft);
+      const res = await executeDraftHeadless(draft, saved?.folderId, {
+        savedId: saved?.id ?? null,
+        showInUi: openInUi,
+      });
+      const declarative = evaluateDeclarativeAssertions(draft.assertions, res);
+      const mergedAssertions = [
+        ...declarative.map((d) => ({
+          name: d.name,
+          passed: d.passed,
+          error: d.error ?? (d.passed ? null : `${d.actualPreview} != ${d.expectedPreview}`),
+        })),
+        ...res.assertions,
+      ];
       const redact = aiRedactCaptureSecrets();
       return {
         ok: res.ok,
@@ -1858,13 +2586,293 @@ async function dispatchTool(tool: string, args: JsonObj): Promise<unknown> {
         protocol: res.protocol,
         finalUrl: redact ? redactUrlQueryParams(res.finalUrl) : res.finalUrl,
         timing: res.timing,
-        assertions: res.assertions,
+        assertions: mergedAssertions,
         consoleLogs: res.consoleLogs,
         envUpdates: res.envUpdates,
         unresolvedVars: res.unresolvedVars,
         captureFlowId: res.captureFlowId ?? null,
         error: res.error ?? null,
         responseBody: formatBodyForAi(res.responseBody, 16384),
+      };
+    }
+
+    case "manage_api_folder": {
+      const action = asOptString(args, "action") ?? "list";
+      if (asOptBool(args, "open_in_ui", "openInUi")) switchAppMode("api");
+
+      if (action === "list") {
+        return { folders: getApiWorkspaceAiSummary().folders };
+      }
+
+      const preScript = asOptString(args, "pre_script", "preScript");
+      const postScript = asOptString(args, "post_script", "postScript");
+      assertValidJsScript(preScript, "目录前置脚本");
+      assertValidJsScript(postScript, "目录后置脚本");
+
+      if (action === "create") {
+        const name = asOptString(args, "name")?.trim();
+        if (!name) throw new CapabilityError(400, "validation_error", "创建目录需提供 `name`");
+        const parentId = asOptString(args, "parent_id", "parentId")?.trim() || null;
+        if (parentId && !apiFolders().some((f) => f.id === parentId)) {
+          throw new CapabilityError(404, "resource_not_found", `未找到父目录 ${parentId}`);
+        }
+        const created = createApiFolder(name, parentId);
+        return { ok: true, folder: created, folder_id: created.id };
+      }
+
+      const folderId = asOptString(args, "folder_id", "folderId")?.trim();
+      if (!folderId) throw new CapabilityError(400, "validation_error", "缺少目录 ID `folder_id`");
+      const target = apiFolders().find((f) => f.id === folderId);
+      if (!target) throw new CapabilityError(404, "resource_not_found", `未找到目录 ${folderId}`);
+
+      if (action === "rename") {
+        const name = asOptString(args, "name")?.trim();
+        if (!name) throw new CapabilityError(400, "validation_error", "重命名需提供 `name`");
+        renameApiFolder(folderId, name);
+        return { ok: true, folder: apiFolders().find((f) => f.id === folderId) };
+      }
+      if (action === "update_scripts") {
+        updateApiFolderScripts(folderId, {
+          ...(preScript !== undefined ? { preScript } : {}),
+          ...(postScript !== undefined ? { postScript } : {}),
+        });
+        expandAncestorsOfFolder(folderId);
+        return { ok: true, folder: apiFolders().find((f) => f.id === folderId) };
+      }
+      if (action === "move") {
+        const rawParent = args.parent_id ?? args.parentId;
+        const pos = (asOptString(args, "position") ?? "inside") as "inside" | "before" | "after";
+        const ok =
+          rawParent === null || rawParent === ""
+            ? moveApiTreeNode({ kind: "folder", id: folderId }, { targetKind: "root" })
+            : typeof rawParent === "string" && rawParent.trim()
+              ? moveApiTreeNode(
+                  { kind: "folder", id: folderId },
+                  { targetKind: "folder", targetId: rawParent.trim(), position: pos },
+                )
+              : false;
+        if (!ok) throw new CapabilityError(400, "validation_error", "无法移动目录（目标不存在或形成循环父子关系）");
+        return { ok: true, folder: apiFolders().find((f) => f.id === folderId) };
+      }
+      if (action === "delete") {
+        deleteApiFolder(folderId);
+        return { ok: true, deleted_folder_id: folderId };
+      }
+      if (action === "toggle_expand") {
+        const desired = asOptBool(args, "expanded");
+        if (desired === undefined) {
+          toggleApiFolderExpanded(folderId);
+        } else if (target.expanded !== desired) {
+          toggleApiFolderExpanded(folderId);
+        }
+        return { ok: true, folder: apiFolders().find((f) => f.id === folderId) };
+      }
+      if (action === "open_script_dialog") {
+        switchAppMode("api");
+        openFolderScriptDialog(folderId, "pre");
+        return { ok: true, dialog_open: apiFolderScriptDialogOpen(), folder_id: folderId };
+      }
+
+      throw new CapabilityError(400, "validation_error", "`action` 不支持");
+    }
+
+    case "delete_api_request": {
+      const action = asOptString(args, "action");
+      if (action === "delete_request") {
+        const reqId = asOptString(args, "request_id", "requestId")?.trim();
+        if (!reqId) throw new CapabilityError(400, "validation_error", "缺少 `request_id`");
+        if (!apiSavedRequests().some((r) => r.id === reqId)) {
+          throw new CapabilityError(404, "resource_not_found", `未找到已保存接口 ${reqId}`);
+        }
+        deleteSavedApiRequest(reqId);
+        return { ok: true, action, deleted_request_id: reqId };
+      }
+      if (action === "close_tab") {
+        const tabId = asOptString(args, "tab_id", "tabId")?.trim();
+        if (!tabId) throw new CapabilityError(400, "validation_error", "缺少 `tab_id`");
+        if (!apiTabs().some((t) => t.tabId === tabId)) {
+          throw new CapabilityError(404, "resource_not_found", `未找到标签页 ${tabId}`);
+        }
+        closeApiTab(tabId, true);
+        return { ok: true, action, closed_tab_id: tabId, open_tabs_count: apiTabs().length };
+      }
+      if (action === "clear_history") {
+        const cleared = clearApiHistory();
+        return { ok: true, action, cleared_count: cleared, history_count: apiHistory().length };
+      }
+      throw new CapabilityError(400, "validation_error", "`action` 仅支持 delete_request | close_tab | clear_history");
+    }
+
+    case "manage_api_environment": {
+      const action = asOptString(args, "action") ?? "list";
+      if (action === "list") {
+        const summary = getApiWorkspaceAiSummary();
+        return {
+          active_env_id: summary.active_env_id,
+          active_env_name: summary.active_env_name,
+          environments: summary.environments,
+          global_vars: summary.global_vars,
+          runtime_vars: summary.runtime_vars,
+          cookies_count: summary.cookies_count,
+        };
+      }
+      if (action === "set_active") {
+        const rawEnvId = args.env_id ?? args.envId;
+        if (rawEnvId === null || rawEnvId === "") {
+          setActiveApiEnv(null);
+          return { ok: true, active_env_id: null };
+        }
+        const envId = String(rawEnvId ?? "").trim();
+        const found = apiEnvironments().find((e) => e.id === envId);
+        if (!found) throw new CapabilityError(404, "resource_not_found", `未找到环境 ${envId}`);
+        setActiveApiEnv(found.id);
+        return { ok: true, active_env_id: found.id, active_env_name: found.name };
+      }
+      if (action === "upsert_env") {
+        const envId = asOptString(args, "env_id", "envId")?.trim();
+        const name = asOptString(args, "name")?.trim();
+        const target =
+          (envId ? apiEnvironments().find((e) => e.id === envId) : undefined) ??
+          (name ? apiEnvironments().find((e) => e.name === name) : undefined);
+        const activate = asOptBool(args, "activate") ?? true;
+
+        let resolvedId: string;
+        if (target) {
+          resolvedId = target.id;
+          const metaPatch: { name?: string; color?: ApiEnvColor; isProduction?: boolean } = {};
+          if (name) metaPatch.name = name;
+          const color = asOptString(args, "color") as ApiEnvColor | undefined;
+          if (color) metaPatch.color = color;
+          const isProd = asOptBool(args, "is_production", "isProduction");
+          if (isProd !== undefined) metaPatch.isProduction = isProd;
+          if (Object.keys(metaPatch).length > 0) updateEnvironmentMeta(resolvedId, metaPatch);
+          if (args.variables !== undefined) {
+            updateEnvironmentVariables(resolvedId, parseEnvVarsInput(args.variables, target.variables));
+          }
+          if (activate) setActiveApiEnv(resolvedId);
+        } else {
+          if (!name) throw new CapabilityError(400, "validation_error", "新建环境需要提供 `name`");
+          const created = createApiEnvironment(name);
+          resolvedId = created.id;
+          const metaPatch: { color?: ApiEnvColor; isProduction?: boolean } = {};
+          const color = asOptString(args, "color") as ApiEnvColor | undefined;
+          if (color) metaPatch.color = color;
+          const isProd = asOptBool(args, "is_production", "isProduction");
+          if (isProd !== undefined) metaPatch.isProduction = isProd;
+          if (Object.keys(metaPatch).length > 0) updateEnvironmentMeta(resolvedId, metaPatch);
+          if (args.variables !== undefined) {
+            updateEnvironmentVariables(resolvedId, parseEnvVarsInput(args.variables, []));
+          }
+          if (!activate) setActiveApiEnv(null);
+        }
+        return {
+          ok: true,
+          env_id: resolvedId,
+          active_env_id: apiActiveEnvId(),
+          environments: getApiWorkspaceAiSummary().environments,
+        };
+      }
+      if (action === "delete_env") {
+        const envId = asOptString(args, "env_id", "envId")?.trim();
+        if (!envId) throw new CapabilityError(400, "validation_error", "缺少 `env_id`");
+        if (!apiEnvironments().some((e) => e.id === envId)) {
+          throw new CapabilityError(404, "resource_not_found", `未找到环境 ${envId}`);
+        }
+        deleteApiEnvironment(envId);
+        return { ok: true, deleted_env_id: envId, active_env_id: apiActiveEnvId() };
+      }
+      if (action === "import_postman_env") {
+        const rawText = asOptString(args, "postman_env_json", "postmanEnvJson");
+        if (!rawText?.trim()) throw new CapabilityError(400, "validation_error", "缺少 `postman_env_json`");
+        const res = importPostmanEnvironmentIntoStore(rawText);
+        if (!res.ok) throw new CapabilityError(400, "validation_error", res.message);
+        return {
+          ok: true,
+          message: res.message,
+          active_env_id: apiActiveEnvId(),
+          environments: getApiWorkspaceAiSummary().environments,
+        };
+      }
+      if (action === "set_global_vars") {
+        if (args.variables === undefined) throw new CapabilityError(400, "validation_error", "缺少 `variables`");
+        updateEnvironmentVariables("__globals__", parseEnvVarsInput(args.variables, apiGlobalVars()));
+        return { ok: true, global_vars: getApiWorkspaceAiSummary().global_vars };
+      }
+      if (action === "clear_runtime_vars") {
+        clearAllRuntimeVars();
+        return { ok: true, runtime_vars: [] };
+      }
+      if (action === "clear_cookies") {
+        clearAllApiCookies();
+        return { ok: true, cookies_count: 0 };
+      }
+      throw new CapabilityError(400, "validation_error", "`action` 不支持");
+    }
+
+    case "validate_js_script": {
+      const code = asOptString(args, "code");
+      if (code === undefined) throw new CapabilityError(400, "validation_error", "缺少脚本代码 `code`");
+      const kind = asOptString(args, "kind") ?? "api_post";
+      const diag = code.trim() ? ApiRunner.validateScript(code) : null;
+      const warnings: string[] = [];
+      if (!diag && kind === "capture" && code.trim() && !/\bonRequest\b|\bonResponse\b/.test(code)) {
+        warnings.push("抓包重写脚本通常需定义 `onRequest(ctx)` 或 `onResponse(ctx)` 钩子函数");
+      }
+      return {
+        valid: !diag,
+        kind,
+        diagnostic: diag ? { line: diag.line + 1, column: diag.column + 1, message: diag.message } : null,
+        warnings,
+      };
+    }
+
+    case "generate_api_code": {
+      const targetRaw = (asOptString(args, "target") ?? "curl") as "curl" | "fetch" | "python" | "rust";
+      if (targetRaw !== "curl" && targetRaw !== "fetch" && targetRaw !== "python" && targetRaw !== "rust") {
+        throw new CapabilityError(400, "validation_error", "`target` 仅支持 curl | fetch | python | rust");
+      }
+      const reqId = asOptString(args, "request_id", "requestId")?.trim();
+      const rawCaptureId = asOptNum(args, "from_capture_flow_id", "fromCaptureFlowId");
+      let draft: ApiRequestDraft;
+      if (reqId) {
+        const saved = apiSavedRequests().find((r) => r.id === reqId);
+        if (!saved) throw new CapabilityError(404, "resource_not_found", `未找到接口 ${reqId}`);
+        draft = cloneRequestDraft(saved.draft);
+      } else if (rawCaptureId !== undefined) {
+        const flowId = Math.round(rawCaptureId);
+        const detail = CaptureProxy.getFlowDetail(flowId);
+        if (!detail) throw new CapabilityError(404, "resource_not_found", `未找到抓包记录 #${flowId}`);
+        const skip = new Set(["host", "content-length", "content-encoding", "proxy-connection", "connection", "keep-alive"]);
+        const bodyRaw = detail.requestBody.prettyJson ?? detail.requestBody.text ?? "";
+        draft = createDefaultRequestDraft({
+          name: `${detail.summary.host}${detail.summary.path}`,
+          method: normalizeHttpMethodInput(detail.summary.method || "GET"),
+          url: detail.summary.url,
+          params: parseQueryRowsFromUrl(detail.summary.url),
+          headers: detail.requestHeaders
+            .filter((h) => !skip.has(h.name.toLowerCase()) && !h.name.startsWith(":"))
+            .map((h) => createEmptyKvRow(h.name, h.value)),
+          body: bodyRaw.trim() ? createDefaultBody("json", bodyRaw) : createDefaultBody("none", ""),
+        });
+      } else {
+        const url = asOptString(args, "url")?.trim();
+        if (!url) throw new CapabilityError(400, "validation_error", "请提供 `request_id`、`from_capture_flow_id` 或 `url`");
+        const headers = parseHeadersInput(args.headers);
+        const bodyStr = asOptString(args, "body");
+        const bodyMode = asOptString(args, "body_mode", "bodyMode") as ApiRequestDraft["body"]["mode"] | undefined;
+        draft = createDefaultRequestDraft({
+          method: normalizeHttpMethodInput(asOptString(args, "method") ?? "GET"),
+          url,
+          params: parseQueryRowsFromUrl(url),
+          headers: headers ? headers.map((h) => createEmptyKvRow(h.name, h.value)) : [],
+          body: bodyStr !== undefined ? createDefaultBody(bodyMode ?? (bodyStr.trim().startsWith("{") ? "json" : "raw"), bodyStr) : createDefaultBody("none", ""),
+        });
+      }
+      const { envMap, globalsMap } = buildApiEnvAndGlobalsMaps(aiRedactCaptureSecrets());
+      return {
+        target: targetRaw,
+        redacted: aiRedactCaptureSecrets(),
+        code: generateCodeSnippet(draft, envMap, globalsMap, targetRaw),
       };
     }
 
@@ -1886,12 +2894,17 @@ function buildScopeSnapshot() {
   refreshCaptureStatusSync();
   const capSt = captureStatus();
   const capCfg = captureConfig();
+  const apiSum = getApiWorkspaceAiSummary();
   return {
     instance_id: st.instanceId,
     base_url: st.baseUrl,
     port_range: st.portRange,
     app_mode: appMode(),
     active_tab: activeTab(),
+    in_settings: activeTab() === "settings",
+    settings_section: settingsActiveSection(),
+    sidebar_collapsed: prefs.sidebarCollapsed,
+    window_visible: windowVisible(),
     engine_running: engineRunning(),
     global_bypass: globalBypass(),
     global_expires_at: globalExpiresAt(),
@@ -1901,11 +2914,22 @@ function buildScopeSnapshot() {
       rules: ruleList.length,
       connections: connections().length,
       capture_flows: capSt.flowCount,
+      capture_scripts: capCfg.scriptRules.length,
+      api_folders: apiFolders().length,
       api_requests: apiSavedRequests().length,
+      api_environments: apiEnvironments().length,
+      api_history: apiHistory().length,
     },
     api: {
+      folders_count: apiFolders().length,
       saved_requests: apiSavedRequests().length,
-      active_env_name: getApiWorkspaceAiSummary().active_env_name,
+      environments_count: apiEnvironments().length,
+      active_env_id: apiActiveEnvId(),
+      active_env_name: apiSum.active_env_name,
+      history_count: apiHistory().length,
+      open_tabs_count: apiTabs().length,
+      active_tab_name: activeApiTab().draft.name,
+      sidebar_section: apiSidebarSection(),
     },
     capture: {
       running: capSt.running,
@@ -1922,6 +2946,8 @@ function buildScopeSnapshot() {
         capSt.upstreamMode !== "direct" ? `${capSt.upstreamHost}:${capSt.upstreamPort}` : null,
       flow_count: capSt.flowCount,
       selected_flow_id: selectedFlowId(),
+      script_rules_count: capCfg.scriptRules.length,
+      script_dialog_open: captureScriptDialogOpen(),
       credentials_redacted: aiRedactCaptureSecrets(),
     },
     pipes: pipeList.map((p) => ({
@@ -2018,7 +3044,55 @@ function preflightCapability(tool: string, args: JsonObj) {
       if (args.bypassLoopback === false || args.bypass_loopback === false) {
         warnings.push("关闭本机回环豁免后，127.0.0.1 / ::1 流量将受规则管控（MioWire 自身通信始终受保护）");
       }
-      wouldChange.push("更新 MioWire 全局偏好设置");
+      wouldChange.push("更新 MioWire 全局偏好或界面布局设置");
+      break;
+    }
+
+    case "navigate_ui": {
+      mutating = true;
+      const detailKind = asOptString(args, "detail_kind", "detailKind");
+      const detailId = asOptString(args, "detail_id", "detailId")?.trim();
+      if (detailKind !== undefined) {
+        if (!detailId) throw new CapabilityError(400, "validation_error", "缺少 `detail_id`");
+        const exists =
+          (detailKind === "pipe" && pipes().some((p) => p.id === detailId)) ||
+          (detailKind === "app" && apps().some((a) => a.id === detailId)) ||
+          (detailKind === "rule" && rules().some((r) => r.id === detailId));
+        if (!exists) throw new CapabilityError(404, "resource_not_found", `未找到目标 ${detailKind}:${detailId}`);
+      }
+      const capFlowId = asOptNum(args, "capture_flow_id", "captureFlowId");
+      if (capFlowId !== undefined && !CaptureProxy.getFlowDetail(Math.round(capFlowId))) {
+        throw new CapabilityError(404, "resource_not_found", `未找到抓包记录 #${Math.round(capFlowId)}`);
+      }
+      const apiReqId = asOptString(args, "api_request_id", "apiRequestId")?.trim();
+      if (apiReqId && !apiSavedRequests().some((r) => r.id === apiReqId)) {
+        throw new CapabilityError(404, "resource_not_found", `未找到接口 ${apiReqId}`);
+      }
+      wouldChange.push("切换 MioWire 模式、导航页签或界面窗口状态");
+      break;
+    }
+
+    case "import_config": {
+      mutating = true;
+      dangerous = true;
+      const action = asOptString(args, "action") ?? "import_shaping";
+      if (action === "reset_preferences") {
+        wouldChange.push("恢复全部 MioWire 偏好为默认值");
+      } else if (action === "import_shaping") {
+        const rawJson = asOptString(args, "config_json", "configJson");
+        if (!rawJson?.trim()) throw new CapabilityError(400, "validation_error", "缺少配置快照 `config_json`");
+        try {
+          const parsed = JSON.parse(rawJson) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("根元素必须是对象");
+          }
+        } catch (err) {
+          throw new CapabilityError(400, "validation_error", `配置 JSON 解析失败: ${String(err)}`);
+        }
+        wouldChange.push("导入 MioWire 流控配置快照（覆盖现有管道/应用/规则）");
+      } else {
+        throw new CapabilityError(400, "validation_error", "`action` 仅支持 import_shaping | reset_preferences");
+      }
       break;
     }
 
@@ -2276,26 +3350,91 @@ function preflightCapability(tool: string, args: JsonObj) {
       break;
     }
 
+    case "manage_capture_scripts": {
+      const action = asOptString(args, "action") ?? "list";
+      if (action === "list") break;
+      mutating = true;
+      const rawCode = asOptString(args, "code", "script");
+      if (rawCode !== undefined) assertValidJsScript(rawCode, "抓包重写脚本");
+      if (action === "clear") {
+        dangerous = true;
+        wouldChange.push(`清空全部 ${captureConfig().scriptRules.length} 条抓包重写脚本`);
+        break;
+      }
+      if (action === "add") {
+        if (asOptString(args, "phase")) normalizeCapturePhase(asOptString(args, "phase")!);
+        wouldChange.push(`添加抓包重写规则「${asOptString(args, "name")?.trim() || "未命名规则"}」`);
+        break;
+      }
+      const ruleId = asOptString(args, "rule_id", "ruleId")?.trim();
+      if (!ruleId) throw new CapabilityError(400, "validation_error", "缺少重写规则 ID `rule_id`");
+      const existing = captureConfig().scriptRules.find((r) => r.id === ruleId);
+      if (!existing) throw new CapabilityError(404, "resource_not_found", `未找到抓包重写规则 ${ruleId}`);
+      if (action === "delete") dangerous = true;
+      wouldChange.push(`${action} 抓包重写规则「${existing.name}」`);
+      break;
+    }
+
+    case "import_export_capture_har": {
+      const action = asOptString(args, "action");
+      if (action === "export") break;
+      if (action === "import") {
+        mutating = true;
+        const harJson = asOptString(args, "har_json", "harJson");
+        if (!harJson?.trim()) throw new CapabilityError(400, "validation_error", "请提供 HAR 1.2 内容 `har_json`");
+        try {
+          const parsed = JSON.parse(harJson) as { log?: { entries?: unknown[] } };
+          if (!parsed?.log || !Array.isArray(parsed.log.entries)) {
+            throw new Error("缺少 log.entries 数组");
+          }
+          wouldChange.push(`导入 ${parsed.log.entries.length} 条 HAR 请求记录`);
+        } catch (err) {
+          throw new CapabilityError(400, "validation_error", `HAR JSON 格式无效: ${String(err)}`);
+        }
+        break;
+      }
+      throw new CapabilityError(400, "validation_error", "`action` 仅支持 export | import");
+    }
+
     case "list_api_collections":
       break;
 
     case "save_api_request": {
       mutating = true;
       parseHeadersInput(args.headers);
+      assertValidJsScript(asOptString(args, "pre_script", "preScript"), "前置脚本");
+      assertValidJsScript(asOptString(args, "post_script", "postScript"), "后置脚本");
       const reqId = asOptString(args, "request_id", "requestId")?.trim();
+      const rawCaptureId = asOptNum(args, "from_capture_flow_id", "fromCaptureFlowId");
       const url = asOptString(args, "url")?.trim();
       const curl = asOptString(args, "curl")?.trim();
       const oa = asOptString(args, "openapi_json", "openapiJson")?.trim();
-      if (!reqId && !url && !curl && !oa) {
-        throw new CapabilityError(400, "validation_error", "请提供 `request_id`、`url`、`curl` 或 `openapi_json`");
+      if (rawCaptureId !== undefined) {
+        const flowId = Math.round(rawCaptureId);
+        if (flowId < 0 || !CaptureProxy.getFlowDetail(flowId)) {
+          throw new CapabilityError(404, "resource_not_found", `未找到抓包记录 #${flowId}`);
+        }
       }
-      wouldChange.push(curl ? "导入 cURL 到接口集合" : oa ? "导入 OpenAPI/Postman 集合" : "保存接口请求");
+      if (!reqId && rawCaptureId === undefined && !url && !curl && !oa) {
+        throw new CapabilityError(400, "validation_error", "请提供 `request_id`、`from_capture_flow_id`、`url`、`curl` 或 `openapi_json`");
+      }
+      wouldChange.push(
+        curl
+          ? "导入 cURL 到接口集合"
+          : oa
+            ? "导入 OpenAPI/Postman 集合"
+            : rawCaptureId !== undefined
+              ? `将抓包 #${Math.round(rawCaptureId)} 存为接口`
+              : "保存接口请求",
+      );
       break;
     }
 
     case "run_api_request": {
       mutating = true;
       parseHeadersInput(args.headers);
+      assertValidJsScript(asOptString(args, "pre_script", "preScript"), "前置脚本");
+      assertValidJsScript(asOptString(args, "post_script", "postScript"), "后置脚本");
       const reqId = asOptString(args, "request_id", "requestId")?.trim();
       const name = asOptString(args, "name")?.trim();
       const url = asOptString(args, "url")?.trim();
@@ -2311,6 +3450,88 @@ function preflightCapability(tool: string, args: JsonObj) {
         wouldChange.push(`发送临时 API 请求 ${url}`);
       } else {
         throw new CapabilityError(400, "validation_error", "请提供 `request_id`/`name` 或 `url`");
+      }
+      break;
+    }
+
+    case "manage_api_folder": {
+      const action = asOptString(args, "action") ?? "list";
+      if (action === "list") break;
+      mutating = true;
+      assertValidJsScript(asOptString(args, "pre_script", "preScript"), "目录前置脚本");
+      assertValidJsScript(asOptString(args, "post_script", "postScript"), "目录后置脚本");
+      if (action === "create") {
+        const name = asOptString(args, "name")?.trim();
+        if (!name) throw new CapabilityError(400, "validation_error", "创建目录需提供 `name`");
+        wouldChange.push(`创建接口目录「${name}」`);
+        break;
+      }
+      const folderId = asOptString(args, "folder_id", "folderId")?.trim();
+      if (!folderId) throw new CapabilityError(400, "validation_error", "缺少目录 ID `folder_id`");
+      const target = apiFolders().find((f) => f.id === folderId);
+      if (!target) throw new CapabilityError(404, "resource_not_found", `未找到目录 ${folderId}`);
+      if (action === "delete") dangerous = true;
+      wouldChange.push(`${action} 接口目录「${target.name}」`);
+      break;
+    }
+
+    case "delete_api_request": {
+      mutating = true;
+      dangerous = true;
+      const action = asOptString(args, "action");
+      if (action === "delete_request") {
+        const reqId = asOptString(args, "request_id", "requestId")?.trim();
+        const found = reqId ? apiSavedRequests().find((r) => r.id === reqId) : undefined;
+        if (!found) throw new CapabilityError(404, "resource_not_found", "未找到指定已保存接口");
+        wouldChange.push(`删除接口「${found.draft.name}」`);
+      } else if (action === "close_tab") {
+        const tabId = asOptString(args, "tab_id", "tabId")?.trim();
+        const found = tabId ? apiTabs().find((t) => t.tabId === tabId) : undefined;
+        if (!found) throw new CapabilityError(404, "resource_not_found", "未找到指定标签页");
+        wouldChange.push(`关闭接口标签页「${found.draft.name}」`);
+      } else if (action === "clear_history") {
+        wouldChange.push(`清空全部 ${apiHistory().length} 条接口历史记录`);
+      } else {
+        throw new CapabilityError(400, "validation_error", "`action` 仅支持 delete_request | close_tab | clear_history");
+      }
+      break;
+    }
+
+    case "manage_api_environment": {
+      const action = asOptString(args, "action") ?? "list";
+      if (action === "list") break;
+      mutating = true;
+      if (action === "delete_env") {
+        dangerous = true;
+        const envId = asOptString(args, "env_id", "envId")?.trim();
+        const target = envId ? apiEnvironments().find((e) => e.id === envId) : undefined;
+        if (!target) throw new CapabilityError(404, "resource_not_found", "未找到要删除的环境");
+        wouldChange.push(`删除环境「${target.name}」`);
+      } else {
+        wouldChange.push(`更新 API 环境/变量 (${action})`);
+      }
+      break;
+    }
+
+    case "validate_js_script": {
+      if (asOptString(args, "code") === undefined) {
+        throw new CapabilityError(400, "validation_error", "缺少脚本代码 `code`");
+      }
+      break;
+    }
+
+    case "generate_api_code": {
+      const reqId = asOptString(args, "request_id", "requestId")?.trim();
+      const rawCaptureId = asOptNum(args, "from_capture_flow_id", "fromCaptureFlowId");
+      const url = asOptString(args, "url")?.trim();
+      if (reqId && !apiSavedRequests().some((r) => r.id === reqId)) {
+        throw new CapabilityError(404, "resource_not_found", `未找到接口 ${reqId}`);
+      }
+      if (rawCaptureId !== undefined && !CaptureProxy.getFlowDetail(Math.round(rawCaptureId))) {
+        throw new CapabilityError(404, "resource_not_found", `未找到抓包记录 #${Math.round(rawCaptureId)}`);
+      }
+      if (!reqId && rawCaptureId === undefined && !url) {
+        throw new CapabilityError(400, "validation_error", "请提供 `request_id`、`from_capture_flow_id` 或 `url`");
       }
       break;
     }
@@ -2351,6 +3572,17 @@ export function startAgentApiBridge(): void {
     syncStatus(res.status);
   } else {
     syncStatus(initial);
+  }
+
+  for (const target of agentApiStatus().skillTargets) {
+    if (target.managed && target.installed && target.state === "outdated") {
+      try {
+        const upg = AgentApi.installSkillTarget(target.id);
+        if (upg.ok) syncStatus(upg.status);
+      } catch {
+        // Ignore silent startup skill upgrade failures
+      }
+    }
   }
 
   void (async () => {

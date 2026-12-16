@@ -1,6 +1,5 @@
 import { Clipboard, Scroll, Text, View, computed, signal } from "nsh";
 import {
-  AppleCodeEditor,
   AppleSegmented,
   AppleSelect,
   Icon,
@@ -16,6 +15,7 @@ import {
   isDark,
   useAccentPalette,
 } from "../ui";
+import { ApiCodeEditor } from "./ApiCodeEditor";
 import { GridCellInput } from "./ApiKvGrid";
 import { t } from "../i18n";
 import {
@@ -34,6 +34,9 @@ import {
   apiEnvDialogSection,
   apiEnvSelectedId,
   apiEnvironments,
+  apiFolderScriptDialogOpen,
+  apiFolderScriptPhase,
+  apiFolderScriptTargetId,
   apiFolders,
   apiGlobalVars,
   apiImportDialogMode,
@@ -74,6 +77,7 @@ import {
   sendActiveApiRequest,
   setActiveApiEnv,
   updateApiUiPrefs,
+  updateApiFolderScripts,
   updateEnvironmentMeta,
   updateEnvironmentVariables,
 } from "../store/apiStore";
@@ -171,8 +175,8 @@ export function ApiImportDialog() {
           </View>
         )}
 
-        <View class="h-[260px]">
-          <AppleCodeEditor
+        <View class="h-[260px] flex-col">
+          <ApiCodeEditor
             value={apiImportInputText()}
             language={apiImportDialogMode() === "curl" ? "bash" : "json"}
             softWrap
@@ -783,8 +787,8 @@ export function ApiCodeGenDialog() {
           />
         </View>
 
-        <View class="h-[260px]">
-          <AppleCodeEditor
+        <View class="h-[260px] flex-col">
+          <ApiCodeEditor
             value={snippet()}
             language={
               apiCodeGenLang() === "fetch"
@@ -1524,6 +1528,133 @@ export function ApiCommandPaletteDialog() {
             </View>
           )}
         </Scroll>
+      </View>
+    </UiDialog>
+  );
+}
+
+const FOLDER_PRE_TEMPLATES: Array<{ label: string; code: string }> = [
+  {
+    label: "+ 统一鉴权头",
+    code: [
+      'const tok = ctx.env.get("token");',
+      "if (tok && !ctx.request.headers.has(\"Authorization\")) {",
+      '  ctx.request.headers.set("Authorization", "Bearer " + tok);',
+      "}",
+    ].join("\n"),
+  },
+  {
+    label: "+ 自动登录换 Token",
+    code: [
+      'if (!ctx.env.get("token")) {',
+      '  const res = await ctx.fetch(ctx.env.get("base_url") + "/oauth/token", { method: "POST" });',
+      "  const data = res.json();",
+      '  if (data.access_token) ctx.env.set("token", data.access_token);',
+      "}",
+    ].join("\n"),
+  },
+];
+
+const FOLDER_POST_TEMPLATES: Array<{ label: string; code: string }> = [
+  {
+    label: "+ 统一校验状态<500",
+    code: [
+      'ctx.test("目录公共断言：无 5xx 异常", () => {',
+      "  ctx.expect(ctx.response.status).toBeLessThan(500);",
+      "});",
+    ].join("\n"),
+  },
+];
+
+export function ApiFolderScriptDialog() {
+  const folder = () => apiFolders().find((f) => f.id === apiFolderScriptTargetId()) ?? null;
+  const isPre = () => apiFolderScriptPhase() === "pre";
+
+  const appendTemplate = (code: string) => {
+    const f = folder();
+    if (!f) return;
+    const cur = (isPre() ? f.preScript : f.postScript) ?? "";
+    const next = cur.trim() ? `${cur.trimEnd()}\n\n${code}` : code;
+    updateApiFolderScripts(f.id, isPre() ? { preScript: next } : { postScript: next });
+  };
+
+  return (
+    <UiDialog
+      open={apiFolderScriptDialogOpen()}
+      onOpenChange={(o) => apiFolderScriptDialogOpen.set(o)}
+      title={`目录公共脚本 · ${folder()?.name ?? "未选择"}`}
+      widthClass="w-[680px] max-w-[95%]"
+    >
+      <View class="flex-col gap-2.5">
+        <View class="flex-row items-center justify-between gap-2">
+          <AppleSegmented<"pre" | "post">
+            size="sm"
+            class="w-[216px] shrink-0"
+            value={apiFolderScriptPhase()}
+            options={[
+              { value: "pre", label: "前置公共脚本" },
+              { value: "post", label: "后置公共断言" },
+            ]}
+            onChange={(p) => apiFolderScriptPhase.set(p)}
+          />
+          <View class="flex-row items-center gap-1 flex-wrap">
+            {(isPre() ? FOLDER_PRE_TEMPLATES : FOLDER_POST_TEMPLATES).map((tpl) => (
+              <UiButton
+                size="xs"
+                variant="secondary"
+                label={tpl.label}
+                onPress={() => appendTemplate(tpl.code)}
+              />
+            ))}
+          </View>
+        </View>
+
+        <Text class="text-[11.5px] text-[#5C5C62] dark:text-[#98989D]">
+          {isPre()
+            ? "该目录及所有子目录下的接口发包前自动按层级继承执行（先父目录，后子目录，最后单接口脚本）。"
+            : "该目录及所有子目录下的接口收到响应后自动按层级继承执行，适合统一校验响应码或刷新过期 Token。"}
+        </Text>
+
+        <View class="h-[290px] flex-col">
+          {isPre() ? (
+            <ApiCodeEditor
+              value={folder()?.preScript ?? ""}
+              language="javascript"
+              scriptScope="api-pre"
+              softWrap
+              showStatusBar
+              placeholder="// 示例：为整个目录下的接口统一注入 HMAC 签名或登录态 Bearer Token"
+              onChange={({ value }) => {
+                const f = folder();
+                if (f) updateApiFolderScripts(f.id, { preScript: value });
+              }}
+              accessibilityLabel="目录前置公共脚本编辑器"
+            />
+          ) : (
+            <ApiCodeEditor
+              value={folder()?.postScript ?? ""}
+              language="javascript"
+              scriptScope="api-post"
+              softWrap
+              showStatusBar
+              placeholder="// 示例：目录级公共后置断言 ctx.test(...)"
+              onChange={({ value }) => {
+                const f = folder();
+                if (f) updateApiFolderScripts(f.id, { postScript: value });
+              }}
+              accessibilityLabel="目录后置公共脚本编辑器"
+            />
+          )}
+        </View>
+
+        <View class="flex-row justify-end">
+          <UiButton
+            size="sm"
+            variant="primary"
+            label="完成"
+            onPress={() => apiFolderScriptDialogOpen.set(false)}
+          />
+        </View>
       </View>
     </UiDialog>
   );

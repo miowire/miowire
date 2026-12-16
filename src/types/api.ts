@@ -126,6 +126,8 @@ export interface ApiCollectionFolder {
   name: string;
   parentId: string | null;
   expanded: boolean;
+  preScript?: string;
+  postScript?: string;
 }
 
 export interface ApiSavedRequest {

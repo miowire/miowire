@@ -15,6 +15,7 @@ import {
   extractPathParamKeys,
   stripJsonCommentsAndTrailingCommas,
 } from "./apiJsonTools";
+import { resolveDynamicPreviewValue } from "./editorIntelliSense";
 
 let parserSeq = 1;
 export function nextApiId(prefix: string): string {
@@ -180,11 +181,8 @@ export function interpolateTemplatePreview(
     if (Object.prototype.hasOwnProperty.call(globalsMap, k)) {
       return isSecret ? "••••••" : globalsMap[k]!;
     }
-    if (k === "$timestamp") return String(Math.floor(Date.now() / 1000));
-    if (k === "$timestampMs") return String(Date.now());
-    if (k === "$isoTimestamp") return new Date().toISOString();
-    if (k === "$uuid" || k === "$guid") return "<uuid>";
-    if (k === "$randomInt") return "<0..999>";
+    const dyn = resolveDynamicPreviewValue(k);
+    if (dyn !== null) return dyn;
     unresolvedSet.add(k);
     return full;
   });

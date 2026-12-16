@@ -8,7 +8,6 @@ import {
   signal,
 } from "nsh";
 import {
-  AppleCodeEditor,
   AppleNumberInput,
   AppleSegmented,
   AppleSelect,
@@ -33,10 +32,12 @@ import {
   type EditorRef,
   type EditorSearchResult,
 } from "../ui";
+import { ApiCodeEditor } from "../components/ApiCodeEditor";
 import {
   ApiCodeGenDialog,
   ApiCommandPaletteDialog,
   ApiEnvAndCookieDialog,
+  ApiFolderScriptDialog,
   ApiImportDialog,
   ApiProdConfirmDialog,
   ApiResponseDiffDialog,
@@ -85,10 +86,12 @@ import {
   getEnvMap,
   getFolderBreadcrumbPath,
   getGlobalsMap,
+  getInheritedFolderScripts,
   getSecretValuesList,
   getSecretVarKeySet,
   jumpToCaptureFlowFromApi,
   openApiImportDialog,
+  openFolderScriptDialog,
   openResponseDiffModal,
   openSaveAsDialogForTab,
   openSaveDialogForActiveTab,
@@ -109,6 +112,9 @@ import {
   updateActiveUrlWithParamSync,
   updateApiUiPrefs,
 } from "../store/apiStore";
+import {
+  formatJsScript,
+} from "../store/editorIntelliSense";
 import {
   apiMethodColor,
   interpolateTemplatePreview,
@@ -131,8 +137,8 @@ const METHODS: ApiHttpMethod[] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD
 const BODY_MODES: Array<{ value: ApiBodyMode; label: string }> = [
   { value: "none", label: "none" },
   { value: "json", label: "JSON" },
-  { value: "urlencoded", label: "x-www-form" },
-  { value: "multipart", label: "form-data" },
+  { value: "urlencoded", label: "Form" },
+  { value: "multipart", label: "Multi" },
   { value: "raw", label: "Raw" },
 ];
 
@@ -151,7 +157,7 @@ const PRE_SNIPPETS: Array<{ label: string; code: string }> = [
   {
     label: "+ HMAC签名",
     code: [
-      'const ts = Math.floor(Date.now() / 1000).toString();',
+      'const ts = String(ctx.mock.timestamp());',
       'const sig = ctx.crypto.hmacSha256("your-secret", `${ts}:${ctx.request.body || ""}`);',
       'ctx.request.headers.set("X-Timestamp", ts);',
       'ctx.request.headers.set("X-Signature", sig);',
@@ -159,12 +165,47 @@ const PRE_SNIPPETS: Array<{ label: string; code: string }> = [
     ].join("\n"),
   },
   {
-    label: "+ MD5随机数",
+    label: "+ OAuth子请求",
     code: [
-      'const nonce = ctx.crypto.uuid();',
-      'ctx.env.set("nonce", nonce);',
-      'ctx.request.headers.set("X-Nonce", nonce);',
-      'ctx.request.headers.set("X-Digest", ctx.crypto.md5(nonce));',
+      '// 异步请求登录接口刷新 Token（await ctx.fetch）',
+      'const res = await ctx.fetch(ctx.env.get("base_url") + "/oauth/token", {',
+      '  method: "POST",',
+      '  body: { grant_type: "client_credentials" },',
+      "});",
+      "const tok = res.json()?.access_token;",
+      'if (tok) ctx.env.set("token", tok);',
+    ].join("\n"),
+  },
+  {
+    label: "+ AES-CBC加密",
+    code: [
+      'const cipher = ctx.crypto.aesEncrypt(ctx.request.body || "", "0123456789abcdef", {',
+      '  mode: "cbc",',
+      '  iv: "abcdef9876543210",',
+      '  outputEncoding: "base64",',
+      "});",
+      "ctx.request.setJson({ cipher });",
+    ].join("\n"),
+  },
+  {
+    label: "+ JWT签发",
+    code: [
+      'const jwt = ctx.crypto.jwtSign({ sub: "user_1", role: "admin" }, "my-jwt-secret", {',
+      '  alg: "HS256",',
+      "  expiresInSec: 3600,",
+      "});",
+      'ctx.request.headers.set("Authorization", "Bearer " + jwt);',
+    ].join("\n"),
+  },
+  {
+    label: "+ Mock随机",
+    code: [
+      "ctx.request.setJson({",
+      "  id: ctx.mock.uuid(),",
+      "  name: ctx.mock.cnName(),",
+      "  phone: ctx.mock.cnPhone(),",
+      "  email: ctx.mock.email(),",
+      "});",
     ].join("\n"),
   },
 ];
@@ -186,6 +227,16 @@ const POST_SNIPPETS: Array<{ label: string; code: string }> = [
       "if (tok) {",
       '  ctx.env.set("token", tok);',
       '  console.log("已写入运行时变量 {{token}}");',
+      "}",
+    ].join("\n"),
+  },
+  {
+    label: "+ 校验JWT",
+    code: [
+      'const tok = ctx.response.json()?.token;',
+      'if (tok) {',
+      '  const check = ctx.crypto.jwtVerify(tok, "my-jwt-secret");',
+      '  ctx.test("JWT 有效", () => ctx.expect(check.valid).toBe(true));',
       "}",
     ].join("\n"),
   },
@@ -416,7 +467,7 @@ export function ApiLabPage() {
         <View class={`h-[32px] px-2.5 border-b ${borderCls} flex-row items-center justify-between gap-2 shrink-0`}>
           <AppleSegmented<ApiBodyMode>
             size="sm"
-            class="w-[376px] max-w-full"
+            class="w-[336px] max-w-full shrink"
             value={body().mode}
             options={BODY_MODES}
             onChange={(mode) =>
@@ -427,17 +478,15 @@ export function ApiLabPage() {
             }
           />
           {body().mode === "json" && (
-            <View class="flex-row items-center gap-2 shrink-0">
-              <Text class="text-[10.5px] text-[#8E8E93]">发包时自动剥离 // 注释</Text>
-              <UiButton
-                size="xs"
-                variant="secondary"
-                icon="code"
-                label="格式化"
-                accessibilityLabel="格式化 JSON 请求体"
-                onPress={formatActiveJsonBody}
-              />
-            </View>
+            <UiButton
+              size="xs"
+              variant="secondary"
+              icon="code"
+              label="格式化"
+              accessibilityLabel="格式化 JSON 请求体"
+              class="shrink-0"
+              onPress={formatActiveJsonBody}
+            />
           )}
         </View>
 
@@ -457,15 +506,17 @@ export function ApiLabPage() {
             valuePlaceholder="字段值（支持 {{变量}}）"
           />
         ) : (
-          <View class="flex-1 min-h-0 flex-col">
-            <AppleCodeEditor
+          <View class="flex-1 min-h-0 flex-col p-1.5">
+            <ApiCodeEditor
               value={body().rawText}
               language={body().mode === "json" ? "json" : "text"}
+              enableTemplateVars
+              showStatusBar
               softWrap
               placeholder={
                 body().mode === "json"
-                  ? '{\n  // 支持在此写注释，发包时自动清理\n  "name": "{{$uuid}}"\n}'
-                  : "输入原始请求体文本…"
+                  ? '{\n  // 支持在此写注释与 {{变量}} 补全/悬停预览\n  "name": "{{$uuid}}"\n}'
+                  : "输入原始请求体文本（支持 {{变量}} 补全）…"
               }
               onChange={({ value }) =>
                 updateActiveDraft((prev) => ({
@@ -912,6 +963,10 @@ export function ApiLabPage() {
   const renderRequestScriptsEditor = () => {
     const isPre = () => tab().scriptPhase === "pre";
     const snippets = () => (isPre() ? PRE_SNIPPETS : POST_SNIPPETS);
+    const savedReq = () =>
+      tab().savedId ? apiSavedRequests().find((r) => r.id === tab().savedId) : undefined;
+    const inheritedInfo = () => getInheritedFolderScripts(savedReq()?.folderId);
+
     const appendSnippet = (code: string) => {
       updateActiveDraft((prev) => {
         const cur = isPre() ? prev.preScript : prev.postScript;
@@ -920,64 +975,110 @@ export function ApiLabPage() {
       });
     };
 
+    const formatActiveScript = () => {
+      updateActiveDraft((prev) => {
+        const cur = isPre() ? prev.preScript : prev.postScript;
+        const formatted = formatJsScript(cur);
+        return isPre() ? { ...prev, preScript: formatted } : { ...prev, postScript: formatted };
+      });
+    };
+
     return (
       <View class="flex-1 min-h-0 flex-col overflow-hidden">
-        <View class={`h-[34px] px-2.5 border-b ${borderCls} flex-row items-center justify-between gap-2 shrink-0`}>
-          <AppleSegmented<"pre" | "post">
-            size="sm"
-            class="w-[152px] shrink-0"
-            value={tab().scriptPhase}
-            options={[
-              { value: "pre", label: "前置脚本" },
-              { value: "post", label: "后置断言" },
-            ]}
-            onChange={(p) => setActiveTabScriptPhase(p)}
-          />
-
-          <Scroll horizontal class="flex-1 min-w-0" contentClass="flex-row items-center justify-end gap-1">
-            {snippets().map((sn) => (
+        <View class={`h-[34px] px-2.5 border-b ${borderCls} flex-row items-center justify-between gap-2 shrink-0 overflow-hidden`}>
+          <View class="flex-row items-center gap-1.5 min-w-0 shrink">
+            <AppleSegmented<"pre" | "post">
+              size="sm"
+              class="w-[144px] shrink-0"
+              value={tab().scriptPhase}
+              options={[
+                { value: "pre", label: "前置脚本" },
+                { value: "post", label: "后置断言" },
+              ]}
+              onChange={(p) => setActiveTabScriptPhase(p)}
+            />
+            {inheritedInfo().folderNames.length > 0 && savedReq()?.folderId && (
               <View
                 role="button"
                 accessible
-                accessibilityLabel={sn.label}
-                onPress={() => appendSnippet(sn.code)}
-                class="h-[21px] px-2 rounded-[5px] bg-black/[0.04] hover:bg-black/[0.08] dark:bg-white/[0.06] dark:hover:bg-white/[0.11] items-center justify-center shrink-0"
+                accessibilityLabel="查看继承的目录公共脚本"
+                onPress={() => openFolderScriptDialog(savedReq()!.folderId!, tab().scriptPhase)}
+                class="px-1.5 py-0.5 rounded-[5px] bg-[#007AFF]/10 dark:bg-[#0A84FF]/18 shrink-0"
               >
-                <Text class="text-[10.5px] font-medium text-[#515156] dark:text-[#AEAEB2] shrink-0">
-                  {sn.label}
+                <Text class="text-[10px] font-medium text-[#007AFF] dark:text-[#64D2FF] whitespace-nowrap">
+                  继承 {inheritedInfo().folderNames.length} 目录脚本
                 </Text>
               </View>
-            ))}
-          </Scroll>
+            )}
+          </View>
+
+          <View class="flex-row items-center gap-1.5 shrink-0">
+            <UiMenu
+              align="end"
+              placement="bottom"
+              popupClass="min-w-[200px]"
+              trigger={
+                <View
+                  role="button"
+                  accessible
+                  accessibilityLabel="插入脚本代码模板"
+                  class="h-[22px] px-2 rounded-[6px] bg-black/[0.04] hover:bg-black/[0.08] dark:bg-white/[0.07] dark:hover:bg-white/[0.12] flex-row items-center gap-1"
+                >
+                  <Icon name="zap" size={11} color={dark() ? "#64D2FF" : "#007AFF"} />
+                  <Text class="text-[11px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+                    代码模板
+                  </Text>
+                  <Icon name="chevronDown" size={10} color={dark() ? "#98989D" : "#5C5C62"} />
+                </View>
+              }
+            >
+              {snippets().map((sn) => (
+                <UiMenuItem
+                  label={sn.label}
+                  icon="code"
+                  onSelect={() => appendSnippet(sn.code)}
+                />
+              ))}
+            </UiMenu>
+            <UiButton
+              size="xs"
+              variant="secondary"
+              icon="code"
+              label="格式化"
+              accessibilityLabel="格式化脚本代码"
+              onPress={formatActiveScript}
+            />
+          </View>
         </View>
 
-        <View class="flex-1 min-h-0 p-2 flex-col gap-1.5">
+        <View class="flex-1 min-h-0 p-2 flex-col">
           {isPre() ? (
-            <AppleCodeEditor
+            <ApiCodeEditor
               value={draft().preScript}
               language="javascript"
+              scriptScope="api-pre"
               softWrap
-              placeholder="// 在发包前执行（QuickJS 沙箱）：可用 ctx.request / ctx.env / ctx.crypto.hmacSha256 / console.log"
+              showStatusBar
+              placeholder="// 支持 async/await、await ctx.fetch(...)、ctx.crypto (AES/RSA/JWT/HMAC)、ctx.mock、ctx.env；输入 ctx. 触发补全"
               onChange={({ value }) =>
                 updateActiveDraft((prev) => ({ ...prev, preScript: value }))
               }
               accessibilityLabel="接口调试前置脚本编辑器"
             />
           ) : (
-            <AppleCodeEditor
+            <ApiCodeEditor
               value={draft().postScript}
               language="javascript"
+              scriptScope="api-post"
               softWrap
-              placeholder="// 在收到响应后执行：可用 ctx.response.json() / ctx.env.set(...) / ctx.test(name, () => ctx.expect(...))"
+              showStatusBar
+              placeholder="// 支持 async/await、ctx.response.json()、ctx.env.set(...)、ctx.test(name, async () => ...)"
               onChange={({ value }) =>
                 updateActiveDraft((prev) => ({ ...prev, postScript: value }))
               }
               accessibilityLabel="接口调试后置断言编辑器"
             />
           )}
-          <Text class="text-[10.5px] text-[#5C5C62] dark:text-[#8E8E93] px-0.5 truncate">
-            内置 quickjs-jit 沙箱（独立工作线程，单次 3s 超时，ctx.env.set 写入会话级运行时变量）
-          </Text>
         </View>
       </View>
     );
@@ -988,7 +1089,7 @@ export function ApiLabPage() {
       <Text class="text-[11.5px] font-medium text-[#5C5C62] dark:text-[#98989D]">
         接口文档备注（Markdown）
       </Text>
-      <AppleCodeEditor
+      <ApiCodeEditor
         value={draft().docs}
         language="markdown"
         softWrap
@@ -1052,10 +1153,11 @@ export function ApiLabPage() {
             </View>
           </View>
 
-          <View class="h-[88px]">
-            <AppleCodeEditor
+          <View class="h-[96px] flex-col">
+            <ApiCodeEditor
               value={apiWsComposeText()}
               language="json"
+              enableTemplateVars
               softWrap
               placeholder='{"type":"subscribe","channel":"ticker"}'
               onChange={({ value }) => apiWsComposeText.set(value)}
@@ -1505,8 +1607,8 @@ export function ApiLabPage() {
                       </View>
                     )}
 
-                    <View class="h-[260px]">
-                      <AppleCodeEditor
+                    <View class="h-[260px] flex-col">
+                      <ApiCodeEditor
                         value={aiSse.content || aggregateSseData(r.sseEvents)}
                         language="markdown"
                         readOnly
@@ -1516,8 +1618,8 @@ export function ApiLabPage() {
                     </View>
                   </Scroll>
                 ) : sseViewMode() === "raw" ? (
-                  <View class="flex-1 min-h-0 p-2">
-                    <AppleCodeEditor
+                  <View class="flex-1 min-h-0 p-2 flex-col">
+                    <ApiCodeEditor
                       value={aggregateSseData(r.sseEvents)}
                       language="markdown"
                       readOnly
@@ -1561,7 +1663,7 @@ export function ApiLabPage() {
                 </Text>
               </Scroll>
             ) : (
-              <AppleCodeEditor
+              <ApiCodeEditor
                 ref={(ref) => {
                   respEditorRef = ref;
                 }}
@@ -1569,8 +1671,8 @@ export function ApiLabPage() {
                 language={bodyLang()}
                 readOnly
                 softWrap={respBodyWrap()}
-                search={respSearchQuery().trim() ? { query: respSearchQuery().trim() } : null}
-                onSearchChange={({ result }) => respSearchResult.set(result)}
+                externalSearch={respSearchQuery().trim() ? { query: respSearchQuery().trim() } : null}
+                onExternalSearchChange={(result) => respSearchResult.set(result)}
                 accessibilityLabel="API 响应体代码视图"
               />
             )}
@@ -1703,8 +1805,8 @@ export function ApiLabPage() {
                 <Text class="text-[11px] font-semibold text-[#5C5C62] dark:text-[#AEAEB2]">
                   实际发送请求体
                 </Text>
-                <View class="h-[150px]">
-                  <AppleCodeEditor
+                <View class="h-[150px] flex-col">
+                  <ApiCodeEditor
                     value={wireShowSecrets() ? r.requestBodySent : maskSecretText(r.requestBodySent, secrets)}
                     language={r.requestBodySent.trim().startsWith("{") ? "json" : "text"}
                     readOnly
@@ -1847,7 +1949,7 @@ export function ApiLabPage() {
                 <UiContextMenu
                   trigger={
                     <View
-                      class={`h-full max-w-[200px] pl-2.5 pr-1.5 flex-row items-center gap-1 border-r ${borderCls} relative transition-colors shrink-0 ${
+                      class={`h-full w-[184px] max-w-[184px] pl-2.5 pr-1.5 flex-row items-center gap-1 border-r ${borderCls} relative transition-colors shrink-0 overflow-hidden ${
                         selected()
                           ? "bg-white/75 dark:bg-[#1E1E22]"
                           : "bg-black/[0.015] dark:bg-white/[0.02] opacity-80 hover:opacity-100 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
@@ -1864,7 +1966,7 @@ export function ApiLabPage() {
                         accessible
                         accessibilityLabel={tItem.draft.name}
                         onPress={() => activeApiTabId.set(tItem.tabId)}
-                        class="flex-1 min-w-0 flex-row items-center gap-1.5"
+                        class="flex-1 min-w-0 flex-row items-center gap-1.5 overflow-hidden"
                       >
                         <Text
                           class="w-[30px] text-[10px] font-bold shrink-0"
@@ -1873,7 +1975,7 @@ export function ApiLabPage() {
                           {tItem.draft.method}
                         </Text>
                         <Text
-                          class={`text-[11.5px] truncate min-w-0 ${
+                          class={`text-[11.5px] truncate flex-1 min-w-0 ${
                             selected()
                               ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
                               : "font-medium text-[#5C5C62] dark:text-[#98989D]"
@@ -2531,6 +2633,7 @@ export function ApiLabPage() {
       <ApiProdConfirmDialog />
       <ApiResponseDiffDialog />
       <ApiCommandPaletteDialog />
+      <ApiFolderScriptDialog />
     </View>
   );
 }

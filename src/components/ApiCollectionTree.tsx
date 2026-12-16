@@ -14,6 +14,7 @@ import {
   expandAncestorsOfFolder,
   isDescendantOrSelfFolder,
   moveApiTreeNode,
+  openFolderScriptDialog,
   openSavedRequestInTab,
   renameApiFolder,
   renameSavedApiRequest,
@@ -450,6 +451,11 @@ export function ApiCollectionTree() {
                                 >
                                   <Icon name="plus" size={10} color={dark() ? "#98989D" : "#5C5C62"} />
                                 </View>
+                                {Boolean(f.preScript?.trim() || f.postScript?.trim()) && (
+                                  <Text class="text-[9.5px] font-mono font-bold text-[#007AFF] dark:text-[#64D2FF] px-0.5">
+                                    fx
+                                  </Text>
+                                )}
                                 <Text class="text-[10px] text-[#8E8E93] px-0.5" style={TABULAR_NUMS_STYLE}>
                                   {item.reqCount}
                                 </Text>
@@ -484,6 +490,11 @@ export function ApiCollectionTree() {
                           createNewRequestInFolder(f.id, "GET");
                           if (activeTab() === "settings") switchAppMode("api");
                         }}
+                      />
+                      <UiMenuItem
+                        label="目录公共脚本…"
+                        icon="code"
+                        onSelect={() => openFolderScriptDialog(f.id, "pre")}
                       />
                       <UiMenuItem
                         label="重命名"

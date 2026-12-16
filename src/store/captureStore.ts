@@ -57,6 +57,16 @@ export interface CaptureUiPrefs {
   inspectorSize: number;
 }
 
+export interface CaptureScriptRuleConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  urlPattern: string;
+  methods: string[];
+  phase: "request" | "response" | "both";
+  script: string;
+}
+
 export interface CaptureClientConfig {
   port: number;
   systemProxy: boolean;
@@ -71,6 +81,7 @@ export interface CaptureClientConfig {
   upstreamBypass: string[];
   bypassHosts: string[];
   maxFlows: number;
+  scriptRules: CaptureScriptRuleConfig[];
 }
 
 export const CAPTURE_STORAGE_KEY = "miowire.capture.v1";
@@ -89,6 +100,7 @@ export const DEFAULT_CAPTURE_CONFIG: CaptureClientConfig = {
   upstreamBypass: ["localhost", "127.*"],
   bypassHosts: ["*.apple.com", "*.icloud.com", "*.1password.com"],
   maxFlows: 5000,
+  scriptRules: [],
 };
 
 const DEFAULT_CAPTURE_STATUS: CaptureStatus = {
@@ -136,6 +148,8 @@ export const captureSort = signal<DataTableSort>({ key: "id", direction: "descen
 export const detectedUpstreams = signal<DetectedUpstreamProxy[]>([]);
 export const caDialogOpen = signal<boolean>(false);
 export const upstreamDialogOpen = signal<boolean>(false);
+export const captureScriptDialogOpen = signal<boolean>(false);
+export const selectedCaptureScriptId = signal<string | null>(null);
 export const harImportDialogOpen = signal<boolean>(false);
 export const replayDialogOpen = signal<boolean>(false);
 export const replayBusy = signal<boolean>(false);
@@ -191,6 +205,20 @@ function sanitizeConfig(raw: Partial<CaptureClientConfig> | null | undefined): C
       typeof raw.maxFlows === "number" && raw.maxFlows >= 100 && raw.maxFlows <= 20000
         ? Math.round(raw.maxFlows)
         : 5000,
+    scriptRules: Array.isArray(raw.scriptRules)
+      ? raw.scriptRules.map((r, i) => ({
+          id: typeof r?.id === "string" && r.id ? r.id : `cap_rule_${Date.now()}_${i}`,
+          name: typeof r?.name === "string" && r.name.trim() ? r.name : "抓包重写规则",
+          enabled: typeof r?.enabled === "boolean" ? r.enabled : true,
+          urlPattern: typeof r?.urlPattern === "string" ? r.urlPattern : "*",
+          methods: Array.isArray(r?.methods) ? r.methods.map((m) => String(m).toUpperCase()).filter(Boolean) : [],
+          phase:
+            r?.phase === "response" || r?.phase === "both" || r?.phase === "request"
+              ? r.phase
+              : "both",
+          script: typeof r?.script === "string" ? r.script : "",
+        }))
+      : [],
   };
 }
 
@@ -417,6 +445,44 @@ export function updateCaptureConfigAction(patch: Partial<CaptureClientConfig>): 
     }
   } catch {
     // Ignore in non-native environments
+  }
+}
+
+export function addCaptureScriptRule(initial?: Partial<CaptureScriptRuleConfig>): CaptureScriptRuleConfig {
+  const rule: CaptureScriptRuleConfig = {
+    id: `cap_rule_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    name: initial?.name?.trim() || `抓包脚本 #${captureConfig().scriptRules.length + 1}`,
+    enabled: initial?.enabled ?? true,
+    urlPattern: initial?.urlPattern ?? "*",
+    methods: initial?.methods ?? [],
+    phase: initial?.phase ?? "both",
+    script:
+      initial?.script ??
+      [
+        "async function onRequest(ctx) {",
+        '  // 示例：注入请求头或调用 ctx.respond({ status: 200, json: { mocked: true } })',
+        '  ctx.request.headers.set("X-MioWire-Proxy", "1");',
+        "}",
+      ].join("\n"),
+  };
+  updateCaptureConfigAction({ scriptRules: [rule, ...captureConfig().scriptRules] });
+  selectedCaptureScriptId.set(rule.id);
+  return rule;
+}
+
+export function updateCaptureScriptRule(
+  ruleId: string,
+  patch: Partial<CaptureScriptRuleConfig>,
+): void {
+  const next = captureConfig().scriptRules.map((r) => (r.id === ruleId ? { ...r, ...patch } : r));
+  updateCaptureConfigAction({ scriptRules: next });
+}
+
+export function deleteCaptureScriptRule(ruleId: string): void {
+  const next = captureConfig().scriptRules.filter((r) => r.id !== ruleId);
+  updateCaptureConfigAction({ scriptRules: next });
+  if (selectedCaptureScriptId() === ruleId) {
+    selectedCaptureScriptId.set(next[0]?.id ?? null);
   }
 }
 

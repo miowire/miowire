@@ -12,7 +12,10 @@ pub mod script;
 pub mod store;
 pub mod ws_sse;
 
-pub use api_client::{ApiExecuteInput, ApiExecuteOutput, WsConnectInput, WsSessionSnapshot, interpolate_template};
+pub use api_client::{
+    ApiExecuteInput, ApiExecuteOutput, NamedScriptStage, WsConnectInput, WsSessionSnapshot,
+    interpolate_template,
+};
 pub use ca::{CaAuthority, CaMetadata, ensure_rustls_crypto_provider};
 pub use platform::{
     DetectedUpstream, PlatformCertStore, PlatformProcessLookup, PlatformProxyConfig, ProcessIdentity,
@@ -20,13 +23,18 @@ pub use platform::{
 };
 pub use proxy::{ProxyController, ReplayRequest};
 pub use script::{
+    CaptureMockResponse, CaptureRequestScriptInput, CaptureRequestScriptOutput,
+    CaptureResponseScriptInput, CaptureResponseScriptOutput, JsSyntaxDiagnostic,
     PostResponseScriptInput, PostResponseScriptOutput, PreRequestScriptError,
-    PreRequestScriptInput, PreRequestScriptOutput, ScriptAssertionEntry, ScriptLogEntry,
-    run_post_response_script, run_pre_request_script,
+    PreRequestScriptInput, PreRequestScriptOutput, ScriptAssertionEntry, ScriptHttpFetcher,
+    ScriptLogEntry, ScriptSubRequest, ScriptSubResponse, resolve_dynamic_template_expr,
+    run_capture_request_script, run_capture_response_script, run_post_response_script,
+    run_pre_request_script, validate_js_script,
 };
 pub use store::{
-    BodyPayloadView, CaptureConfig, CaptureStore, FacetCount, FlowDetail, FlowListResult, FlowQuery,
-    FlowSummary, FlowTiming, HeaderEntry, default_spool_dir, host_matches_pattern,
+    BodyPayloadView, CaptureConfig, CaptureScriptRule, CaptureStore, FacetCount, FlowDetail,
+    FlowListResult, FlowQuery, FlowSummary, FlowTiming, HeaderEntry, default_spool_dir,
+    host_matches_pattern,
 };
 pub use ws_sse::{SseEventRecord, SseStreamParser, WsFrameParser, WsFrameRecord};
 
@@ -651,6 +659,7 @@ mod tests {
             env: Default::default(),
             globals: Default::default(),
             timeout_ms: 2000,
+            fetcher: None,
         })
         .unwrap();
 
@@ -671,6 +680,7 @@ mod tests {
             env: Default::default(),
             globals: Default::default(),
             timeout_ms: 120,
+            fetcher: None,
         })
         .unwrap_err();
         assert!(start.elapsed().as_millis() < 2000);
@@ -827,6 +837,318 @@ mod tests {
         assert!(got_echo, "did not receive WebSocket echo frame");
         assert!(ctrl.ws_disconnect(&ws_conn.session_id));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn script_crypto_aes_gcm_rsa_jwt_mock_async_fetch_and_validator() {
+        let dir = temp_dir("script_full");
+        let ctrl = ProxyController::new(&dir.join("ca"), dir.join("spool")).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // Spawn local origin server acting as OAuth token endpoint + protected API + echo
+        let origin_port = rt.block_on(spawn_http_origin(|req| async move {
+            let path = req.uri().path().to_owned();
+            if path == "/oauth/token" {
+                let body = r#"{"access_token":"tok_oauth_live_999","expires_in":3600}"#;
+                return hyper::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+                    .unwrap();
+            }
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let folder_hdr = req
+                .headers()
+                .get("x-folder-stage")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let body = serde_json::json!({
+                "path": path,
+                "auth": auth,
+                "folder": folder_hdr,
+            })
+            .to_string();
+            hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+                .unwrap()
+        }));
+
+        // Disposable 2048-bit RSA PKCS#8 + SPKI test pair (test fixture only)
+        let priv_pem = concat!(
+            "-----BEGIN ",
+            "PRIVATE KEY-----\n",
+            "MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQDWQsvr//5BBjzG\n",
+            "hMU5ZHQekqo5PLY9T+l3yHsRdUvrjUWly7i2S4g9LihSKjnmWADE2+0jIXgUDE9a\n",
+            "h4ovSt9QSLRWCPWn/AbUQH4oXrGHUNBKMYwZaKsSpQKLvGV6jG8xC2KO6BtqJCHL\n",
+            "eRegZn/PYphBkBk5I9Pq4tKKDCWffnIEMhdh4iRIPW1JLAh8LqFzyAjffiIAqVMZ\n",
+            "Mywxh36W+/1XOhL5sSvyxFcNC0WETwN8eS2uuXTSJRvt7h67eiZfwHt5PBHpuQl4\n",
+            "KwdPkQD7/KM8tRHEjjee2QH1zR/QW0pZeGDjckbDeHayLyWm5r3v9unR4K3NbWDI\n",
+            "E+o4w/MFAgMBAAECggEAQnVlm0ZELxcoMstsAWlPO0xy0F4siMgIusbMpZWkfuPK\n",
+            "/qo6GRFEqPVwPEwsuW4Cjw1IeOUgwdcvpfz0t8aZjeV/SlBtIjXiSGPYvdzhY/+F\n",
+            "G/5SXm9A4P+d0ooVT/XPZ38IixsjpcCfWuWslmw0qLcEUxHHQRoD2Y+RjpBF+zpD\n",
+            "1rX3PonperO3D8Z7CGflTFa6njK8vTw8BOvAKn13fJ04pNTu9OmLMam1soeALHHb\n",
+            "hmJJT4hSWy2Aj10bHI2+joSu8bISya16T26xJKSJfok2cnGeDkL0fAbsLq2N9RO9\n",
+            "PS3W+fKA/BPsCQA6hFnIEHgMuQ26QLXYNSDeBXC14QKBgQD2tf4gIaGuIzhIn68q\n",
+            "X2yn0HnylI1GWepCP0hn0Wqp8puue7ldlM6hWjNSeoCsq0W2qCK7McLmUBHQzu1G\n",
+            "auCjEzKxnK5Px1ilKu7w1MWVPyXU4WepcoPBsNgLjapwtMWnQ+pQCSTeztfquPi8\n",
+            "YA3MwQB3/KDMj1hJsp9XnkhqNwKBgQDeVAYM9K0rB4lNUfgL93G1RxH0LY5KLAX5\n",
+            "94ovy3BTW0ZZgsZHDVQu+dO4jiTOzISdoEdWwnVf0V2ZI6rGdir0FTPaTcgI6ab3\n",
+            "OxZmogPDJeKH40+eHwy+R4aNJ9YoecMlVubFspbQcucrZSkRd8G27EQoEl9fTC+T\n",
+            "RLFIrQk+owKBgQC2AuJvFiDP9g/qFFUIr8nbrMSrIMlxY5ieM03Zufg1VVVhzsmc\n",
+            "rtIa3A8NBG+1883EyhqFfFrLy7q5EFChKOx9owY9XtiC5xERGbGaX389co8YlQsD\n",
+            "SgbGeQ+KxoM+Dz/a/RH65iQbdQJ6muh3IW5M5v7PhsOi5wY9qNhBrfbC1QKBgQDG\n",
+            "Y1PC29JqQx9Rz4L3qqXcjL6IlN4TcZUjqK+2VmK0/w2Xcgpb/JjSEjvKw4w0vGrZ\n",
+            "/Nurn3n9NmW+8QTCc0+A3iqW8jE9QsGqex9SFeAlkvjBKSUyg6JraIe4DYQcOgrY\n",
+            "luL2JpZNCzscjfhHjgVdpRZsa3iPIPyS/Qj1QPKu4QKBgQDax/sqwaO23MgVyRrq\n",
+            "B9rzV0vGCXoVynzcbEt3VePq+pDYmxO4CoygoH9s4SwFc61RNkzHfIaAU5bSI11a\n",
+            "HZenndG/LfOZih+eeKiFWaeOREn8tFc9FzuczgVj1z/l5yxdXKPOier4+aS0vd83\n",
+            "8E6IzhBeHoiWJ1yMDAUg+eJruw==\n",
+            "-----END ",
+            "PRIVATE KEY-----\n"
+        )
+        .to_owned();
+        let pub_b64 = concat!(
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1kLL6//+QQY8xoTFOWR0",
+            "HpKqOTy2PU/pd8h7EXVL641Fpcu4tkuIPS4oUio55lgAxNvtIyF4FAxPWoeKL0rf",
+            "UEi0Vgj1p/wG1EB+KF6xh1DQSjGMGWirEqUCi7xleoxvMQtijugbaiQhy3kXoGZ/",
+            "z2KYQZAZOSPT6uLSigwln35yBDIXYeIkSD1tSSwIfC6hc8gI334iAKlTGTMsMYd+",
+            "lvv9VzoS+bEr8sRXDQtFhE8DfHktrrl00iUb7e4eu3omX8B7eTwR6bkJeCsHT5EA",
+            "+/yjPLURxI43ntkB9c0f0FtKWXhg43JGw3h2si8lpua97/bp0eCtzW1gyBPqOMPz",
+            "BQIDAQAB"
+        )
+        .to_owned();
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("priv_pem".to_owned(), priv_pem);
+        env.insert("pub_b64".to_owned(), pub_b64);
+        env.insert("origin".to_owned(), format!("http://127.0.0.1:{origin_port}"));
+
+        // Multi-stage isolated folder scripts (`const` reuse must NOT collide!) + async ctx.fetch + pm.sendRequest + Crypto + Mock
+        let res = ctrl.execute_api_request(ApiExecuteInput {
+            request_token: "script_full_1".to_owned(),
+            method: "POST".to_owned(),
+            url: "{{origin}}/v2/items?ts={{$timestamp}}&rnd={{randomInt(10, 20)}}".to_owned(),
+            headers: vec![],
+            body: r#"{"uid":"{{$uuid}}","phone":"{{$cnPhone}}","email":"{{$randomEmail}}"}"#.to_owned(),
+            env,
+            pre_scripts: vec![
+                NamedScriptStage {
+                    label: "Auth 目录".to_owned(),
+                    script: r#"
+                        const sharedName = "folder-auth";
+                        const tokenRes = await ctx.fetch(ctx.env.get("origin") + "/oauth/token", { method: "POST" });
+                        const tok = tokenRes.json().access_token;
+                        ctx.env.set("oauth_tok", tok);
+                        ctx.request.headers.set("X-Folder-Stage", sharedName);
+                    "#
+                    .to_owned(),
+                },
+            ],
+            pre_script: r#"
+                const sharedName = "req-stage";
+                await ctx.sleep(10);
+                const tok = ctx.env.get("oauth_tok");
+                ctx.request.headers.set("Authorization", "Bearer " + tok);
+
+                // Full Crypto verification (SHA512, HMAC-SHA512, AES-128-CBC, AES-256-GCM, RSA-SHA256, JWT HS256 & RS256)
+                const s512 = ctx.crypto.sha512("abc");
+                const h512 = ctx.crypto.hmacSha512("k", "m");
+                const h1 = ctx.crypto.hmacSha1("k", "m");
+                const hmd5 = ctx.crypto.hmacMd5("k", "m");
+
+                const aesKey = "0123456789abcdef";
+                const aesIv = "abcdef9876543210";
+                const cbcCipher = ctx.crypto.aesEncrypt("hello-miowire-cbc", aesKey, { mode: "cbc", iv: aesIv });
+                const cbcPlain = ctx.crypto.aesDecrypt(cbcCipher, aesKey, { mode: "cbc", iv: aesIv });
+
+                const gcmKey = "0123456789abcdef0123456789abcdef";
+                const gcmIv = "123456789012";
+                const gcmCipher = ctx.crypto.aesEncrypt("hello-gcm", gcmKey, { mode: "gcm", iv: gcmIv, aad: "v2" });
+                const gcmPlain = ctx.crypto.aesDecrypt(gcmCipher, gcmKey, { mode: "gcm", iv: gcmIv, aad: "v2" });
+
+                const priv = ctx.env.get("priv_pem");
+                const pubB64 = ctx.env.get("pub_b64");
+                const rsaSig = ctx.crypto.rsaSignSha256(priv, "payload-data");
+                const rsaOk = ctx.crypto.rsaVerifySha256(pubB64, "payload-data", rsaSig);
+
+                const hsJwt = ctx.crypto.jwtSign({ sub: "u1" }, "jwt-sec", { alg: "HS256", expiresInSec: 300 });
+                const hsVer = ctx.crypto.jwtVerify(hsJwt, "jwt-sec");
+                const rsJwt = ctx.crypto.jwtSign({ sub: "u2" }, priv, { alg: "RS256" });
+                const rsVer = ctx.crypto.jwtVerify(rsJwt, pubB64);
+
+                const mockPhone = ctx.mock.cnPhone();
+                const picked = ctx.mock.pick(["alpha", "beta"]);
+                ctx.env.set("crypto_summary", JSON.stringify({
+                    s512Len: s512.length,
+                    h512Len: h512.length,
+                    h1Len: h1.length,
+                    hmd5Len: hmd5.length,
+                    cbcPlain,
+                    gcmPlain,
+                    rsaOk,
+                    hsValid: hsVer.valid,
+                    hsSub: hsVer.payload.sub,
+                    rsValid: rsVer.valid,
+                    rsSub: rsVer.payload.sub,
+                    mockPhoneOk: /^1\d{10}$/.test(mockPhone),
+                    pickedOk: picked === "alpha" || picked === "beta",
+                    sharedName,
+                }));
+            "#
+            .to_owned(),
+            post_script: r#"
+                const summary = JSON.parse(ctx.env.get("crypto_summary"));
+                const respJson = ctx.response.json();
+                ctx.test("async folder auth + request auth", () => {
+                    ctx.expect(respJson.folder).toBe("folder-auth");
+                    ctx.expect(respJson.auth).toBe("Bearer tok_oauth_live_999");
+                });
+                ctx.test("crypto suite valid", async () => {
+                    await sleep(5);
+                    ctx.expect(summary.s512Len).toBe(128);
+                    ctx.expect(summary.h512Len).toBe(128);
+                    ctx.expect(summary.h1Len).toBe(40);
+                    ctx.expect(summary.hmd5Len).toBe(32);
+                    ctx.expect(summary.cbcPlain).toBe("hello-miowire-cbc");
+                    ctx.expect(summary.gcmPlain).toBe("hello-gcm");
+                    ctx.expect(summary.rsaOk).toBe(true);
+                    ctx.expect(summary.hsValid).toBe(true);
+                    ctx.expect(summary.hsSub).toBe("u1");
+                    ctx.expect(summary.rsValid).toBe(true);
+                    ctx.expect(summary.rsSub).toBe("u2");
+                    ctx.expect(summary.mockPhoneOk).toBe(true);
+                    ctx.expect(summary.pickedOk).toBe(true);
+                });
+                await new Promise((resolve) => {
+                    pm.sendRequest(ctx.env.get("origin") + "/oauth/token", (err, sub) => {
+                        ctx.env.set("pm_cb_ok", !err && sub.json().access_token === "tok_oauth_live_999" ? "yes" : "no");
+                        resolve();
+                    });
+                });
+            "#
+            .to_owned(),
+            ..Default::default()
+        });
+
+        assert!(res.ok, "script_full error: {:?}", res.error);
+        assert!(res.unresolved_vars.is_empty(), "unresolved: {:?}", res.unresolved_vars);
+        assert_eq!(res.assertions.len(), 2);
+        assert!(res.assertions.iter().all(|a| a.passed), "assertions failed: {:?}", res.assertions);
+        assert_eq!(
+            res.env_updates.get("pm_cb_ok").and_then(|v| v.as_deref()),
+            Some("yes")
+        );
+
+        // Compile-only syntax checker line/column accuracy
+        assert!(validate_js_script("const ok = 1 + 2;\nconsole.log(ok);").is_none());
+        let diag = validate_js_script("const a = 1;\nconst broken = (\nconst c = 3;").expect("must detect syntax error");
+        assert!(diag.line >= 1 && diag.line <= 2, "unexpected line: {:?}", diag);
+        assert!(!diag.message.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_proxy_script_rules_rewrite_and_mock() {
+        let dir = temp_dir("capture_scripts");
+        let ctrl = ProxyController::new(&dir.join("ca"), dir.join("spool")).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let origin_port = rt.block_on(spawn_http_origin(|req| async move {
+            let x_injected = req
+                .headers()
+                .get("x-script-injected")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let payload = serde_json::json!({
+                "origin": true,
+                "injected": x_injected
+            })
+            .to_string();
+            hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(bytes::Bytes::from(payload)))
+                .unwrap()
+        }));
+
+        let mut cfg = base_test_cfg();
+        cfg.script_rules = vec![
+            CaptureScriptRule {
+                id: "rule_mock".to_owned(),
+                name: "Mock 接口".to_owned(),
+                enabled: true,
+                url_pattern: "*/mock-me*".to_owned(),
+                methods: vec![],
+                phase: "request".to_owned(),
+                script: r#"
+                    ctx.respond({ status: 201, json: { mocked: true, source: "miowire-script" } });
+                "#
+                .to_owned(),
+            },
+            CaptureScriptRule {
+                id: "rule_rewrite".to_owned(),
+                name: "双向改写".to_owned(),
+                enabled: true,
+                url_pattern: "*/rewrite-me*".to_owned(),
+                methods: vec![],
+                phase: "both".to_owned(),
+                script: r#"
+                    function onRequest(ctx) {
+                        ctx.request.headers.set("X-Script-Injected", "req-ok");
+                        console.log("rewrote request");
+                    }
+                    function onResponse(ctx) {
+                        const j = ctx.response.json();
+                        j.patched = "resp-ok";
+                        ctx.response.setJson(j);
+                        console.log("rewrote response");
+                    }
+                "#
+                .to_owned(),
+            },
+        ];
+
+        let proxy_port = ctrl.start(cfg).unwrap();
+
+        rt.block_on(async move {
+            // 1. Hit Mock rule (short-circuits before upstream)
+            let mut s1 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            let r1 = format!("GET http://127.0.0.1:{origin_port}/mock-me HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n");
+            s1.write_all(r1.as_bytes()).await.unwrap();
+            let mut raw1 = Vec::new();
+            s1.read_to_end(&mut raw1).await.unwrap();
+            let txt1 = String::from_utf8_lossy(&raw1);
+            assert!(txt1.contains("201 Created"), "mock status failed: {txt1}");
+            assert!(txt1.contains("miowire-script"), "mock body failed: {txt1}");
+
+            // 2. Hit Both request + response rewrite rule
+            let mut s2 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            let r2 = format!("GET http://127.0.0.1:{origin_port}/rewrite-me HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n");
+            s2.write_all(r2.as_bytes()).await.unwrap();
+            let mut raw2 = Vec::new();
+            s2.read_to_end(&mut raw2).await.unwrap();
+            let txt2 = String::from_utf8_lossy(&raw2);
+            assert!(txt2.contains("\"injected\":\"req-ok\""), "req rewrite failed: {txt2}");
+            assert!(txt2.contains("\"patched\":\"resp-ok\""), "resp rewrite failed: {txt2}");
+        });
+
+        let list = ctrl.store().list(&FlowQuery::default());
+        assert_eq!(list.total_count, 2);
+        let newest_detail = ctrl.store().detail(list.flows[0].id).unwrap();
+        assert_eq!(newest_detail.script_logs.len(), 2);
+
+        ctrl.stop().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

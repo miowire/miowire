@@ -25,11 +25,16 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use crate::api_client::make_script_http_fetcher;
 use crate::ca::CaAuthority;
 use crate::platform::{PlatformProcessLookup, PlatformProxyConfig, ProcessIdentity, current_platform};
+use crate::script::{
+    CaptureRequestScriptInput, CaptureResponseScriptInput, ScriptLogEntry,
+    run_capture_request_script, run_capture_response_script,
+};
 use crate::store::{
-    CaptureConfig, CaptureStore, FlowSummary, FlowTiming, HeaderEntry, MAX_SPOOL_BYTES,
-    current_unix_ms, header_value, host_matches_pattern,
+    CaptureConfig, CaptureScriptRule, CaptureStore, FlowSummary, FlowTiming, HeaderEntry,
+    MAX_SPOOL_BYTES, current_unix_ms, decode_content_encoding, header_value, host_matches_pattern,
 };
 use crate::ws_sse::{SseStreamParser, WsFrameParser};
 
@@ -524,8 +529,8 @@ async fn handle_http_or_ws_request(
     let started = Instant::now();
     let started_ms = current_unix_ms();
 
-    let is_https = tls_authority_override.is_some();
-    let (scheme, authority, path_and_query) = if let Some(ref auth) = tls_authority_override {
+    let mut is_https = tls_authority_override.is_some();
+    let (mut scheme, mut authority, mut path_and_query) = if let Some(ref auth) = tls_authority_override {
         let pq = req
             .uri()
             .path_and_query()
@@ -536,18 +541,12 @@ async fn handle_http_or_ws_request(
         extract_plain_uri_parts(&req)
     };
 
-    let (target_host, target_port) = split_host_port(&authority, if is_https { 443 } else { 80 });
-    let clean_authority = if is_https && authority.ends_with(":443") {
-        &authority[..authority.len() - 4]
-    } else if !is_https && authority.ends_with(":80") {
-        &authority[..authority.len() - 3]
-    } else {
-        authority.as_str()
-    };
-    let url = format!("{scheme}://{clean_authority}{path_and_query}");
-    let method_str = req.method().as_str().to_owned();
+    let (mut target_host, mut target_port) = split_host_port(&authority, if is_https { 443 } else { 80 });
+    let clean_authority = clean_authority_for_scheme(&authority, is_https);
+    let mut url = format!("{scheme}://{clean_authority}{path_and_query}");
+    let mut method_str = req.method().as_str().to_owned();
     let is_ws_upgrade = is_websocket_upgrade(req.headers());
-    let req_headers = collect_headers(req.headers(), None);
+    let mut req_headers = collect_headers(req.headers(), None);
     let (pid, proc_name, proc_path) = proc_tuple(proc_meta.as_ref());
 
     if is_ws_upgrade {
@@ -592,13 +591,187 @@ async fn handle_http_or_ws_request(
         .await;
     }
 
-    let (parts, body) = req.into_parts();
-    let collected = match body.collect().await {
+    let (mut parts, body) = req.into_parts();
+    let mut collected = match body.collect().await {
         Ok(c) => c.to_bytes().to_vec(),
         Err(e) => {
             return error_response(StatusCode::BAD_REQUEST, &format!("read request body failed: {e}"));
         }
     };
+
+    let mut req_script_logs: Vec<ScriptLogEntry> = Vec::new();
+    let matching_req_rules: Vec<CaptureScriptRule> = cfg
+        .script_rules
+        .iter()
+        .filter(|r| capture_rule_matches(r, &method_str, &url, &target_host, "request"))
+        .cloned()
+        .collect();
+
+    if !matching_req_rules.is_empty() {
+        let req_enc = header_value(&req_headers, "content-encoding").to_owned();
+        let req_body_text = if req_enc.is_empty() {
+            String::from_utf8_lossy(&collected).into_owned()
+        } else {
+            String::from_utf8_lossy(&decode_content_encoding(&collected, &req_enc)).into_owned()
+        };
+
+        let rt_handle = tokio::runtime::Handle::current();
+        let fetcher = make_script_http_fetcher(
+            rt_handle,
+            cfg.clone(),
+            shared.listen_port,
+            shared.ca.clone(),
+            true,
+        );
+        let init_method = method_str.clone();
+        let init_url = url.clone();
+        let init_headers = req_headers.clone();
+
+        let script_outcome = tokio::task::spawn_blocking(move || {
+            let mut cur_m = init_method;
+            let mut cur_u = init_url;
+            let mut cur_h = init_headers;
+            let mut cur_b = req_body_text;
+            let mut logs = Vec::new();
+            let mut mock_resp = None;
+
+            for rule in matching_req_rules {
+                let out = run_capture_request_script(CaptureRequestScriptInput {
+                    script: rule.script,
+                    rule_name: rule.name.clone(),
+                    method: cur_m,
+                    url: cur_u,
+                    headers: cur_h,
+                    body: cur_b,
+                    timeout_ms: 3000,
+                    fetcher: Some(fetcher.clone()),
+                });
+                for mut l in out.logs {
+                    l.message = format!("[{}] {}", rule.name, l.message);
+                    logs.push(l);
+                }
+                if let Some(err) = out.script_error {
+                    logs.push(ScriptLogEntry {
+                        level: "error".to_owned(),
+                        message: err,
+                        elapsed_ms: 0,
+                    });
+                }
+                cur_m = out.method;
+                cur_u = out.url;
+                cur_h = out.headers;
+                cur_b = out.body;
+                if out.mock_response.is_some() {
+                    mock_resp = out.mock_response;
+                    break;
+                }
+            }
+            (cur_m, cur_u, cur_h, cur_b, mock_resp, logs)
+        })
+        .await;
+
+        if let Ok((new_m, new_u, new_h, new_b, mock_opt, logs)) = script_outcome {
+            req_script_logs.extend(logs);
+            let new_m_up = new_m.trim().to_ascii_uppercase();
+            if let Ok(parsed_m) = Method::from_bytes(new_m_up.as_bytes()) {
+                method_str = parsed_m.as_str().to_owned();
+                parts.method = parsed_m;
+            }
+            if let Ok(parsed_uri) = new_u.trim().parse::<Uri>() {
+                if let Some(auth) = parsed_uri.authority() {
+                    let s_lc = parsed_uri
+                        .scheme_str()
+                        .unwrap_or(&scheme)
+                        .to_ascii_lowercase();
+                    is_https = s_lc == "https";
+                    scheme = s_lc;
+                    authority = auth.as_str().to_owned();
+                    let (th, tp) = split_host_port(&authority, if is_https { 443 } else { 80 });
+                    target_host = th;
+                    target_port = tp;
+                    path_and_query = parsed_uri
+                        .path_and_query()
+                        .map(|p| p.as_str().to_owned())
+                        .unwrap_or_else(|| "/".to_owned());
+                    let ca_str = clean_authority_for_scheme(&authority, is_https);
+                    url = format!("{scheme}://{ca_str}{path_and_query}");
+                }
+            }
+            req_headers = new_h;
+            rebuild_header_map(&mut parts.headers, &req_headers);
+            if new_b.as_bytes() != collected.as_slice() {
+                collected = new_b.into_bytes();
+                parts.headers.remove(CONTENT_ENCODING);
+                req_headers.retain(|h| !h.name.eq_ignore_ascii_case("content-encoding"));
+            }
+
+            if let Some(mock) = mock_opt {
+                let ct = header_value(&mock.headers, CONTENT_TYPE.as_str()).to_owned();
+                let resp_bytes = mock.body.into_bytes();
+                let flow_id = shared.store.begin_flow(
+                    FlowSummary {
+                        id: 0,
+                        started_at_ms: started_ms,
+                        method: method_str,
+                        scheme,
+                        host: target_host,
+                        path: path_and_query,
+                        url,
+                        status: mock.status,
+                        protocol: "MOCK".to_owned(),
+                        content_type: ct.clone(),
+                        req_bytes: collected.len() as u64,
+                        resp_bytes: resp_bytes.len() as u64,
+                        duration_ms: started.elapsed().as_millis() as u32,
+                        state: "completed".to_owned(),
+                        process_pid: pid,
+                        process_name: proc_name,
+                        process_path: proc_path,
+                        message_count: 0,
+                        error: None,
+                    },
+                    req_headers,
+                    &collected,
+                );
+                if let Some(id) = flow_id {
+                    shared
+                        .store
+                        .set_response_head(id, mock.status, Some("MOCK"), mock.headers.clone(), ct);
+                    shared.store.append_script_logs(id, req_script_logs);
+                    shared.store.complete_flow(
+                        id,
+                        &resp_bytes,
+                        resp_bytes.len() as u64,
+                        FlowTiming {
+                            total_ms: started.elapsed().as_millis() as u32,
+                            ..Default::default()
+                        },
+                        None,
+                    );
+                }
+
+                let mut resp_builder = Response::builder().status(
+                    StatusCode::from_u16(mock.status).unwrap_or(StatusCode::OK),
+                );
+                for h in &mock.headers {
+                    if let (Ok(hn), Ok(hv)) = (
+                        HeaderName::from_bytes(h.name.trim().as_bytes()),
+                        HeaderValue::from_str(h.value.trim()),
+                    ) {
+                        let lc = hn.as_str().to_ascii_lowercase();
+                        if lc != "content-length" && lc != "transfer-encoding" {
+                            resp_builder = resp_builder.header(hn, hv);
+                        }
+                    }
+                }
+                resp_builder = resp_builder.header(http::header::CONTENT_LENGTH, resp_bytes.len().to_string());
+                return resp_builder
+                    .body(full_body(resp_bytes))
+                    .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "mock build failed"));
+            }
+        }
+    }
+
     let mut rebuilt = Request::from_parts(parts, ());
     *rebuilt.uri_mut() = Uri::try_from(path_and_query.as_str()).unwrap_or_else(|_| Uri::from_static("/"));
     let flow_id = shared.store.begin_flow(
@@ -630,6 +803,9 @@ async fn handle_http_or_ws_request(
         req_headers,
         &collected,
     );
+    if let Some(id) = flow_id {
+        shared.store.append_script_logs(id, req_script_logs);
+    }
     forward_standard_http(
         rebuilt,
         collected,
@@ -881,6 +1057,16 @@ async fn forward_standard_http(
     };
     let dns_tcp_ms = tcp_started.elapsed().as_millis() as u32;
 
+    let req_method_str = req_parts.method().as_str().to_owned();
+    let req_full_url = format!(
+        "{}://{}{}",
+        if is_https { "https" } else { "http" },
+        clean_authority_for_scheme(authority, is_https),
+        req_parts.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/")
+    );
+    let req_headers_snap = collect_headers(req_parts.headers(), Some(authority));
+    let req_body_snap = String::from_utf8_lossy(&req_body_bytes).into_owned();
+
     let mut out_req = build_upstream_request(&req_parts, req_body_bytes, authority);
 
     let (tls_ms, negotiated_h2, resp) = if is_https {
@@ -974,9 +1160,9 @@ async fn forward_standard_http(
         resp_parts.headers.remove(ALT_SVC);
     }
 
-    let status_u16 = resp_parts.status.as_u16();
-    let resp_headers = collect_headers(&resp_parts.headers, None);
-    let content_type = header_value(&resp_headers, CONTENT_TYPE.as_str()).to_owned();
+    let mut status_u16 = resp_parts.status.as_u16();
+    let mut resp_headers = collect_headers(&resp_parts.headers, None);
+    let mut content_type = header_value(&resp_headers, CONTENT_TYPE.as_str()).to_owned();
     let is_sse = content_type.to_ascii_lowercase().contains("text/event-stream");
 
     let proto_tag = if is_sse {
@@ -988,6 +1174,193 @@ async fn forward_standard_http(
     } else {
         "HTTP/1.1"
     };
+
+    let matching_resp_rules: Vec<CaptureScriptRule> = if is_sse {
+        Vec::new()
+    } else {
+        cfg.script_rules
+            .iter()
+            .filter(|r| capture_rule_matches(r, &req_method_str, &req_full_url, target_host, "response"))
+            .cloned()
+            .collect()
+    };
+
+    if !matching_resp_rules.is_empty() {
+        const MAX_SCRIPT_RESP_BYTES: usize = 4 * 1024 * 1024;
+        let dl_started = Instant::now();
+        let mut raw_buf = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let mut stream_err: Option<String> = None;
+
+        while let Some(frame_res) = resp_body.frame().await {
+            match frame_res {
+                Ok(frame) => {
+                    if let Some(data) = frame.data_ref() {
+                        total_bytes += data.len() as u64;
+                        if raw_buf.len() < MAX_SCRIPT_RESP_BYTES {
+                            let remain = MAX_SCRIPT_RESP_BYTES - raw_buf.len();
+                            raw_buf.extend_from_slice(&data[..data.len().min(remain)]);
+                        }
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        let download_ms = dl_started.elapsed().as_millis() as u32;
+
+        if raw_buf.len() < MAX_SCRIPT_RESP_BYTES && stream_err.is_none() {
+            let enc = header_value(&resp_headers, "content-encoding").to_owned();
+            let decoded = if enc.is_empty() {
+                raw_buf.clone()
+            } else {
+                decode_content_encoding(&raw_buf, &enc)
+            };
+            let init_body_text = String::from_utf8_lossy(&decoded).into_owned();
+            let rt_handle = tokio::runtime::Handle::current();
+            let fetcher = make_script_http_fetcher(
+                rt_handle,
+                cfg.clone(),
+                shared.listen_port,
+                shared.ca.clone(),
+                true,
+            );
+            let st_txt = http::StatusCode::from_u16(status_u16)
+                .ok()
+                .and_then(|s| s.canonical_reason())
+                .unwrap_or("OK")
+                .to_owned();
+            let hdrs_init = resp_headers.clone();
+
+            let script_res = tokio::task::spawn_blocking(move || {
+                let mut cur_status = status_u16;
+                let mut cur_hdrs = hdrs_init;
+                let mut cur_body = init_body_text;
+                let mut any_body_modified = false;
+                let mut logs = Vec::new();
+
+                for rule in matching_resp_rules {
+                    let out = run_capture_response_script(CaptureResponseScriptInput {
+                        script: rule.script,
+                        rule_name: rule.name.clone(),
+                        request_method: req_method_str.clone(),
+                        request_url: req_full_url.clone(),
+                        request_headers: req_headers_snap.clone(),
+                        request_body: req_body_snap.clone(),
+                        status: cur_status,
+                        status_text: st_txt.clone(),
+                        response_headers: cur_hdrs,
+                        response_body: cur_body,
+                        timeout_ms: 3000,
+                        fetcher: Some(fetcher.clone()),
+                    });
+                    for mut l in out.logs {
+                        l.message = format!("[{}] {}", rule.name, l.message);
+                        logs.push(l);
+                    }
+                    if let Some(err) = out.script_error {
+                        logs.push(ScriptLogEntry {
+                            level: "error".to_owned(),
+                            message: err,
+                            elapsed_ms: 0,
+                        });
+                    }
+                    cur_status = out.status;
+                    cur_hdrs = out.headers;
+                    cur_body = out.body;
+                    if out.body_modified {
+                        any_body_modified = true;
+                    }
+                }
+                (cur_status, cur_hdrs, cur_body, any_body_modified, logs)
+            })
+            .await;
+
+            if let Ok((new_status, mut new_headers, new_body, body_modified, logs)) = script_res {
+                if let Some(id) = flow_id {
+                    shared.store.append_script_logs(id, logs);
+                }
+                status_u16 = new_status;
+                if let Ok(sc) = StatusCode::from_u16(new_status) {
+                    resp_parts.status = sc;
+                }
+                let final_bytes = if body_modified {
+                    new_headers.retain(|h| !h.name.eq_ignore_ascii_case("content-encoding"));
+                    new_body.into_bytes()
+                } else {
+                    raw_buf
+                };
+                resp_headers = new_headers;
+                content_type = header_value(&resp_headers, CONTENT_TYPE.as_str()).to_owned();
+                rebuild_header_map(&mut resp_parts.headers, &resp_headers);
+                resp_parts.headers.remove(HeaderName::from_static("transfer-encoding"));
+                resp_parts.headers.remove(HeaderName::from_static("keep-alive"));
+                resp_parts.headers.remove(HeaderName::from_static("proxy-connection"));
+                resp_parts.headers.remove(HeaderName::from_static("upgrade"));
+                resp_parts.headers.remove(CONNECTION);
+                resp_parts.headers.insert(
+                    http::header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&final_bytes.len().to_string())
+                        .unwrap_or_else(|_| HeaderValue::from_static("0")),
+                );
+
+                if let Some(id) = flow_id {
+                    shared.store.set_response_head(
+                        id,
+                        status_u16,
+                        Some(proto_tag),
+                        resp_headers,
+                        content_type,
+                    );
+                    shared.store.complete_flow(
+                        id,
+                        &final_bytes,
+                        final_bytes.len() as u64,
+                        FlowTiming {
+                            dns_tcp_ms,
+                            tls_ms,
+                            ttfb_ms,
+                            download_ms,
+                            total_ms: started.elapsed().as_millis() as u32,
+                        },
+                        None,
+                    );
+                }
+                return Response::from_parts(resp_parts, full_body(final_bytes));
+            }
+        }
+
+        if let Some(id) = flow_id {
+            shared.store.set_response_head(
+                id,
+                status_u16,
+                Some(proto_tag),
+                resp_headers,
+                content_type,
+            );
+            shared.store.complete_flow(
+                id,
+                &raw_buf,
+                total_bytes,
+                FlowTiming {
+                    dns_tcp_ms,
+                    tls_ms,
+                    ttfb_ms,
+                    download_ms,
+                    total_ms: started.elapsed().as_millis() as u32,
+                },
+                stream_err,
+            );
+        }
+        resp_parts.headers.remove(HeaderName::from_static("transfer-encoding"));
+        resp_parts.headers.remove(HeaderName::from_static("keep-alive"));
+        resp_parts.headers.remove(HeaderName::from_static("proxy-connection"));
+        resp_parts.headers.remove(HeaderName::from_static("upgrade"));
+        resp_parts.headers.remove(CONNECTION);
+        return Response::from_parts(resp_parts, full_body(raw_buf));
+    }
 
     if let Some(id) = flow_id {
         shared
@@ -1657,6 +2030,93 @@ fn proc_tuple(meta: Option<&ProcessIdentity>) -> (Option<u32>, String, String) {
     match meta {
         Some(m) => (Some(m.pid), m.name.clone(), m.path.clone()),
         None => (None, String::new(), String::new()),
+    }
+}
+
+fn clean_authority_for_scheme(authority: &str, is_https: bool) -> &str {
+    if is_https && authority.ends_with(":443") {
+        &authority[..authority.len() - 4]
+    } else if !is_https && authority.ends_with(":80") {
+        &authority[..authority.len() - 3]
+    } else {
+        authority
+    }
+}
+
+fn rebuild_header_map(map: &mut HeaderMap, list: &[HeaderEntry]) {
+    map.clear();
+    for h in list {
+        let name = h.name.trim();
+        if name.is_empty() || name.starts_with(':') {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(h.value.trim()),
+        ) {
+            map.append(hn, hv);
+        }
+    }
+}
+
+fn wildcard_glob_match(text: &str, pattern: &str) -> bool {
+    let t = text.as_bytes();
+    let p = pattern.as_bytes();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let (mut star_p, mut match_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            match_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            match_t += 1;
+            ti = match_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn capture_rule_matches(
+    rule: &CaptureScriptRule,
+    method: &str,
+    url: &str,
+    host: &str,
+    needed_phase: &str,
+) -> bool {
+    if !rule.enabled || rule.script.trim().is_empty() {
+        return false;
+    }
+    let rp = rule.phase.trim().to_ascii_lowercase();
+    let phase_ok = match needed_phase {
+        "request" => rp.is_empty() || rp == "request" || rp == "both",
+        "response" => rp == "response" || rp == "both",
+        _ => false,
+    };
+    if !phase_ok {
+        return false;
+    }
+    if !rule.methods.is_empty() && !rule.methods.iter().any(|m| m.eq_ignore_ascii_case(method)) {
+        return false;
+    }
+    let pat = rule.url_pattern.trim();
+    if pat.is_empty() || pat == "*" {
+        return true;
+    }
+    if pat.contains('*') || pat.contains('?') {
+        wildcard_glob_match(url, pat) || wildcard_glob_match(host, pat)
+    } else {
+        url.to_ascii_lowercase().contains(&pat.to_ascii_lowercase())
+            || host_matches_pattern(host, pat)
     }
 }
 
