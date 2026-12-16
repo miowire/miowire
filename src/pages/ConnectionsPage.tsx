@@ -379,7 +379,7 @@ export function ConnectionsPage() {
     }));
   });
 
-  const appColumns = computed<DataTableColumn[]>(() => [
+  const appColumns = computed<DataTableColumn[]>((): DataTableColumn[] => [
     {
       key: "name",
       title: t("connColApp"),
@@ -424,7 +424,7 @@ export function ConnectionsPage() {
     },
   ]);
 
-  const socketColumns = computed<DataTableColumn[]>(() => [
+  const socketColumns = computed<DataTableColumn[]>((): DataTableColumn[] => [
     {
       key: "proto",
       title: t("connColProto"),
