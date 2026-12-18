@@ -105,7 +105,7 @@ export function AppShell() {
     ["apiMode", signal(0)],
   ]);
   const bumpNavIcon = (key: NavTriggerKey) => {
-    queueMicrotask(() => navIconTriggers.get(key)?.update((n) => n + 1));
+    setTimeout(() => navIconTriggers.get(key)?.update((n) => n + 1), 0);
   };
   const toggleGlyphMotion = createMotion();
   const togglePillMotion = createMotion();
@@ -122,14 +122,14 @@ export function AppShell() {
     const changed = current !== prevTab;
     prevTab = current;
     if (isInitial || changed) {
-      queueMicrotask(() => {
+      setTimeout(() => {
         if (isInitial || reduceMotion()) {
           pillY.set(targetY);
         } else {
           void pillY.spring(targetY, MOTION_SPRING.selection);
           bumpNavIcon(current);
         }
-      });
+      }, 0);
     }
   });
 
@@ -140,7 +140,7 @@ export function AppShell() {
   effect(() => {
     const mode = appMode();
     if (prevMode !== null && mode !== prevMode) {
-      queueMicrotask(() => {
+      setTimeout(() => {
         if (mode === "capture") {
           bumpNavIcon("captureMode");
           bumpNavIcon("captureFlows");
@@ -149,7 +149,7 @@ export function AppShell() {
         } else {
           bumpNavIcon(activeTab());
         }
-      });
+      }, 0);
     }
     prevMode = mode;
   });
@@ -160,12 +160,12 @@ export function AppShell() {
     const bypass = globalBypass();
     const stateKey = `${running}-${bypass}`;
     if (prevEngineState !== null && stateKey !== prevEngineState) {
-      queueMicrotask(() => {
+      setTimeout(() => {
         playGlyphReplace(toggleGlyphMotion);
         if (running && !bypass) {
           playActionAck(togglePillMotion);
         }
-      });
+      }, 0);
     }
     prevEngineState = stateKey;
   });
@@ -185,11 +185,11 @@ export function AppShell() {
   const hasNativeBackdrop = () => preferences().windowBackdrop !== "none";
   const dark = () => isDark();
   const accent = () => useAccentPalette();
-  queueMicrotask(() => {
+  setTimeout(() => {
     scheduleStartupUpdateCheck();
     startCapturePolling();
     startApiWorkspacePolling();
-  });
+  }, 0);
 
   const totalDownBps = () => systemLiveDownBps();
   const totalUpBps = () => systemLiveUpBps();

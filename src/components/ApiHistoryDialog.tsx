@@ -79,7 +79,7 @@ export function ApiHistoryDialog(props: {
 
   effect(() => {
     if (props.open) {
-      queueMicrotask(() => refreshAgentApiHistory());
+      setTimeout(() => refreshAgentApiHistory(), 0);
     }
   });
 

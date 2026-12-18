@@ -7,6 +7,7 @@ import {
   type CaptureFlowDetail,
   type CaptureFlowSummary,
   type CaptureHeaderEntry,
+  type CapturePendingBreakpoint,
   type CaptureStatus,
   type DetectedUpstreamProxy,
 } from "miowire-native";
@@ -67,6 +68,16 @@ export interface CaptureScriptRuleConfig {
   script: string;
 }
 
+export interface CaptureBreakpointRuleConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  urlPattern: string;
+  methods: string[];
+  breakOnRequest: boolean;
+  breakOnResponse: boolean;
+}
+
 export interface CaptureClientConfig {
   port: number;
   systemProxy: boolean;
@@ -82,6 +93,8 @@ export interface CaptureClientConfig {
   bypassHosts: string[];
   maxFlows: number;
   scriptRules: CaptureScriptRuleConfig[];
+  breakpointsEnabled: boolean;
+  breakpointRules: CaptureBreakpointRuleConfig[];
 }
 
 export const CAPTURE_STORAGE_KEY = "miowire.capture.v1";
@@ -101,6 +114,8 @@ export const DEFAULT_CAPTURE_CONFIG: CaptureClientConfig = {
   bypassHosts: ["*.apple.com", "*.icloud.com", "*.1password.com"],
   maxFlows: 5000,
   scriptRules: [],
+  breakpointsEnabled: false,
+  breakpointRules: [],
 };
 
 const DEFAULT_CAPTURE_STATUS: CaptureStatus = {
@@ -117,6 +132,7 @@ const DEFAULT_CAPTURE_STATUS: CaptureStatus = {
   upstreamHost: "127.0.0.1",
   upstreamPort: 7890,
   flowCount: 0,
+  pendingBreakpointCount: 0,
   revision: 0,
   lastError: null,
 };
@@ -150,6 +166,11 @@ export const caDialogOpen = signal<boolean>(false);
 export const upstreamDialogOpen = signal<boolean>(false);
 export const captureScriptDialogOpen = signal<boolean>(false);
 export const selectedCaptureScriptId = signal<string | null>(null);
+export const captureBreakpointDialogOpen = signal<boolean>(false);
+export const selectedCaptureBreakpointId = signal<string | null>(null);
+export const pendingBreakpoints = signal<CapturePendingBreakpoint[]>([]);
+export const breakpointInterceptOpen = signal<boolean>(false);
+export const activePendingBreakpointId = signal<number | null>(null);
 export const harImportDialogOpen = signal<boolean>(false);
 export const replayDialogOpen = signal<boolean>(false);
 export const replayBusy = signal<boolean>(false);
@@ -162,6 +183,7 @@ export const replayDraft = signal<CaptureReplayDraft>({
 
 let lastFlowRevision = -1;
 let lastQuerySig = "";
+let lastAutoOpenedBpId = 0;
 let pollStarted = false;
 let captureConfigHydrated = false;
 let captureConfigDirtyBeforeHydration = false;
@@ -217,6 +239,18 @@ function sanitizeConfig(raw: Partial<CaptureClientConfig> | null | undefined): C
               ? r.phase
               : "both",
           script: typeof r?.script === "string" ? r.script : "",
+        }))
+      : [],
+    breakpointsEnabled: typeof raw.breakpointsEnabled === "boolean" ? raw.breakpointsEnabled : false,
+    breakpointRules: Array.isArray(raw.breakpointRules)
+      ? raw.breakpointRules.map((r, i) => ({
+          id: typeof r?.id === "string" && r.id ? r.id : `cap_bp_${Date.now()}_${i}`,
+          name: typeof r?.name === "string" && r.name.trim() ? r.name : "断点规则",
+          enabled: typeof r?.enabled === "boolean" ? r.enabled : true,
+          urlPattern: typeof r?.urlPattern === "string" ? r.urlPattern : "*",
+          methods: Array.isArray(r?.methods) ? r.methods.map((m) => String(m).toUpperCase()).filter(Boolean) : [],
+          breakOnRequest: typeof r?.breakOnRequest === "boolean" ? r.breakOnRequest : true,
+          breakOnResponse: typeof r?.breakOnResponse === "boolean" ? r.breakOnResponse : true,
         }))
       : [],
   };
@@ -328,6 +362,10 @@ export function refreshCaptureFlowsNow(force = false): void {
     const st = CaptureProxy.getStatus();
     captureStatus.set(st);
     syncCaptureQuicBlockState();
+
+    if (st.pendingBreakpointCount > 0 || pendingBreakpoints().length > 0) {
+      refreshPendingBreakpointsNow(appMode() === "capture");
+    }
 
     const queryObj = {
       search: captureSearch(),
@@ -519,6 +557,132 @@ export function deleteCaptureScriptRule(ruleId: string): void {
   updateCaptureConfigAction({ scriptRules: next });
   if (selectedCaptureScriptId() === ruleId) {
     selectedCaptureScriptId.set(next[0]?.id ?? null);
+  }
+}
+
+export function toggleCaptureBreakpointsEnabled(enabled?: boolean): void {
+  const nextVal = enabled ?? !captureConfig().breakpointsEnabled;
+  updateCaptureConfigAction({ breakpointsEnabled: nextVal });
+  refreshPendingBreakpointsNow(false);
+}
+
+export function addCaptureBreakpointRule(
+  initial?: Partial<CaptureBreakpointRuleConfig>,
+): CaptureBreakpointRuleConfig {
+  flushCaptureConfigSyncNow();
+  const rule: CaptureBreakpointRuleConfig = {
+    id: `cap_bp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    name: initial?.name?.trim() || `断点规则 #${captureConfig().breakpointRules.length + 1}`,
+    enabled: initial?.enabled ?? true,
+    urlPattern: initial?.urlPattern ?? "*",
+    methods: initial?.methods ?? [],
+    breakOnRequest: initial?.breakOnRequest ?? true,
+    breakOnResponse: initial?.breakOnResponse ?? true,
+  };
+  updateCaptureConfigAction({
+    breakpointsEnabled: true,
+    breakpointRules: [rule, ...captureConfig().breakpointRules],
+  });
+  selectedCaptureBreakpointId.set(rule.id);
+  return rule;
+}
+
+export function updateCaptureBreakpointRule(
+  ruleId: string,
+  patch: Partial<CaptureBreakpointRuleConfig>,
+): void {
+  const onlyTextEdit =
+    patch.enabled === undefined &&
+    patch.breakOnRequest === undefined &&
+    patch.breakOnResponse === undefined &&
+    patch.methods === undefined;
+  if (!onlyTextEdit) {
+    const next = captureConfig().breakpointRules.map((r) => (r.id === ruleId ? { ...r, ...patch } : r));
+    updateCaptureConfigAction({ breakpointRules: next });
+    return;
+  }
+  captureConfigDirtyBeforeHydration = true;
+  const nextRules = captureConfig().breakpointRules.map((r) => (r.id === ruleId ? { ...r, ...patch } : r));
+  const next = sanitizeConfig({ ...captureConfig(), breakpointRules: nextRules });
+  captureConfig.set(next);
+  if (captureConfigSyncTimer !== null) clearTimeout(captureConfigSyncTimer);
+  captureConfigSyncTimer = setTimeout(() => {
+    captureConfigSyncTimer = null;
+    applyCaptureConfigSync(captureConfig(), false);
+  }, 240);
+}
+
+export function deleteCaptureBreakpointRule(ruleId: string): void {
+  flushCaptureConfigSyncNow();
+  const next = captureConfig().breakpointRules.filter((r) => r.id !== ruleId);
+  updateCaptureConfigAction({ breakpointRules: next });
+  if (selectedCaptureBreakpointId() === ruleId) {
+    selectedCaptureBreakpointId.set(next[0]?.id ?? null);
+  }
+}
+
+export function refreshPendingBreakpointsNow(autoOpen = false): CapturePendingBreakpoint[] {
+  try {
+    const list = CaptureProxy.listBreakpoints();
+    pendingBreakpoints.set(list);
+    if (list.length === 0) {
+      activePendingBreakpointId.set(null);
+      if (breakpointInterceptOpen()) breakpointInterceptOpen.set(false);
+      return list;
+    }
+    const curId = activePendingBreakpointId();
+    if (curId === null || !list.some((b) => b.id === curId)) {
+      activePendingBreakpointId.set(list[0]!.id);
+    }
+    const newestId = list.reduce((m, b) => Math.max(m, b.id), 0);
+    if (autoOpen && newestId > lastAutoOpenedBpId) {
+      lastAutoOpenedBpId = newestId;
+      breakpointInterceptOpen.set(true);
+    }
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+export function resolvePendingBreakpointAction(
+  id: number,
+  resolution: {
+    action: "continue" | "abort" | "mock";
+    method?: string;
+    url?: string;
+    status?: number;
+    headers?: CaptureHeaderEntry[];
+    body?: string;
+  },
+): boolean {
+  try {
+    const res = CaptureProxy.resolveBreakpoint(id, JSON.stringify(resolution));
+    captureStatus.set(res.status);
+    const remaining = refreshPendingBreakpointsNow(false);
+    refreshCaptureFlowsNow(true);
+    if (!res.ok) {
+      pushToast({ title: "断点处理提示", description: res.message, tone: "warning" });
+    } else if (remaining.length === 0) {
+      breakpointInterceptOpen.set(false);
+    }
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export function releaseAllBreakpointsAction(): void {
+  try {
+    const res = CaptureProxy.releaseAllBreakpoints();
+    captureStatus.set(res.status);
+    pendingBreakpoints.set([]);
+    activePendingBreakpointId.set(null);
+    breakpointInterceptOpen.set(false);
+    refreshCaptureFlowsNow(true);
+    pushToast({ title: res.message, tone: res.ok ? "success" : "warning" });
+  } catch {
+    // Ignore in non-native tests
   }
 }
 
@@ -871,11 +1035,11 @@ export function startCapturePolling(): void {
     void captureProcessFilter();
     void appMode();
     void activeTab();
-    queueMicrotask(() => {
+    setTimeout(() => {
       if (appMode() === "capture" && activeTab() !== "settings") {
         refreshCaptureFlowsNow(true);
       }
-    });
+    }, 0);
   });
 
   setInterval(() => {

@@ -220,7 +220,7 @@ export function ApiKvGrid(props: ApiKvGridProps) {
       {/* Compact Header Toolbar */}
       <View class={`h-[30px] px-2.5 border-b ${borderCls} flex-row items-center justify-between gap-2 shrink-0`}>
         <View class="flex-row items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
-          {props.title && (
+          {Boolean(props.title) && (
             <Text class="text-[11px] font-semibold text-[#5C5C62] dark:text-[#98989D] shrink-0 mr-1">
               {props.title}
             </Text>

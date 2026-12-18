@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -33,8 +33,9 @@ use crate::script::{
     run_capture_request_script, run_capture_response_script,
 };
 use crate::store::{
-    CaptureConfig, CaptureScriptRule, CaptureStore, FlowSummary, FlowTiming, HeaderEntry,
-    MAX_SPOOL_BYTES, current_unix_ms, decode_content_encoding, header_value, host_matches_pattern,
+    BreakpointResolution, CaptureBreakpointRule, CaptureConfig, CaptureScriptRule, CaptureStore,
+    FlowSummary, FlowTiming, HeaderEntry, MAX_SPOOL_BYTES, PendingBreakpointView, current_unix_ms,
+    decode_content_encoding, header_value, host_matches_pattern,
 };
 use crate::ws_sse::{SseStreamParser, WsFrameParser};
 
@@ -87,11 +88,87 @@ fn error_response(status: StatusCode, msg: &str) -> Response<ProxyBoxBody> {
     resp
 }
 
+const MAX_BREAKPOINT_EDIT_BYTES: usize = 512 * 1024;
+const BREAKPOINT_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+struct BreakpointHub {
+    next_id: AtomicU64,
+    pending: Mutex<Vec<(PendingBreakpointView, oneshot::Sender<BreakpointResolution>)>>,
+}
+
+impl BreakpointHub {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            pending: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn register(&self, mut view: PendingBreakpointView) -> (u64, oneshot::Receiver<BreakpointResolution>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        view.id = id;
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut list) = self.pending.lock() {
+            list.push((view, tx));
+        }
+        (id, rx)
+    }
+
+    fn remove(&self, id: u64) {
+        if let Ok(mut list) = self.pending.lock() {
+            list.retain(|(v, _)| v.id != id);
+        }
+    }
+
+    fn list_pending(&self) -> Vec<PendingBreakpointView> {
+        self.pending
+            .lock()
+            .map(|list| list.iter().map(|(v, _)| v.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn pending_count(&self) -> usize {
+        self.pending.lock().map(|list| list.len()).unwrap_or(0)
+    }
+
+    fn resolve(&self, id: u64, res: BreakpointResolution) -> bool {
+        let waiter = self.pending.lock().ok().and_then(|mut list| {
+            list.iter()
+                .position(|(v, _)| v.id == id)
+                .map(|idx| list.remove(idx).1)
+        });
+        match waiter {
+            Some(tx) => {
+                let _ = tx.send(res);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn release_all(&self) -> usize {
+        let waiters = self
+            .pending
+            .lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default();
+        let n = waiters.len();
+        for (_, tx) in waiters {
+            let _ = tx.send(BreakpointResolution {
+                action: "continue".to_owned(),
+                ..Default::default()
+            });
+        }
+        n
+    }
+}
+
 #[derive(Clone)]
 struct ProxyShared {
     config: Arc<RwLock<CaptureConfig>>,
     ca: Arc<CaAuthority>,
     store: Arc<CaptureStore>,
+    breakpoints: Arc<BreakpointHub>,
     listen_port: u16,
 }
 
@@ -100,6 +177,7 @@ pub struct ProxyController {
     pub(crate) ca: Arc<CaAuthority>,
     pub(crate) store: Arc<CaptureStore>,
     pub(crate) config: Arc<RwLock<CaptureConfig>>,
+    breakpoints: Arc<BreakpointHub>,
     running: Arc<AtomicBool>,
     system_proxy_active: Arc<AtomicBool>,
     pub(crate) listen_port: Mutex<Option<u16>>,
@@ -125,6 +203,7 @@ impl ProxyController {
             ca,
             store,
             config: Arc::new(RwLock::new(cfg)),
+            breakpoints: Arc::new(BreakpointHub::new()),
             running: Arc::new(AtomicBool::new(false)),
             system_proxy_active: Arc::new(AtomicBool::new(false)),
             listen_port: Mutex::new(None),
@@ -136,6 +215,22 @@ impl ProxyController {
 
     pub fn ca(&self) -> &Arc<CaAuthority> {
         &self.ca
+    }
+
+    pub fn list_pending_breakpoints(&self) -> Vec<PendingBreakpointView> {
+        self.breakpoints.list_pending()
+    }
+
+    pub fn pending_breakpoint_count(&self) -> usize {
+        self.breakpoints.pending_count()
+    }
+
+    pub fn resolve_breakpoint(&self, id: u64, res: BreakpointResolution) -> bool {
+        self.breakpoints.resolve(id, res)
+    }
+
+    pub fn release_all_breakpoints(&self) -> usize {
+        self.breakpoints.release_all()
     }
 
     pub fn store(&self) -> &Arc<CaptureStore> {
@@ -228,6 +323,7 @@ impl ProxyController {
             config: self.config.clone(),
             ca: self.ca.clone(),
             store: self.store.clone(),
+            breakpoints: self.breakpoints.clone(),
             listen_port: actual_port,
         });
         let running_flag = self.running.clone();
@@ -275,14 +371,19 @@ impl ProxyController {
                 }
             }
         }
+        let release_bps = !new_cfg.breakpoints_enabled;
         self.store.set_max_flows(new_cfg.max_flows);
         if let Ok(mut g) = self.config.write() {
             *g = new_cfg;
+        }
+        if release_bps {
+            self.breakpoints.release_all();
         }
         Ok(())
     }
 
     pub fn stop(&self) -> Result<(), String> {
+        self.breakpoints.release_all();
         if let Ok(mut g) = self.shutdown_tx.lock() {
             if let Some(tx) = g.take() {
                 let _ = tx.send(());
@@ -430,6 +531,7 @@ impl ProxyController {
             config: self.config.clone(),
             ca: self.ca.clone(),
             store: self.store.clone(),
+            breakpoints: self.breakpoints.clone(),
             listen_port,
         });
 
@@ -701,75 +803,200 @@ async fn handle_http_or_ws_request(
             rebuild_header_map(&mut parts.headers, &req_headers);
             if new_b.as_bytes() != collected.as_slice() {
                 collected = new_b.into_bytes();
-                parts.headers.remove(CONTENT_ENCODING);
-                req_headers.retain(|h| !h.name.eq_ignore_ascii_case("content-encoding"));
+                sync_mutated_request_body_headers(&mut parts, &mut req_headers, collected.len());
             }
 
             if let Some(mock) = mock_opt {
-                let ct = header_value(&mock.headers, CONTENT_TYPE.as_str()).to_owned();
-                let resp_bytes = mock.body.into_bytes();
-                let flow_id = shared.store.begin_flow(
-                    FlowSummary {
-                        id: 0,
-                        started_at_ms: started_ms,
-                        method: method_str,
-                        scheme,
-                        host: target_host,
-                        path: path_and_query,
-                        url,
-                        status: mock.status,
-                        protocol: "MOCK".to_owned(),
-                        content_type: ct.clone(),
-                        req_bytes: collected.len() as u64,
-                        resp_bytes: resp_bytes.len() as u64,
-                        duration_ms: started.elapsed().as_millis() as u32,
-                        state: "completed".to_owned(),
-                        process_pid: pid,
-                        process_name: proc_name,
-                        process_path: proc_path,
-                        message_count: 0,
-                        error: None,
-                    },
+                return record_local_mock_response(
+                    &shared,
+                    started,
+                    started_ms,
+                    method_str,
+                    scheme,
+                    target_host,
+                    path_and_query,
+                    url,
                     req_headers,
                     &collected,
+                    pid,
+                    proc_name,
+                    proc_path,
+                    req_script_logs,
+                    mock.status,
+                    mock.headers,
+                    mock.body,
                 );
-                if let Some(id) = flow_id {
-                    shared
-                        .store
-                        .set_response_head(id, mock.status, Some("MOCK"), mock.headers.clone(), ct);
-                    shared.store.append_script_logs(id, req_script_logs);
-                    shared.store.complete_flow(
-                        id,
-                        &resp_bytes,
-                        resp_bytes.len() as u64,
-                        FlowTiming {
-                            total_ms: started.elapsed().as_millis() as u32,
-                            ..Default::default()
-                        },
-                        None,
-                    );
-                }
-
-                let mut resp_builder = Response::builder().status(
-                    StatusCode::from_u16(mock.status).unwrap_or(StatusCode::OK),
-                );
-                for h in &mock.headers {
-                    if let (Ok(hn), Ok(hv)) = (
-                        HeaderName::from_bytes(h.name.trim().as_bytes()),
-                        HeaderValue::from_str(h.value.trim()),
-                    ) {
-                        let lc = hn.as_str().to_ascii_lowercase();
-                        if lc != "content-length" && lc != "transfer-encoding" {
-                            resp_builder = resp_builder.header(hn, hv);
-                        }
-                    }
-                }
-                resp_builder = resp_builder.header(http::header::CONTENT_LENGTH, resp_bytes.len().to_string());
-                return resp_builder
-                    .body(full_body(resp_bytes))
-                    .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "mock build failed"));
             }
         }
+    }
+
+    let matching_req_bp = if cfg.breakpoints_enabled {
+        cfg.breakpoint_rules
+            .iter()
+            .find(|r| breakpoint_rule_matches(r, &method_str, &url, &target_host, "request"))
+            .cloned()
+    } else {
+        None
+    };
+
+    if let Some(bp_rule) = matching_req_bp {
+        let req_enc = header_value(&req_headers, "content-encoding").to_owned();
+        let decoded_req = if req_enc.is_empty() {
+            collected.clone()
+        } else {
+            decode_content_encoding(&collected, &req_enc)
+        };
+        let body_truncated = decoded_req.len() > MAX_BREAKPOINT_EDIT_BYTES;
+        let preview_slice = if body_truncated {
+            &decoded_req[..MAX_BREAKPOINT_EDIT_BYTES]
+        } else {
+            &decoded_req[..]
+        };
+        let preview_body = String::from_utf8_lossy(preview_slice).into_owned();
+        let (bp_id, rx) = shared.breakpoints.register(PendingBreakpointView {
+            id: 0,
+            rule_id: bp_rule.id.clone(),
+            rule_name: bp_rule.name.clone(),
+            phase: "request".to_owned(),
+            created_at_ms: current_unix_ms(),
+            method: method_str.clone(),
+            url: url.clone(),
+            host: target_host.clone(),
+            status: 0,
+            headers: req_headers.clone(),
+            body: preview_body.clone(),
+            body_truncated,
+        });
+
+        let outcome = match tokio::time::timeout(BREAKPOINT_WAIT_TIMEOUT, rx).await {
+            Ok(Ok(res)) => res,
+            _ => {
+                shared.breakpoints.remove(bp_id);
+                BreakpointResolution {
+                    action: "continue".to_owned(),
+                    ..Default::default()
+                }
+            }
+        };
+
+        let action = outcome.action.trim().to_ascii_lowercase();
+        if action == "abort" {
+            let err_msg = format!("请求命中断点「{}」并被手动中止", bp_rule.name);
+            let fid = shared.store.begin_flow(
+                FlowSummary {
+                    id: 0,
+                    started_at_ms: started_ms,
+                    method: method_str,
+                    scheme,
+                    host: target_host,
+                    path: path_and_query,
+                    url,
+                    status: 502,
+                    protocol: "BREAKPOINT".to_owned(),
+                    content_type: String::new(),
+                    req_bytes: collected.len() as u64,
+                    resp_bytes: 0,
+                    duration_ms: started.elapsed().as_millis() as u32,
+                    state: "error".to_owned(),
+                    process_pid: pid,
+                    process_name: proc_name,
+                    process_path: proc_path,
+                    message_count: 0,
+                    error: Some(err_msg.clone()),
+                },
+                req_headers,
+                &collected,
+            );
+            if let Some(id) = fid {
+                shared.store.append_script_logs(id, req_script_logs);
+                shared.store.complete_flow(
+                    id,
+                    &[],
+                    0,
+                    FlowTiming {
+                        total_ms: started.elapsed().as_millis() as u32,
+                        ..Default::default()
+                    },
+                    Some(err_msg),
+                );
+            }
+            return error_response(StatusCode::BAD_GATEWAY, "Request aborted by MioWire breakpoint");
+        }
+
+        if action == "mock" {
+            let mock_status = outcome.status.unwrap_or(200);
+            let mock_hdrs = outcome.headers.unwrap_or_else(|| {
+                vec![HeaderEntry {
+                    name: "Content-Type".to_owned(),
+                    value: "application/json; charset=utf-8".to_owned(),
+                }]
+            });
+            let mock_body = outcome.body.unwrap_or_default();
+            return record_local_mock_response(
+                &shared,
+                started,
+                started_ms,
+                method_str,
+                scheme,
+                target_host,
+                path_and_query,
+                url,
+                req_headers,
+                &collected,
+                pid,
+                proc_name,
+                proc_path,
+                req_script_logs,
+                mock_status,
+                mock_hdrs,
+                mock_body,
+            );
+        }
+
+        if let Some(new_m) = outcome.method {
+            let m_up = new_m.trim().to_ascii_uppercase();
+            if let Ok(parsed_m) = Method::from_bytes(m_up.as_bytes()) {
+                method_str = parsed_m.as_str().to_owned();
+                parts.method = parsed_m;
+            }
+        }
+        if let Some(new_u) = outcome.url {
+            if let Ok(parsed_uri) = new_u.trim().parse::<Uri>() {
+                if let Some(auth) = parsed_uri.authority() {
+                    let s_lc = parsed_uri
+                        .scheme_str()
+                        .unwrap_or(&scheme)
+                        .to_ascii_lowercase();
+                    is_https = s_lc == "https";
+                    scheme = s_lc;
+                    authority = auth.as_str().to_owned();
+                    let (th, tp) = split_host_port(&authority, if is_https { 443 } else { 80 });
+                    target_host = th;
+                    target_port = tp;
+                    path_and_query = parsed_uri
+                        .path_and_query()
+                        .map(|p| p.as_str().to_owned())
+                        .unwrap_or_else(|| "/".to_owned());
+                    let ca_str = clean_authority_for_scheme(&authority, is_https);
+                    url = format!("{scheme}://{ca_str}{path_and_query}");
+                }
+            }
+        }
+        if let Some(new_h) = outcome.headers {
+            req_headers = new_h;
+            rebuild_header_map(&mut parts.headers, &req_headers);
+        }
+        if let Some(new_b) = outcome.body {
+            if !(body_truncated && new_b == preview_body) && new_b.as_bytes() != decoded_req.as_slice() {
+                collected = new_b.into_bytes();
+                sync_mutated_request_body_headers(&mut parts, &mut req_headers, collected.len());
+            }
+        }
+        req_script_logs.push(ScriptLogEntry {
+            level: "info".to_owned(),
+            message: format!("[断点:{}] 请求阶段放行", bp_rule.name),
+            elapsed_ms: 0,
+        });
     }
 
     let mut rebuilt = Request::from_parts(parts, ());
@@ -1185,7 +1412,16 @@ async fn forward_standard_http(
             .collect()
     };
 
-    if !matching_resp_rules.is_empty() {
+    let matching_resp_bp = if is_sse || !cfg.breakpoints_enabled {
+        None
+    } else {
+        cfg.breakpoint_rules
+            .iter()
+            .find(|r| breakpoint_rule_matches(r, &req_method_str, &req_full_url, target_host, "response"))
+            .cloned()
+    };
+
+    if !matching_resp_rules.is_empty() || matching_resp_bp.is_some() {
         const MAX_SCRIPT_RESP_BYTES: usize = 4 * 1024 * 1024;
         let dl_started = Instant::now();
         let mut raw_buf = Vec::new();
@@ -1211,7 +1447,7 @@ async fn forward_standard_http(
         }
         let download_ms = dl_started.elapsed().as_millis() as u32;
 
-        if raw_buf.len() < MAX_SCRIPT_RESP_BYTES && stream_err.is_none() {
+        if raw_buf.len() < MAX_SCRIPT_RESP_BYTES && stream_err.is_none() && !matching_resp_rules.is_empty() {
             let enc = header_value(&resp_headers, "content-encoding").to_owned();
             let decoded = if enc.is_empty() {
                 raw_buf.clone()
@@ -1233,6 +1469,8 @@ async fn forward_standard_http(
                 .unwrap_or("OK")
                 .to_owned();
             let hdrs_init = resp_headers.clone();
+            let script_req_method = req_method_str.clone();
+            let script_req_url = req_full_url.clone();
 
             let script_res = tokio::task::spawn_blocking(move || {
                 let mut cur_status = status_u16;
@@ -1245,8 +1483,8 @@ async fn forward_standard_http(
                     let out = run_capture_response_script(CaptureResponseScriptInput {
                         script: rule.script,
                         rule_name: rule.name.clone(),
-                        request_method: req_method_str.clone(),
-                        request_url: req_full_url.clone(),
+                        request_method: script_req_method.clone(),
+                        request_url: script_req_url.clone(),
                         request_headers: req_headers_snap.clone(),
                         request_body: req_body_snap.clone(),
                         status: cur_status,
@@ -1286,49 +1524,123 @@ async fn forward_standard_http(
                 if let Ok(sc) = StatusCode::from_u16(new_status) {
                     resp_parts.status = sc;
                 }
-                let final_bytes = if body_modified {
+                if body_modified {
                     new_headers.retain(|h| !h.name.eq_ignore_ascii_case("content-encoding"));
-                    new_body.into_bytes()
-                } else {
-                    raw_buf
-                };
+                    raw_buf = new_body.into_bytes();
+                }
+                total_bytes = raw_buf.len() as u64;
                 resp_headers = new_headers;
                 content_type = header_value(&resp_headers, CONTENT_TYPE.as_str()).to_owned();
                 rebuild_header_map(&mut resp_parts.headers, &resp_headers);
-                resp_parts.headers.remove(HeaderName::from_static("transfer-encoding"));
-                resp_parts.headers.remove(HeaderName::from_static("keep-alive"));
-                resp_parts.headers.remove(HeaderName::from_static("proxy-connection"));
-                resp_parts.headers.remove(HeaderName::from_static("upgrade"));
-                resp_parts.headers.remove(CONNECTION);
                 resp_parts.headers.insert(
                     http::header::CONTENT_LENGTH,
-                    HeaderValue::from_str(&final_bytes.len().to_string())
+                    HeaderValue::from_str(&raw_buf.len().to_string())
                         .unwrap_or_else(|_| HeaderValue::from_static("0")),
                 );
+            }
+        }
 
+        if let Some(bp_rule) = matching_resp_bp {
+            if stream_err.is_none() {
+                let enc = header_value(&resp_headers, "content-encoding").to_owned();
+                let decoded_resp = if enc.is_empty() {
+                    raw_buf.clone()
+                } else {
+                    decode_content_encoding(&raw_buf, &enc)
+                };
+                let body_truncated = decoded_resp.len() > MAX_BREAKPOINT_EDIT_BYTES;
+                let preview_slice = if body_truncated {
+                    &decoded_resp[..MAX_BREAKPOINT_EDIT_BYTES]
+                } else {
+                    &decoded_resp[..]
+                };
+                let preview_body = String::from_utf8_lossy(preview_slice).into_owned();
+                let (bp_id, rx) = shared.breakpoints.register(PendingBreakpointView {
+                    id: 0,
+                    rule_id: bp_rule.id.clone(),
+                    rule_name: bp_rule.name.clone(),
+                    phase: "response".to_owned(),
+                    created_at_ms: current_unix_ms(),
+                    method: req_method_str.clone(),
+                    url: req_full_url.clone(),
+                    host: target_host.to_owned(),
+                    status: status_u16,
+                    headers: resp_headers.clone(),
+                    body: preview_body.clone(),
+                    body_truncated,
+                });
+
+                let outcome = match tokio::time::timeout(BREAKPOINT_WAIT_TIMEOUT, rx).await {
+                    Ok(Ok(res)) => res,
+                    _ => {
+                        shared.breakpoints.remove(bp_id);
+                        BreakpointResolution {
+                            action: "continue".to_owned(),
+                            ..Default::default()
+                        }
+                    }
+                };
+
+                if outcome.action.trim().eq_ignore_ascii_case("abort") {
+                    let err_msg = format!("响应命中断点「{}」并被手动中止", bp_rule.name);
+                    if let Some(id) = flow_id {
+                        shared.store.set_response_head(
+                            id,
+                            502,
+                            Some(proto_tag),
+                            resp_headers,
+                            content_type,
+                        );
+                        shared.store.complete_flow(
+                            id,
+                            &[],
+                            0,
+                            FlowTiming {
+                                dns_tcp_ms,
+                                tls_ms,
+                                ttfb_ms,
+                                download_ms,
+                                total_ms: started.elapsed().as_millis() as u32,
+                            },
+                            Some(err_msg),
+                        );
+                    }
+                    return error_response(StatusCode::BAD_GATEWAY, "Response aborted by MioWire breakpoint");
+                }
+
+                if let Some(new_st) = outcome.status {
+                    if let Ok(sc) = StatusCode::from_u16(new_st) {
+                        status_u16 = new_st;
+                        resp_parts.status = sc;
+                    }
+                }
+                if let Some(new_h) = outcome.headers {
+                    resp_headers = new_h;
+                }
+                if let Some(new_b) = outcome.body {
+                    if !(body_truncated && new_b == preview_body) && new_b.as_bytes() != decoded_resp.as_slice() {
+                        raw_buf = new_b.into_bytes();
+                        resp_headers.retain(|h| !h.name.eq_ignore_ascii_case("content-encoding"));
+                    }
+                }
+                total_bytes = raw_buf.len() as u64;
+                content_type = header_value(&resp_headers, CONTENT_TYPE.as_str()).to_owned();
+                rebuild_header_map(&mut resp_parts.headers, &resp_headers);
+                resp_parts.headers.insert(
+                    http::header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&raw_buf.len().to_string())
+                        .unwrap_or_else(|_| HeaderValue::from_static("0")),
+                );
                 if let Some(id) = flow_id {
-                    shared.store.set_response_head(
+                    shared.store.append_script_logs(
                         id,
-                        status_u16,
-                        Some(proto_tag),
-                        resp_headers,
-                        content_type,
-                    );
-                    shared.store.complete_flow(
-                        id,
-                        &final_bytes,
-                        final_bytes.len() as u64,
-                        FlowTiming {
-                            dns_tcp_ms,
-                            tls_ms,
-                            ttfb_ms,
-                            download_ms,
-                            total_ms: started.elapsed().as_millis() as u32,
-                        },
-                        None,
+                        vec![ScriptLogEntry {
+                            level: "info".to_owned(),
+                            message: format!("[断点:{}] 响应阶段放行", bp_rule.name),
+                            elapsed_ms: 0,
+                        }],
                     );
                 }
-                return Response::from_parts(resp_parts, full_body(final_bytes));
             }
         }
 
@@ -1685,8 +1997,33 @@ where
         .map_err(|e| format!("http2 send_request failed: {e}"))
 }
 
+fn sync_mutated_request_body_headers(
+    parts: &mut http::request::Parts,
+    req_headers: &mut Vec<HeaderEntry>,
+    body_len: usize,
+) {
+    parts.headers.remove(CONTENT_ENCODING);
+    parts.headers.remove(http::header::CONTENT_LENGTH);
+    if body_len > 0 {
+        if let Ok(hv) = HeaderValue::from_str(&body_len.to_string()) {
+            parts.headers.insert(http::header::CONTENT_LENGTH, hv);
+        }
+    }
+    req_headers.retain(|h| {
+        !h.name.eq_ignore_ascii_case("content-encoding")
+            && !h.name.eq_ignore_ascii_case("content-length")
+    });
+    if body_len > 0 {
+        req_headers.push(HeaderEntry {
+            name: "Content-Length".to_owned(),
+            value: body_len.to_string(),
+        });
+    }
+}
+
 fn build_upstream_request(req_parts: &Request<()>, req_body_bytes: Vec<u8>, authority: &str) -> Request<ProxyBoxBody> {
-    let body = if req_body_bytes.is_empty() {
+    let body_len = req_body_bytes.len();
+    let body = if body_len == 0 {
         empty_body()
     } else {
         full_body(req_body_bytes)
@@ -1709,6 +2046,7 @@ fn build_upstream_request(req_parts: &Request<()>, req_body_bytes: Vec<u8>, auth
                 | "trailer"
                 | "transfer-encoding"
                 | "upgrade"
+                | "content-length"
         ) || lower.starts_with(':')
         {
             continue;
@@ -1718,6 +2056,12 @@ fn build_upstream_request(req_parts: &Request<()>, req_body_bytes: Vec<u8>, auth
             continue;
         }
         out.headers_mut().append(name.clone(), val.clone());
+    }
+
+    if body_len > 0 || req_parts.headers().contains_key(http::header::CONTENT_LENGTH) {
+        if let Ok(hv) = HeaderValue::from_str(&body_len.to_string()) {
+            out.headers_mut().insert(http::header::CONTENT_LENGTH, hv);
+        }
     }
 
     if !out.headers().contains_key(http::header::HOST) {
@@ -2086,6 +2430,106 @@ fn wildcard_glob_match(text: &str, pattern: &str) -> bool {
     pi == p.len()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_local_mock_response(
+    shared: &Arc<ProxyShared>,
+    started: Instant,
+    started_ms: u64,
+    method_str: String,
+    scheme: String,
+    target_host: String,
+    path_and_query: String,
+    url: String,
+    req_headers: Vec<HeaderEntry>,
+    collected: &[u8],
+    pid: Option<u32>,
+    proc_name: String,
+    proc_path: String,
+    req_script_logs: Vec<ScriptLogEntry>,
+    status: u16,
+    headers: Vec<HeaderEntry>,
+    body: String,
+) -> Response<ProxyBoxBody> {
+    let ct = header_value(&headers, CONTENT_TYPE.as_str()).to_owned();
+    let resp_bytes = body.into_bytes();
+    let flow_id = shared.store.begin_flow(
+        FlowSummary {
+            id: 0,
+            started_at_ms: started_ms,
+            method: method_str,
+            scheme,
+            host: target_host,
+            path: path_and_query,
+            url,
+            status,
+            protocol: "MOCK".to_owned(),
+            content_type: ct.clone(),
+            req_bytes: collected.len() as u64,
+            resp_bytes: resp_bytes.len() as u64,
+            duration_ms: started.elapsed().as_millis() as u32,
+            state: "completed".to_owned(),
+            process_pid: pid,
+            process_name: proc_name,
+            process_path: proc_path,
+            message_count: 0,
+            error: None,
+        },
+        req_headers,
+        collected,
+    );
+    if let Some(id) = flow_id {
+        shared
+            .store
+            .set_response_head(id, status, Some("MOCK"), headers.clone(), ct);
+        shared.store.append_script_logs(id, req_script_logs);
+        shared.store.complete_flow(
+            id,
+            &resp_bytes,
+            resp_bytes.len() as u64,
+            FlowTiming {
+                total_ms: started.elapsed().as_millis() as u32,
+                ..Default::default()
+            },
+            None,
+        );
+    }
+
+    let mut resp_builder = Response::builder().status(
+        StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+    );
+    for h in &headers {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(h.name.trim().as_bytes()),
+            HeaderValue::from_str(h.value.trim()),
+        ) {
+            let lc = hn.as_str().to_ascii_lowercase();
+            if lc != "content-length" && lc != "transfer-encoding" {
+                resp_builder = resp_builder.header(hn, hv);
+            }
+        }
+    }
+    resp_builder = resp_builder.header(http::header::CONTENT_LENGTH, resp_bytes.len().to_string());
+    resp_builder
+        .body(full_body(resp_bytes))
+        .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "mock build failed"))
+}
+
+fn match_url_and_method(url_pattern: &str, methods: &[String], method: &str, url: &str, host: &str) -> bool {
+    if !methods.is_empty() && !methods.iter().any(|m| m.eq_ignore_ascii_case(method)) {
+        return false;
+    }
+    let pat = url_pattern.trim();
+    if pat.is_empty() || pat == "*" {
+        return true;
+    }
+    if pat.contains('*') || pat.contains('?') {
+        wildcard_glob_match(url, pat) || wildcard_glob_match(host, pat)
+    } else {
+        url.to_ascii_lowercase().contains(&pat.to_ascii_lowercase())
+            || host_matches_pattern(host, pat)
+    }
+}
+
 fn capture_rule_matches(
     rule: &CaptureScriptRule,
     method: &str,
@@ -2102,22 +2546,25 @@ fn capture_rule_matches(
         "response" => rp == "response" || rp == "both",
         _ => false,
     };
-    if !phase_ok {
+    phase_ok && match_url_and_method(&rule.url_pattern, &rule.methods, method, url, host)
+}
+
+fn breakpoint_rule_matches(
+    rule: &CaptureBreakpointRule,
+    method: &str,
+    url: &str,
+    host: &str,
+    needed_phase: &str,
+) -> bool {
+    if !rule.enabled {
         return false;
     }
-    if !rule.methods.is_empty() && !rule.methods.iter().any(|m| m.eq_ignore_ascii_case(method)) {
-        return false;
-    }
-    let pat = rule.url_pattern.trim();
-    if pat.is_empty() || pat == "*" {
-        return true;
-    }
-    if pat.contains('*') || pat.contains('?') {
-        wildcard_glob_match(url, pat) || wildcard_glob_match(host, pat)
-    } else {
-        url.to_ascii_lowercase().contains(&pat.to_ascii_lowercase())
-            || host_matches_pattern(host, pat)
-    }
+    let phase_ok = match needed_phase {
+        "request" => rule.break_on_request,
+        "response" => rule.break_on_response,
+        _ => false,
+    };
+    phase_ok && match_url_and_method(&rule.url_pattern, &rule.methods, method, url, host)
 }
 
 #[cfg(test)]

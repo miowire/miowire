@@ -80,6 +80,7 @@ import {
   updateApiUiPrefs,
 } from "../../store/apiStore";
 import { envColorHex } from "../../store/apiJsonTools";
+import { openCollectionRunner } from "../../store/apiRunnerStore";
 import { ApiCollectionTree } from "../ApiCollectionTree";
 import { t } from "../../i18n";
 import {
@@ -530,6 +531,18 @@ export function SidebarExpanded(props: SidebarSharedProps) {
                 >
                   <Icon name="download" size={13} color={dark() ? "#F5F5F7" : "#1D1D1F"} />
                 </View>
+
+                <View
+                  testID="api-sidebar-runner-btn"
+                  role="button"
+                  accessible
+                  accessibilityLabel="批量运行接口集合"
+                  tooltip={<UiTooltip text="批量运行接口集合 (Collection Runner)" placement="bottom" />}
+                  onPress={() => openCollectionRunner(null)}
+                  class="w-[28px] h-[28px] rounded-[8px] bg-black/[0.04] hover:bg-black/[0.08] dark:bg-white/[0.06] dark:hover:bg-white/[0.11] border border-black/[0.05] dark:border-white/[0.07] items-center justify-center shrink-0"
+                >
+                  <Icon name="play" size={13} color={accent().icon} />
+                </View>
               </View>
 
               {props.creatingFolder() && (
@@ -931,7 +944,7 @@ export function SidebarExpanded(props: SidebarSharedProps) {
                   {props.statusLabel()}
                 </Text>
               </View>
-              {props.countdownLabel() && (
+              {Boolean(props.countdownLabel()) && (
                 <Text
                   class="text-[10.5px] font-semibold text-[#C96400] dark:text-[#FF9F0A] shrink-0"
                   style={TABULAR_NUMS_STYLE}

@@ -32,9 +32,9 @@ pub use script::{
     run_pre_request_script, validate_js_script,
 };
 pub use store::{
-    BodyPayloadView, CaptureConfig, CaptureScriptRule, CaptureStore, FacetCount, FlowDetail,
-    FlowListResult, FlowQuery, FlowSummary, FlowTiming, HeaderEntry, default_spool_dir,
-    host_matches_pattern,
+    BodyPayloadView, BreakpointResolution, CaptureBreakpointRule, CaptureConfig, CaptureScriptRule,
+    CaptureStore, FacetCount, FlowDetail, FlowListResult, FlowQuery, FlowSummary, FlowTiming,
+    HeaderEntry, PendingBreakpointView, default_spool_dir, host_matches_pattern,
 };
 pub use ws_sse::{SseEventRecord, SseStreamParser, WsFrameParser, WsFrameRecord};
 
@@ -1375,6 +1375,192 @@ mod tests {
             "expected intentional failure assertion to fail"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_interactive_breakpoint_request_and_response_modify_and_abort() {
+        let dir = temp_dir("bp_debug");
+        let ctrl = std::sync::Arc::new(ProxyController::new(&dir.join("ca"), dir.join("spool")).unwrap());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let origin_port = rt.block_on(spawn_http_origin(|req| async move {
+            let x_bp = req
+                .headers()
+                .get("x-bp-req")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let path = req.uri().path().to_owned();
+            let body_bytes = http_body_util::BodyExt::collect(req.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let body_txt = String::from_utf8_lossy(&body_bytes).into_owned();
+            let payload = serde_json::json!({
+                "path": path,
+                "bpReqHeader": x_bp,
+                "echoBody": body_txt
+            })
+            .to_string();
+            hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(bytes::Bytes::from(payload)))
+                .unwrap()
+        }));
+
+        let mut cfg = base_test_cfg();
+        cfg.breakpoints_enabled = true;
+        cfg.breakpoint_rules = vec![
+            CaptureBreakpointRule {
+                id: "bp1".to_owned(),
+                name: "ModifyReqResp".to_owned(),
+                enabled: true,
+                url_pattern: "*127.0.0.1*/items*".to_owned(),
+                methods: vec![],
+                break_on_request: true,
+                break_on_response: true,
+            },
+            CaptureBreakpointRule {
+                id: "bp2".to_owned(),
+                name: "MockRoute".to_owned(),
+                enabled: true,
+                url_pattern: "*127.0.0.1*/mockme*".to_owned(),
+                methods: vec![],
+                break_on_request: true,
+                break_on_response: false,
+            },
+            CaptureBreakpointRule {
+                id: "bp3".to_owned(),
+                name: "AbortRoute".to_owned(),
+                enabled: true,
+                url_pattern: "*127.0.0.1*/abortme*".to_owned(),
+                methods: vec![],
+                break_on_request: true,
+                break_on_response: false,
+            },
+        ];
+        let proxy_port = ctrl.start(cfg).unwrap();
+
+        // 1. Background request hitting both request & response breakpoints on /items
+        let ctrl_bg = ctrl.clone();
+        let items_fut = rt.spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+                .await
+                .unwrap();
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let req_raw = format!(
+                "POST http://127.0.0.1:{origin_port}/items HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nContent-Length: 8\r\nConnection: close\r\n\r\norigBody"
+            );
+            stream.write_all(req_raw.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let wait_for_bp = |phase: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let pending = ctrl_bg.list_pending_breakpoints();
+                if let Some(item) = pending.into_iter().find(|p| p.phase == phase) {
+                    return item;
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for {phase} breakpoint");
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        };
+
+        let req_bp = wait_for_bp("request");
+        assert_eq!(req_bp.body, "origBody");
+        let mut edited_req_hdrs = req_bp.headers.clone();
+        edited_req_hdrs.push(HeaderEntry {
+            name: "X-Bp-Req".to_owned(),
+            value: "edited-by-bp".to_owned(),
+        });
+        assert!(ctrl.resolve_breakpoint(
+            req_bp.id,
+            BreakpointResolution {
+                action: "continue".to_owned(),
+                headers: Some(edited_req_hdrs),
+                body: Some("mutatedBody".to_owned()),
+                ..Default::default()
+            }
+        ));
+
+        let resp_bp = wait_for_bp("response");
+        assert_eq!(resp_bp.status, 200);
+        assert!(resp_bp.body.contains("edited-by-bp"));
+        assert!(resp_bp.body.contains("mutatedBody"));
+        assert!(ctrl.resolve_breakpoint(
+            resp_bp.id,
+            BreakpointResolution {
+                action: "continue".to_owned(),
+                status: Some(201),
+                body: Some(r#"{"bp":"ok"}"#.to_owned()),
+                ..Default::default()
+            }
+        ));
+
+        let raw_items_resp = rt.block_on(items_fut).unwrap();
+        assert!(raw_items_resp.contains("201"), "expected 201 in {raw_items_resp}");
+        assert!(raw_items_resp.contains(r#"{"bp":"ok"}"#), "expected mutated body in {raw_items_resp}");
+
+        // 2. Mock action short-circuits without touching origin
+        let mock_fut = rt.spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+                .await
+                .unwrap();
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let req_raw = format!(
+                "GET http://127.0.0.1:{origin_port}/mockme HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req_raw.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let mock_bp = wait_for_bp("request");
+        assert!(ctrl.resolve_breakpoint(
+            mock_bp.id,
+            BreakpointResolution {
+                action: "mock".to_owned(),
+                status: Some(202),
+                body: Some(r#"{"mocked":true}"#.to_owned()),
+                ..Default::default()
+            }
+        ));
+        let raw_mock_resp = rt.block_on(mock_fut).unwrap();
+        assert!(raw_mock_resp.contains("202"), "expected 202 in {raw_mock_resp}");
+        assert!(raw_mock_resp.contains(r#"{"mocked":true}"#));
+
+        // 3. Abort action returns 502 immediately
+        let abort_fut = rt.spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+                .await
+                .unwrap();
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let req_raw = format!(
+                "GET http://127.0.0.1:{origin_port}/abortme HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req_raw.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let abort_bp = wait_for_bp("request");
+        assert!(ctrl.resolve_breakpoint(
+            abort_bp.id,
+            BreakpointResolution {
+                action: "abort".to_owned(),
+                ..Default::default()
+            }
+        ));
+        let raw_abort_resp = rt.block_on(abort_fut).unwrap();
+        assert!(raw_abort_resp.contains("502"), "expected 502 in {raw_abort_resp}");
+        assert_eq!(ctrl.pending_breakpoint_count(), 0);
+
+        ctrl.stop().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

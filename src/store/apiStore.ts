@@ -961,6 +961,43 @@ export function expandAncestorsOfFolder(folderId: string | null): void {
   schedulePersistApi();
 }
 
+export function collectFolderRequestIdsRecursive(
+  folderId: string | null,
+  folders = apiFolders(),
+  requests = apiSavedRequests(),
+): string[] {
+  const result: string[] = [];
+  if (folderId === null) {
+    const folderMap = new Set(folders.map((f) => f.id));
+    const visit = (fid: string) => {
+      for (const req of requests) {
+        if (req.folderId === fid) result.push(req.id);
+      }
+      for (const child of folders) {
+        if (child.parentId === fid) visit(child.id);
+      }
+    };
+    for (const f of folders) {
+      if (!f.parentId || !folderMap.has(f.parentId)) visit(f.id);
+    }
+    for (const r of requests) {
+      if (!r.folderId || !folderMap.has(r.folderId)) result.push(r.id);
+    }
+    return result;
+  }
+
+  const visitSub = (fid: string) => {
+    for (const req of requests) {
+      if (req.folderId === fid) result.push(req.id);
+    }
+    for (const child of folders) {
+      if (child.parentId === fid) visitSub(child.id);
+    }
+  };
+  visitSub(folderId);
+  return result;
+}
+
 export function countFolderRequestsRecursive(
   folderId: string,
   folders = apiFolders(),
@@ -1486,7 +1523,7 @@ export function deleteApiCookie(cookieId: string): void {
   schedulePersistApi();
 }
 
-function applyVarPatchesToStore(
+export function applyVarPatchesToStore(
   envPatches: Array<{ key: string; value?: string | null }>,
   globalPatches: Array<{ key: string; value?: string | null }>,
 ): void {
@@ -1570,7 +1607,7 @@ function resolveMatchingCookieHeader(rawUrl: string): string | null {
   return matched.map((c) => `${c.name}=${c.value}`).join("; ");
 }
 
-function storeResponseCookies(rawUrl: string, respHeaders: Array<{ name: string; value: string }>): void {
+export function storeResponseCookies(rawUrl: string, respHeaders: Array<{ name: string; value: string }>): void {
   if (!apiAutoCookies()) return;
   const incoming: Array<Omit<ApiCookieEntry, "id">> = [];
   for (const h of respHeaders) {
@@ -1596,7 +1633,7 @@ function storeResponseCookies(rawUrl: string, respHeaders: Array<{ name: string;
 // Execute HTTP / SSE / WebSocket Requests
 // ============================================================================
 
-function buildExecutionPayload(
+export function buildExecutionPayload(
   draft: ApiRequestDraft,
   requestToken: string,
   envMap: Record<string, string>,

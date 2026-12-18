@@ -108,7 +108,7 @@ export function UiPageTransition(props: { keyId: () => string; children: JSX.Ele
     }
     if (nextKey === lastKey) return;
     lastKey = nextKey;
-    queueMicrotask(() => {
+    setTimeout(() => {
       if (reduceMotion()) {
         motion.reset();
         return;
@@ -120,7 +120,7 @@ export function UiPageTransition(props: { keyId: () => string; children: JSX.Ele
         ],
         duration: MOTION_DURATION.fast,
       });
-    });
+    }, 0);
   });
 
   return (
@@ -192,18 +192,18 @@ export function AppleCard(props: {
       class={`rounded-[14px] ${cardSurfaceClass()} min-w-0 shrink-0 ${props.class ?? ""}`}
       style={props.style}
     >
-      {(props.title || props.right) && (
+      {Boolean(props.title || props.right) && (
         <View class="flex-row items-center justify-between gap-2 px-4 pt-3.5 pb-2">
           <View class="flex-row items-center gap-2 min-w-0 flex-1">
-            {props.icon && (
+            {Boolean(props.icon) && (
               <Icon
-                name={props.icon}
+                name={props.icon!}
                 size={15}
                 color={props.iconColor ?? (dark() ? "#E5E5EA" : "#1D1D1F")}
               />
             )}
             <View class="min-w-0 flex-1">
-              {props.title && (
+              {Boolean(props.title) && (
                 <View class="flex-row items-center gap-1.5 min-w-0">
                   <Text
                     role="header"
@@ -872,7 +872,7 @@ export function AppleNumberInput(props: {
         class="flex-1 min-w-0 h-[30px] text-[13px] text-[#1D1D1F] dark:text-[#F5F5F7]"
       />
 
-      {props.unit && (
+      {Boolean(props.unit) && (
         <Text class="text-[11px] text-[#5C5C62] dark:text-[#8E8E93] shrink-0">
           {props.unit}
         </Text>
@@ -1083,13 +1083,13 @@ export function AppleSegmented<T extends string>(props: {
     );
     const pw = pillWidth();
     if (pw > 0) {
-      queueMicrotask(() => {
+      setTimeout(() => {
         if (reduceMotion()) {
           pillX.set(idx * pw);
         } else {
           void pillX.spring(idx * pw, { stiffness: 380, damping: 30, mass: 0.8 });
         }
-      });
+      }, 0);
     }
   });
 
@@ -1414,7 +1414,7 @@ export function UiMenuItem(props: {
         {props.label}
       </Text>
       {props.statusTone && <UiStatusDot tone={props.statusTone} />}
-      {props.shortcut && (
+      {Boolean(props.shortcut) && (
         <Text
           class="text-[10.5px] font-medium text-[#6E6E73] dark:text-[#98989D] shrink-0"
           style={TABULAR_NUMS_STYLE}

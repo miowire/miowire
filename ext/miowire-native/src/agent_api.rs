@@ -841,7 +841,7 @@ mod tests {
         let caps_v: Value = serde_json::from_str(&caps_raw).unwrap();
         assert_eq!(caps_v["status"], 200);
         let caps_arr = caps_v["body"]["data"]["capabilities"].as_array().unwrap();
-        assert_eq!(caps_arr.len(), 41);
+        assert_eq!(caps_arr.len(), 44);
 
         for (intent, expected_a, expected_b) in [
             ("%E9%87%8D%E5%86%99", "manage_capture_scripts", "validate_js_script"),

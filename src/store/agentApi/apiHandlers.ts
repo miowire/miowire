@@ -1,6 +1,13 @@
 import { ApiRunner, CaptureProxy } from "miowire-native";
 import { switchAppMode } from "../miowireStore";
 import {
+  apiRunnerOpen,
+  apiRunnerSelectedReqIds,
+  apiRunnerTargetFolderId,
+  listRunnerCandidateRequests,
+  startCollectionRun,
+} from "../apiRunnerStore";
+import {
   apiActiveEnvId,
   apiEnvironments,
   apiFolderScriptDialogOpen,
@@ -56,6 +63,7 @@ import {
   asOptBool,
   asOptNum,
   asOptString,
+  asOptStringArray,
   assertValidJsScript,
   buildApiEnvAndGlobalsMaps,
   CapabilityError,
@@ -531,6 +539,59 @@ export async function dispatchApiTool(
         code: generateCodeSnippet(draft, envMap, globalsMap, targetRaw),
       };
     }
+
+    case "run_api_collection": {
+      const folderId = asOptString(args, "folder_id", "folderId")?.trim() || null;
+      if (folderId && !apiFolders().some((f) => f.id === folderId)) {
+        throw new CapabilityError(404, "resource_not_found", `未找到集合目录 ${folderId}`);
+      }
+      const reqIds = asOptStringArray(args, "request_ids", "requestIds");
+      const iterations = Math.max(1, Math.min(20, Math.round(asOptNum(args, "iterations") ?? 1)));
+      const delayMs = Math.max(0, Math.min(5000, Math.round(asOptNum(args, "delay_ms", "delayMs") ?? 0)));
+      const stopOnError = asOptBool(args, "stop_on_error", "stopOnError") ?? false;
+      const openInUi = asOptBool(args, "open_runner_in_ui", "openRunnerInUi") ?? false;
+
+      if (openInUi) {
+        switchAppMode("api");
+        apiRunnerTargetFolderId.set(folderId);
+        if (reqIds?.length) apiRunnerSelectedReqIds.set(reqIds);
+        apiRunnerOpen.set(true);
+      }
+
+      const session = await startCollectionRun({
+        folderId,
+        requestIds: reqIds,
+        iterations,
+        delayMs,
+        stopOnError,
+      });
+      return {
+        run_id: session.runId,
+        target: session.targetLabel,
+        iterations: session.iterations,
+        total_planned: session.totalPlanned,
+        completed_count: session.completedCount,
+        passed_requests: session.passedRequests,
+        failed_requests: session.failedRequests,
+        passed_assertions: session.passedAssertions,
+        failed_assertions: session.failedAssertions,
+        cancelled: session.cancelled,
+        items: session.items.map((it) => ({
+          iteration: it.iteration,
+          order_index: it.orderIndex,
+          request_id: it.requestId,
+          name: it.name,
+          method: it.method,
+          url: aiRedactCaptureSecrets() ? redactUrlQueryParams(it.url) : it.url,
+          status: it.status,
+          ok: it.ok,
+          duration_ms: it.durationMs,
+          assertions: it.assertions,
+          error: it.error,
+        })),
+      };
+    }
+
     default:
       return NOT_HANDLED;
   }
@@ -684,6 +745,23 @@ export function preflightApiTool(tool: string, args: JsonObj, ctx: PreflightDraf
       }
       break;
     }
+
+    case "run_api_collection": {
+      mutating = true;
+      const folderId = asOptString(args, "folder_id", "folderId")?.trim() || null;
+      if (folderId && !apiFolders().some((f) => f.id === folderId)) {
+        throw new CapabilityError(404, "resource_not_found", `未找到集合目录 ${folderId}`);
+      }
+      const reqIds = asOptStringArray(args, "request_ids", "requestIds");
+      const count = reqIds?.length ?? listRunnerCandidateRequests(folderId).length;
+      if (count === 0) {
+        throw new CapabilityError(400, "validation_error", "目标集合中暂无可执行的 HTTP 接口");
+      }
+      const iters = Math.max(1, Math.min(20, Math.round(asOptNum(args, "iterations") ?? 1)));
+      wouldChange.push(`批量执行 ${count} 个接口 × ${iters} 轮`);
+      break;
+    }
+
     default:
       handled = false;
       break;

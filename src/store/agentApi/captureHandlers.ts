@@ -1,22 +1,35 @@
 import { CaptureProxy, type CaptureHeaderEntry } from "miowire-native";
 import { captureQuicBlockActive, switchAppMode } from "../miowireStore";
 import {
+  activePendingBreakpointId,
+  addCaptureBreakpointRule,
   addCaptureScriptRule,
+  breakpointInterceptOpen,
+  captureBreakpointDialogOpen,
   captureConfig,
   captureScriptDialogOpen,
   captureStatus,
   clearCaptureFlowsAction,
+  deleteCaptureBreakpointRule,
   deleteCaptureFlowAction,
   deleteCaptureScriptRule,
   importCaptureHarAction,
+  pendingBreakpoints,
   refreshCaptureFlowsNow,
   refreshCaptureStatusSync,
+  refreshPendingBreakpointsNow,
+  releaseAllBreakpointsAction,
+  resolvePendingBreakpointAction,
   selectCaptureFlowAction,
+  selectedCaptureBreakpointId,
   selectedCaptureScriptId,
   startCaptureProxyAction,
   stopCaptureProxyAction,
+  toggleCaptureBreakpointsEnabled,
+  updateCaptureBreakpointRule,
   updateCaptureConfigAction,
   updateCaptureScriptRule,
+  type CaptureBreakpointRuleConfig,
   type CaptureScriptRuleConfig,
 } from "../captureStore";
 import {
@@ -464,6 +477,146 @@ export async function dispatchCaptureTool(
       };
     }
 
+    case "manage_capture_breakpoints": {
+      const action = asOptString(args, "action") ?? "list";
+      const switchUi = asOptBool(args, "switch_ui", "switchUi") ?? false;
+      const openDialog = asOptBool(args, "open_dialog_in_ui", "openDialogInUi") ?? false;
+      if (switchUi || openDialog) switchAppMode("capture");
+
+      if (action === "list") {
+        if (openDialog) captureBreakpointDialogOpen.set(true);
+        return {
+          breakpoints_enabled: captureConfig().breakpointsEnabled,
+          rules: captureConfig().breakpointRules,
+        };
+      }
+      if (action === "set_enabled") {
+        const en = asOptBool(args, "enabled");
+        toggleCaptureBreakpointsEnabled(en);
+        if (openDialog) captureBreakpointDialogOpen.set(true);
+        return {
+          ok: true,
+          breakpoints_enabled: captureConfig().breakpointsEnabled,
+          rules: captureConfig().breakpointRules,
+        };
+      }
+      if (action === "clear") {
+        const prevCount = captureConfig().breakpointRules.length;
+        updateCaptureConfigAction({ breakpointRules: [], breakpointsEnabled: false });
+        selectedCaptureBreakpointId.set(null);
+        return { ok: true, cleared_count: prevCount, rules: [] };
+      }
+      if (action === "add") {
+        const created = addCaptureBreakpointRule({
+          name: asOptString(args, "name")?.trim() || undefined,
+          enabled: asOptBool(args, "enabled") ?? true,
+          urlPattern: asOptString(args, "url_pattern", "urlPattern") ?? "*",
+          methods: normalizeCaptureMethods(args),
+          breakOnRequest: asOptBool(args, "break_on_request", "breakOnRequest") ?? true,
+          breakOnResponse: asOptBool(args, "break_on_response", "breakOnResponse") ?? true,
+        });
+        if (openDialog) {
+          selectedCaptureBreakpointId.set(created.id);
+          captureBreakpointDialogOpen.set(true);
+        }
+        return { ok: true, rule: created, rule_id: created.id, rules: captureConfig().breakpointRules };
+      }
+
+      const ruleId = asOptString(args, "rule_id", "ruleId")?.trim();
+      if (!ruleId) throw new CapabilityError(400, "validation_error", "缺少断点规则 ID `rule_id`");
+      const existing = captureConfig().breakpointRules.find((r) => r.id === ruleId);
+      if (!existing) throw new CapabilityError(404, "resource_not_found", `未找到断点规则 ${ruleId}`);
+
+      if (action === "delete") {
+        deleteCaptureBreakpointRule(ruleId);
+        return { ok: true, deleted_rule_id: ruleId, rules: captureConfig().breakpointRules };
+      }
+      if (action === "toggle") {
+        updateCaptureBreakpointRule(ruleId, { enabled: asOptBool(args, "enabled") ?? !existing.enabled });
+        if (openDialog) {
+          selectedCaptureBreakpointId.set(ruleId);
+          captureBreakpointDialogOpen.set(true);
+        }
+        return {
+          ok: true,
+          rule: captureConfig().breakpointRules.find((r) => r.id === ruleId),
+          rules: captureConfig().breakpointRules,
+        };
+      }
+      if (action === "update") {
+        const patch: Partial<CaptureBreakpointRuleConfig> = {};
+        const name = asOptString(args, "name")?.trim();
+        if (name) patch.name = name;
+        const en = asOptBool(args, "enabled");
+        if (en !== undefined) patch.enabled = en;
+        const urlPat = asOptString(args, "url_pattern", "urlPattern");
+        if (urlPat !== undefined) patch.urlPattern = urlPat;
+        if (hasAnyKey(args, ["methods", "method_filter", "methodFilter"])) {
+          patch.methods = normalizeCaptureMethods(args);
+        }
+        const br = asOptBool(args, "break_on_request", "breakOnRequest");
+        if (br !== undefined) patch.breakOnRequest = br;
+        const bresp = asOptBool(args, "break_on_response", "breakOnResponse");
+        if (bresp !== undefined) patch.breakOnResponse = bresp;
+        updateCaptureBreakpointRule(ruleId, patch);
+        if (openDialog) {
+          selectedCaptureBreakpointId.set(ruleId);
+          captureBreakpointDialogOpen.set(true);
+        }
+        return {
+          ok: true,
+          rule: captureConfig().breakpointRules.find((r) => r.id === ruleId),
+          rules: captureConfig().breakpointRules,
+        };
+      }
+      throw new CapabilityError(400, "validation_error", `不支持的断点操作 \`${action}\``);
+    }
+
+    case "resolve_capture_breakpoint": {
+      const action = asOptString(args, "action") ?? "list_pending";
+      const openDialog = asOptBool(args, "open_dialog_in_ui", "openDialogInUi") ?? false;
+      const pending = refreshPendingBreakpointsNow(false);
+
+      if (action === "list_pending") {
+        if (openDialog && pending.length > 0) {
+          switchAppMode("capture");
+          activePendingBreakpointId.set(pending[0]!.id);
+          breakpointInterceptOpen.set(true);
+        }
+        return { count: pending.length, pending };
+      }
+      if (action === "release_all") {
+        releaseAllBreakpointsAction();
+        return { ok: true, released_count: pending.length, pending: [] };
+      }
+      if (action === "resolve") {
+        const bpId = asOptNum(args, "breakpoint_id", "breakpointId") ?? pending[0]?.id;
+        if (bpId === undefined) {
+          throw new CapabilityError(404, "resource_not_found", "当前没有等待处理的暂停断点");
+        }
+        const resAction = (asOptString(args, "resolution_action", "resolutionAction") ?? "continue").toLowerCase();
+        if (resAction !== "continue" && resAction !== "abort" && resAction !== "mock") {
+          throw new CapabilityError(400, "validation_error", "`resolution_action` 仅支持 continue | abort | mock");
+        }
+        const parsedHdrs = args.headers !== undefined ? parseHeadersInput(args.headers) : undefined;
+        const ok = resolvePendingBreakpointAction(Math.round(bpId), {
+          action: resAction,
+          method: asOptString(args, "method"),
+          url: asOptString(args, "url"),
+          status: asOptNum(args, "status"),
+          headers: parsedHdrs,
+          body: asOptString(args, "body"),
+        });
+        return {
+          ok,
+          breakpoint_id: Math.round(bpId),
+          resolution_action: resAction,
+          remaining_count: pendingBreakpoints().length,
+        };
+      }
+      throw new CapabilityError(400, "validation_error", "`action` 仅支持 list_pending | resolve | release_all");
+    }
+
     case "export_capture_curl": {
       const rawId = asOptNum(args, "flow_id", "flowId");
       if (rawId === undefined || rawId < 0) {
@@ -609,6 +762,44 @@ export function preflightCaptureTool(tool: string, args: JsonObj, ctx: Preflight
       if (!existing) throw new CapabilityError(404, "resource_not_found", `未找到抓包重写规则 ${ruleId}`);
       if (action === "delete") dangerous = true;
       wouldChange.push(`${action} 抓包重写规则「${existing.name}」`);
+      break;
+    }
+
+    case "manage_capture_breakpoints": {
+      const action = asOptString(args, "action") ?? "list";
+      if (action === "list") break;
+      mutating = true;
+      if (action === "clear") {
+        dangerous = true;
+        wouldChange.push(`清空全部 ${captureConfig().breakpointRules.length} 条抓包断点规则`);
+        break;
+      }
+      if (action === "set_enabled") {
+        wouldChange.push(`${asOptBool(args, "enabled") === false ? "关闭" : "开启"}抓包交互式断点`);
+        break;
+      }
+      if (action === "add") {
+        wouldChange.push(`添加断点规则「${asOptString(args, "name")?.trim() || "未命名断点"}」`);
+        break;
+      }
+      const ruleId = asOptString(args, "rule_id", "ruleId")?.trim();
+      if (!ruleId) throw new CapabilityError(400, "validation_error", "缺少断点规则 ID `rule_id`");
+      const existing = captureConfig().breakpointRules.find((r) => r.id === ruleId);
+      if (!existing) throw new CapabilityError(404, "resource_not_found", `未找到断点规则 ${ruleId}`);
+      if (action === "delete") dangerous = true;
+      wouldChange.push(`${action} 断点规则「${existing.name}」`);
+      break;
+    }
+
+    case "resolve_capture_breakpoint": {
+      const action = asOptString(args, "action") ?? "list_pending";
+      if (action === "list_pending") break;
+      mutating = true;
+      wouldChange.push(
+        action === "release_all"
+          ? "放行全部暂停中的抓包断点"
+          : `处理抓包断点 (${asOptString(args, "resolution_action", "resolutionAction") ?? "continue"})`,
+      );
       break;
     }
 

@@ -963,7 +963,7 @@ export function FlowInspectorDrawer(props: {
 
   effect(() => {
     if (selectedFlowId() === null) {
-      queueMicrotask(() => {
+      setTimeout(() => {
         if (selectedFlowId() === null) {
           drawerInspectorTab.set("response");
           reqPaneSubTab.set("headers");
@@ -972,7 +972,7 @@ export function FlowInspectorDrawer(props: {
           payloadBodyWrap.set(true);
           sseAggregatedMode.set(false);
         }
-      });
+      }, 0);
     }
   });
 

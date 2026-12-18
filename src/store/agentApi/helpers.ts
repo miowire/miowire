@@ -317,6 +317,10 @@ export function sanitizeCaptureConfigForAi(cfg: CaptureClientConfig) {
     scriptRulesCount: cfg.scriptRules.length,
     enabledScriptRulesCount: cfg.scriptRules.filter((r) => r.enabled).length,
     scriptRules: cfg.scriptRules,
+    breakpointsEnabled: cfg.breakpointsEnabled,
+    breakpointRulesCount: cfg.breakpointRules.length,
+    enabledBreakpointRulesCount: cfg.breakpointRules.filter((r) => r.enabled).length,
+    breakpointRules: cfg.breakpointRules,
   };
 }
 
@@ -330,6 +334,8 @@ export function buildCaptureConfigPatch(args: JsonObj): Partial<CaptureClientCon
   if (decrypt !== undefined) patch.decryptHttps = decrypt;
   const stripAltSvc = asOptBool(args, "strip_alt_svc", "stripAltSvc");
   if (stripAltSvc !== undefined) patch.stripAltSvc = stripAltSvc;
+  const breakpointsEnabled = asOptBool(args, "breakpoints_enabled", "breakpointsEnabled");
+  if (breakpointsEnabled !== undefined) patch.breakpointsEnabled = breakpointsEnabled;
   const blockQuic = asOptBool(args, "block_quic_udp443", "blockQuicUdp443");
   if (blockQuic !== undefined) patch.blockQuicUdp443 = blockQuic;
   const upMode = asOptString(args, "upstream_mode", "upstreamMode");

@@ -425,7 +425,7 @@ function useIconTriggerEffect(trigger: () => number, onTrigger: () => void): voi
     const n = trigger();
     if (n <= 0 || n === lastTrigger) return;
     lastTrigger = n;
-    queueMicrotask(onTrigger);
+    setTimeout(onTrigger, 0);
   });
 }
 

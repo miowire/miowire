@@ -92,7 +92,7 @@ export function ApiCodeEditor(props: ApiCodeEditorProps) {
       diagTimer = null;
     }
     if (next.length > LARGE_EDITOR_DIAGNOSTIC_LIMIT_BYTES) {
-      queueMicrotask(() => debouncedValue.set(""));
+      setTimeout(() => debouncedValue.set(""), 0);
       return;
     }
     const delay = next.length === 0 ? 10 : next.length > 64 * 1024 ? 260 : 140;

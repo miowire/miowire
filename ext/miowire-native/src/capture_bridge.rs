@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use miowire_proxy::{
-    CaptureConfig, DetectedUpstream, FlowDetail, FlowQuery, PlatformCertStore, PlatformProxyConfig,
-    ProxyController, ReplayRequest, current_platform, default_spool_dir,
+    BreakpointResolution, CaptureConfig, DetectedUpstream, FlowDetail, FlowQuery, HeaderEntry,
+    PendingBreakpointView, PlatformCertStore, PlatformProxyConfig, ProxyController, ReplayRequest,
+    current_platform, default_spool_dir,
 };
 use nsh_core::prelude::*;
 
@@ -25,8 +26,38 @@ pub struct CaptureStatus {
     pub upstream_host: String,
     pub upstream_port: u16,
     pub flow_count: u32,
+    pub pending_breakpoint_count: u32,
     pub revision: f64,
     pub last_error: Option<String>,
+}
+
+/// Live paused HTTP request or response awaiting interactive breakpoint resolution.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct CapturePendingBreakpoint {
+    /// Monotonic pending breakpoint pause identifier.
+    pub id: f64,
+    /// Matched breakpoint rule ID.
+    pub rule_id: String,
+    /// Matched breakpoint rule display name.
+    pub rule_name: String,
+    /// Intercept phase (`request` | `response`).
+    pub phase: String,
+    /// Pause timestamp in Unix milliseconds.
+    pub created_at_ms: f64,
+    /// HTTP method (`GET`, `POST`, ...).
+    pub method: String,
+    /// Full request URL.
+    pub url: String,
+    /// Target host header.
+    pub host: String,
+    /// Upstream response status code (`0` in request phase).
+    pub status: u16,
+    /// Editable header list.
+    pub headers: Vec<CaptureHeaderEntry>,
+    /// Editable UTF-8 body preview.
+    pub body: String,
+    /// Whether the body exceeded the interactive edit limit and was truncated.
+    pub body_truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -250,6 +281,7 @@ fn collect_status(force_ca_probe: bool) -> CaptureStatus {
                 upstream_host: cfg.upstream_host,
                 upstream_port: cfg.upstream_port,
                 flow_count: list.total_count as u32,
+                pending_breakpoint_count: ctrl.pending_breakpoint_count() as u32,
                 revision: list.revision as f64,
                 last_error: get_last_error(),
             }
@@ -268,6 +300,7 @@ fn collect_status(force_ca_probe: bool) -> CaptureStatus {
             upstream_host: String::new(),
             upstream_port: 0,
             flow_count: 0,
+            pending_breakpoint_count: 0,
             revision: 0.0,
             last_error: Some(err),
         },
@@ -528,6 +561,106 @@ impl CaptureProxy {
             ctrl.store().set_recording(recording);
         }
         collect_status(false)
+    }
+
+    /// Lists all HTTP requests or responses currently paused at interactive breakpoints.
+    pub fn list_breakpoints() -> Vec<CapturePendingBreakpoint> {
+        match controller() {
+            Ok(ctrl) => ctrl
+                .list_pending_breakpoints()
+                .into_iter()
+                .map(|b: PendingBreakpointView| CapturePendingBreakpoint {
+                    id: b.id as f64,
+                    rule_id: b.rule_id,
+                    rule_name: b.rule_name,
+                    phase: b.phase,
+                    created_at_ms: b.created_at_ms as f64,
+                    method: b.method,
+                    url: b.url,
+                    host: b.host,
+                    status: b.status,
+                    headers: map_headers(b.headers),
+                    body: b.body,
+                    body_truncated: b.body_truncated,
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Resolves a paused breakpoint with edited request/response fields, Mock response, or Abort.
+    pub fn resolve_breakpoint(id: f64, resolution_json: String) -> CaptureActionResult {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(rename_all = "camelCase", default)]
+        struct JsBpResolution {
+            action: String,
+            method: Option<String>,
+            url: Option<String>,
+            status: Option<u16>,
+            headers: Option<Vec<HeaderEntry>>,
+            body: Option<String>,
+        }
+        let parsed: JsBpResolution = match serde_json::from_str(&resolution_json) {
+            Ok(v) => v,
+            Err(e) => {
+                return CaptureActionResult {
+                    ok: false,
+                    message: format!("断点放行参数解析失败: {e}"),
+                    status: collect_status(false),
+                };
+            }
+        };
+        let bp_id = if id.is_finite() && id >= 1.0 { id as u64 } else { 0 };
+        let res = BreakpointResolution {
+            action: if parsed.action.is_empty() {
+                "continue".to_owned()
+            } else {
+                parsed.action
+            },
+            method: parsed.method,
+            url: parsed.url,
+            status: parsed.status,
+            headers: parsed.headers,
+            body: parsed.body,
+        };
+        match controller() {
+            Ok(ctrl) => {
+                let ok = ctrl.resolve_breakpoint(bp_id, res);
+                CaptureActionResult {
+                    ok,
+                    message: if ok {
+                        format!("断点 #{bp_id} 已处理")
+                    } else {
+                        format!("断点 #{bp_id} 已不存在或已超时放行")
+                    },
+                    status: collect_status(false),
+                }
+            }
+            Err(e) => CaptureActionResult {
+                ok: false,
+                message: e,
+                status: collect_status(false),
+            },
+        }
+    }
+
+    /// Releases all currently paused interactive breakpoints unmodified.
+    pub fn release_all_breakpoints() -> CaptureActionResult {
+        match controller() {
+            Ok(ctrl) => {
+                let count = ctrl.release_all_breakpoints();
+                CaptureActionResult {
+                    ok: true,
+                    message: format!("已全部放行 {count} 个暂停中的断点"),
+                    status: collect_status(false),
+                }
+            }
+            Err(e) => CaptureActionResult {
+                ok: false,
+                message: e,
+                status: collect_status(false),
+            },
+        }
     }
 
     /// Installs the per-machine MioWire Root CA into the current user's trusted store.

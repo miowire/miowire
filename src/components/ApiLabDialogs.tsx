@@ -187,7 +187,7 @@ export function ApiImportDialog() {
           />
         </View>
 
-        {livePreviewLabel() && (
+        {Boolean(livePreviewLabel()) && (
           <View class="flex-row items-center gap-1.5 px-2.5 py-1 rounded-[7px] bg-[#007AFF]/8 dark:bg-[#0A84FF]/14 border border-[#007AFF]/20 min-w-0">
             <Icon name="check" size={11.5} color={isDark() ? "#64D2FF" : "#007AFF"} />
             <Text class="text-[11.5px] font-medium text-[#007AFF] dark:text-[#64D2FF] truncate flex-1 min-w-0">
@@ -215,7 +215,7 @@ export function ApiImportDialog() {
           />
         </View>
 
-        {importInlineError() && (
+        {Boolean(importInlineError()) && (
           <View class="rounded-[8px] px-2.5 py-1.5 bg-[#FF3B30]/10 border border-[#FF3B30]/25">
             <Text class="text-[11.5px] text-[#FF3B30] dark:text-[#FF453A]">
               {importInlineError()}
@@ -1558,7 +1558,7 @@ export function ApiCommandPaletteDialog() {
                     <Icon name={cmd.icon} size={13} color={dark() ? "#AEAEB2" : "#515156"} />
                     <Text class="text-[12px] text-[#1D1D1F] dark:text-[#F5F5F7]">{cmd.label}</Text>
                   </View>
-                  {cmd.shortcut && (
+                  {Boolean(cmd.shortcut) && (
                     <Text class="text-[10.5px] text-[#8E8E93]">{cmd.shortcut}</Text>
                   )}
                 </View>

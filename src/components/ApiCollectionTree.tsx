@@ -23,6 +23,7 @@ import {
   type ApiTreeDropTarget,
 } from "../store/apiStore";
 import { activeTab, switchAppMode } from "../store/miowireStore";
+import { openCollectionRunner } from "../store/apiRunnerStore";
 import type { ApiCollectionFolder, ApiSavedRequest } from "../types/api";
 import {
   Icon,
@@ -490,6 +491,11 @@ export function ApiCollectionTree() {
                           createNewRequestInFolder(f.id, "GET");
                           if (activeTab() === "settings") switchAppMode("api");
                         }}
+                      />
+                      <UiMenuItem
+                        label="批量运行此目录…"
+                        icon="play"
+                        onSelect={() => openCollectionRunner(f.id)}
                       />
                       <UiMenuItem
                         label="目录公共脚本…"

@@ -541,6 +541,51 @@ pub(super) fn capabilities() -> &'static [CapDef] {
             }]),
         },
         CapDef {
+            name: "manage_capture_breakpoints",
+            category: "capture",
+            summary: "管理抓包交互式断点规则（启用/关闭总开关、添加/更新/删除请求或响应断点规则）。",
+            mutating: true,
+            dangerous: false,
+            tags: &["capture", "breakpoint", "intercept", "debug"],
+            keywords: "抓包 断点 拦截 暂停 改包 reqable breakpoint intercept pause",
+            include_dsl: false,
+            parameters: || json!({
+                "action": "list | set_enabled | add | update | delete | toggle | clear (默认 list)",
+                "enabled": "boolean (set_enabled 时控制总开关；add/update/toggle 时控制规则开关)",
+                "rule_id": "string (update/delete/toggle 必填)",
+                "name": "string (可选，断点规则名称)",
+                "url_pattern": "string (URL 通配符或子串，默认 *)",
+                "methods": "string[] | string (可选 HTTP 方法列表)",
+                "break_on_request": "boolean (是否在请求发出前暂停)",
+                "break_on_response": "boolean (是否在响应返回客户端前暂停)",
+                "open_dialog_in_ui": "boolean (可选，是否在抓包界面打开断点规则管理弹窗)",
+                "switch_ui": "boolean (可选，是否切换到抓包模式)"
+            }),
+            examples: || json!([{ "action": "add", "name": "登录接口断点", "url_pattern": "*login*", "break_on_request": true, "break_on_response": true }]),
+        },
+        CapDef {
+            name: "resolve_capture_breakpoint",
+            category: "capture",
+            summary: "查看当前命中断点而暂停的请求/响应列表，或执行继续放行（可选修改 Method/URL/Status/Headers/Body）、本地返回 Mock 或中止请求，也支持一键全部放行。",
+            mutating: true,
+            dangerous: false,
+            tags: &["capture", "breakpoint", "continue", "abort", "mock"],
+            keywords: "断点 放行 修改 拦截 放过 中止 breakpoint resolve continue mock abort",
+            include_dsl: false,
+            parameters: || json!({
+                "action": "list_pending | resolve | release_all (默认 list_pending)",
+                "breakpoint_id": "integer (action=resolve 时可选，默认取当前首个暂停项)",
+                "resolution_action": "continue | abort | mock (action=resolve 时可选，默认 continue)",
+                "method": "string (修改后的 HTTP 方法)",
+                "url": "string (修改后的请求 URL)",
+                "status": "integer (修改或 Mock 的 HTTP 状态码)",
+                "headers": "object | Array<{name, value}> (修改后的请求/响应头)",
+                "body": "string (修改或 Mock 的报文体文本)",
+                "open_dialog_in_ui": "boolean (可选，是否在抓包界面打开交互式改包弹窗)"
+            }),
+            examples: || json!([{ "action": "resolve", "resolution_action": "continue", "body": "{\"ok\":true}" }]),
+        },
+        CapDef {
             name: "import_export_capture_har",
             category: "capture",
             summary: "导出已抓包请求为标准 HAR 1.2 JSON，或导入外部 HAR 1.2 文件到抓包列表并实时刷新界面。",
@@ -812,6 +857,25 @@ pub(super) fn capabilities() -> &'static [CapDef] {
                 "body_mode": "none | json | urlencoded | multipart | raw (可选)"
             }),
             examples: || json!([{ "target": "curl", "method": "GET", "url": "https://httpbin.org/get" }]),
+        },
+        CapDef {
+            name: "run_api_collection",
+            category: "api",
+            summary: "顺序批量运行指定目录或自定义接口列表（支持多轮迭代、请求间隔、遇错停止与变量/Cookie 串联），并返回测试汇总报告。",
+            mutating: true,
+            dangerous: false,
+            tags: &["api", "runner", "collection", "batch", "test"],
+            keywords: "批量 运行 集合 目录 测试 runner collection batch iteration report",
+            include_dsl: false,
+            parameters: || json!({
+                "folder_id": "string (可选，只运行指定目录及其子目录；省略则运行全部集合)",
+                "request_ids": "string[] (可选，指定按顺序执行的 Saved 接口 ID 列表)",
+                "iterations": "integer (可选，迭代次数 1..20，默认 1)",
+                "delay_ms": "integer (可选，请求间隔毫秒 0..5000，默认 0)",
+                "stop_on_error": "boolean (可选，任意接口或断言失败时立即停止，默认 false)",
+                "open_runner_in_ui": "boolean (可选，是否在界面弹出集合运行器实时观察结果)"
+            }),
+            examples: || json!([{ "iterations": 1, "stop_on_error": false }]),
         },
     ];
     CAPS

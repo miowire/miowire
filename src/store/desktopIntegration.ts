@@ -64,12 +64,12 @@ export function setupDesktopIntegration(): () => void {
     const active = uiActive();
     if (prevActive === null) {
       prevActive = active;
-      if (!active) queueMicrotask(() => onWindowVisibilityChanged(false));
+      if (!active) setTimeout(() => onWindowVisibilityChanged(false), 0);
       return;
     }
     if (active !== prevActive) {
       prevActive = active;
-      queueMicrotask(() => onWindowVisibilityChanged(active));
+      setTimeout(() => onWindowVisibilityChanged(active), 0);
     }
   });
 

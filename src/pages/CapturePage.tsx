@@ -31,7 +31,9 @@ import {
 } from "../ui";
 import {
   addBypassHostFromCapture,
+  breakpointInterceptOpen,
   caDialogOpen,
+  captureBreakpointDialogOpen,
   captureBusy,
   captureCategory,
   captureConfig,
@@ -53,7 +55,9 @@ import {
   harImportDialogOpen,
   installCaptureCaAction,
   openEditRepeatDialog,
+  pendingBreakpoints,
   refreshCaptureCaStatusAction,
+  releaseAllBreakpointsAction,
   repeatFlowAction,
   selectCaptureFlowAction,
   selectedFlowDetail,
@@ -71,6 +75,8 @@ import { driverStatus, pushToast } from "../store/miowireStore";
 import { t } from "../i18n";
 import {
   CaCertDialog,
+  CaptureBreakpointInterceptDialog,
+  CaptureBreakpointsDialog,
   CaptureScriptsDialog,
   EditRepeatDialog,
   HarImportDialog,
@@ -533,6 +539,32 @@ export function CapturePage() {
             onPress={() => captureScriptDialogOpen.set(true)}
           />
           <UiToolbarIconButton
+            testID="capture-breakpoints-btn"
+            icon="pause"
+            dotTone={
+              pendingBreakpoints().length > 0
+                ? "warning"
+                : cfg().breakpointsEnabled
+                  ? "accent"
+                  : null
+            }
+            accessibilityLabel="交互式断点设置"
+            tooltip={
+              pendingBreakpoints().length > 0
+                ? `交互式断点：已有 ${pendingBreakpoints().length} 条请求/响应暂停中`
+                : cfg().breakpointsEnabled
+                  ? `交互式断点已开启（已启用 ${cfg().breakpointRules.filter((r) => r.enabled).length} 条规则）`
+                  : "配置 Reqable 风格请求/响应交互式断点"
+            }
+            onPress={() => {
+              if (pendingBreakpoints().length > 0) {
+                breakpointInterceptOpen.set(true);
+              } else {
+                captureBreakpointDialogOpen.set(true);
+              }
+            }}
+          />
+          <UiToolbarIconButton
             testID="capture-upstream-btn"
             icon="sliders"
             dotTone={cfg().upstreamMode === "direct" ? null : "accent"}
@@ -628,6 +660,37 @@ export function CapturePage() {
               variant="ghost"
               label="仅透传"
               onPress={() => updateCaptureConfigAction({ decryptHttps: false })}
+            />
+          </View>
+        </View>
+      )}
+
+      {pendingBreakpoints().length > 0 && (
+        <View class="h-[30px] px-2.5 rounded-[8px] bg-[#FF9500]/14 dark:bg-[#FF9F0A]/18 border border-[#FF9500]/32 flex-row items-center justify-between gap-2 shrink-0">
+          <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+            <Icon name="pause" size={13} color={dark() ? "#FF9F0A" : "#C96400"} />
+            <Text class="text-[11.5px] font-medium text-[#8A4D00] dark:text-[#FFCF70] truncate">
+              当前有 {pendingBreakpoints().length} 条请求/响应命中断点已暂停，等待手动处理
+            </Text>
+          </View>
+          <View class="flex-row items-center gap-1 shrink-0">
+            <UiButton
+              size="xs"
+              variant="primary"
+              label="立即编辑放行"
+              onPress={() => breakpointInterceptOpen.set(true)}
+            />
+            <UiButton
+              size="xs"
+              variant="ghost"
+              label="断点规则"
+              onPress={() => captureBreakpointDialogOpen.set(true)}
+            />
+            <UiButton
+              size="xs"
+              variant="ghost"
+              label="全部放行"
+              onPress={releaseAllBreakpointsAction}
             />
           </View>
         </View>
@@ -803,6 +866,8 @@ export function CapturePage() {
       <CaCertDialog />
       <UpstreamProxyDialog />
       <CaptureScriptsDialog />
+      <CaptureBreakpointsDialog />
+      <CaptureBreakpointInterceptDialog />
       <EditRepeatDialog />
       <HarImportDialog />
     </View>

@@ -3,6 +3,7 @@ import { UiSplitPane, UiSplitPaneGroup, UiToolbarIconButton } from "../ui";
 import { ApiRequestPane } from "../components/api/ApiRequestPane";
 import { ApiResponsePane, respSearchOpen } from "../components/api/ApiResponsePane";
 import { ApiTabBar } from "../components/api/ApiTabBar";
+import { ApiCollectionRunnerDialog } from "../components/ApiCollectionRunnerDialog";
 import {
   ApiCodeGenDialog,
   ApiCommandPaletteDialog,
@@ -118,6 +119,7 @@ export function ApiLabPage() {
       <ApiResponseDiffDialog />
       <ApiCommandPaletteDialog />
       <ApiFolderScriptDialog />
+      <ApiCollectionRunnerDialog />
     </View>
   );
 }

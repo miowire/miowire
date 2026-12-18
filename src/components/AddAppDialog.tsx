@@ -52,14 +52,14 @@ export function AddAppDialog(props: {
     const isOpen = props.open;
     const defPipeId = props.defaultPipeId;
     if (isOpen && !wasOpen) {
-      queueMicrotask(() => {
+      setTimeout(() => {
         selectedPipeId.set(defPipeId ?? "__custom__");
         query.set("");
         pathDraft.set("");
         pickedDir.set(null);
         includeSubdirs.set(true);
         void refreshRunningProcesses();
-      });
+      }, 0);
     }
     wasOpen = isOpen;
   });

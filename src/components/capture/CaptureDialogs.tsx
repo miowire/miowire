@@ -1,4 +1,4 @@
-import { Clipboard, Scroll, Text, View, signal } from "nsh";
+import { Clipboard, Scroll, Text, View, effect, signal } from "nsh";
 import {
   AppleSegmented,
   Icon,
@@ -16,12 +16,17 @@ import {
 } from "../../ui";
 import { ApiCodeEditor } from "../ApiCodeEditor";
 import {
+  activePendingBreakpointId,
+  addCaptureBreakpointRule,
   addCaptureScriptRule,
+  breakpointInterceptOpen,
   caDialogOpen,
+  captureBreakpointDialogOpen,
   captureBusy,
   captureConfig,
   captureScriptDialogOpen,
   captureStatus,
+  deleteCaptureBreakpointRule,
   deleteCaptureScriptRule,
   flushCaptureConfigSyncNow,
   detectLocalUpstreamsAction,
@@ -29,16 +34,23 @@ import {
   harImportDialogOpen,
   importCaptureHarAction,
   installCaptureCaAction,
+  pendingBreakpoints,
   refreshCaptureCaStatusAction,
+  releaseAllBreakpointsAction,
   replayBusy,
   replayDialogOpen,
   replayDraft,
+  resolvePendingBreakpointAction,
+  selectedCaptureBreakpointId,
   selectedCaptureScriptId,
   sendEditedReplayAction,
+  toggleCaptureBreakpointsEnabled,
   uninstallCaptureCaAction,
+  updateCaptureBreakpointRule,
   updateCaptureConfigAction,
   updateCaptureScriptRule,
   upstreamDialogOpen,
+  type CaptureBreakpointRuleConfig,
   type CaptureScriptRuleConfig,
 } from "../../store/captureStore";
 import { driverStatus, pushToast } from "../../store/miowireStore";
@@ -688,6 +700,431 @@ export function CaptureScriptsDialog() {
           })()}
         </View>
       </View>
+    </UiDialog>
+  );
+}
+
+export function CaptureBreakpointsDialog() {
+  const cfg = () => captureConfig();
+  const rules = () => cfg().breakpointRules;
+  const activeRule = () => {
+    const sel = selectedCaptureBreakpointId();
+    return rules().find((r) => r.id === sel) ?? rules()[0] ?? null;
+  };
+  const borderCls = "border-black/[0.07] dark:border-white/[0.08]";
+
+  return (
+    <UiDialog
+      open={captureBreakpointDialogOpen()}
+      onOpenChange={(o) => {
+        if (!o) flushCaptureConfigSyncNow();
+        captureBreakpointDialogOpen.set(o);
+      }}
+      title="交互式断点规则（Reqable / Charles 风格）"
+      widthClass="w-[780px] max-w-[96%]"
+    >
+      <View class="flex-col gap-3">
+        <View class="px-3 py-2 rounded-[9px] bg-black/[0.025] dark:bg-white/[0.04] border border-black/[0.06] dark:border-white/[0.08] flex-row items-center justify-between gap-2">
+          <View class="flex-col gap-0.5 flex-1 min-w-0">
+            <Text class="text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+              启用交互式断点拦截
+            </Text>
+            <Text class="text-[11px] text-[#5C5C62] dark:text-[#98989D]">
+              命中启用规则的请求或响应将暂时挂起，由你现场修改报文后再放行、Mock 或中止。
+            </Text>
+          </View>
+          <UiSwitch
+            checked={cfg().breakpointsEnabled}
+            accessibilityLabel="启用交互式断点总开关"
+            onChange={(enabled) => toggleCaptureBreakpointsEnabled(enabled)}
+          />
+        </View>
+
+        <View class="h-[370px] flex-row gap-3 min-h-0">
+          <View class={`w-[228px] shrink-0 rounded-[9px] border ${borderCls} flex-col overflow-hidden bg-black/[0.015] dark:bg-white/[0.02]`}>
+            <View class={`h-[34px] px-2.5 border-b ${borderCls} flex-row items-center justify-between shrink-0`}>
+              <Text class="text-[11.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+                断点规则 ({rules().length})
+              </Text>
+              <UiButton
+                size="xs"
+                variant="primary"
+                icon="plus"
+                label="新建断点"
+                accessibilityLabel="新建抓包断点规则"
+                onPress={() => addCaptureBreakpointRule()}
+              />
+            </View>
+
+            <Scroll class="flex-1 min-h-0" contentClass="p-1.5 flex-col gap-1">
+              {rules().length === 0 ? (
+                <View class="p-3 flex-col gap-1.5">
+                  <Text class="text-[11.5px] leading-[17px] text-[#5C5C62] dark:text-[#98989D]">
+                    暂无断点规则；点击「新建断点」添加 URL 匹配条件。
+                  </Text>
+                </View>
+              ) : (
+                rules().map((r) => {
+                  const selected = () => activeRule()?.id === r.id;
+                  return (
+                    <View
+                      role="button"
+                      accessible
+                      accessibilityLabel={`选择断点规则 ${r.name}`}
+                      onPress={() => selectedCaptureBreakpointId.set(r.id)}
+                      class={`px-2 py-1.5 rounded-[7px] flex-row items-center justify-between gap-1.5 ${
+                        selected()
+                          ? "bg-[#007AFF]/14 dark:bg-[#0A84FF]/22"
+                          : "hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                      }`}
+                    >
+                      <View class="flex-col min-w-0 flex-1">
+                        <Text class="text-[11.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                          {r.name}
+                        </Text>
+                        <Text class="text-[10px] font-mono text-[#8E8E93] truncate">
+                          {[r.breakOnRequest ? "Req" : "", r.breakOnResponse ? "Resp" : ""]
+                            .filter(Boolean)
+                            .join("+") || "Disabled"}{" "}
+                          · {r.urlPattern || "*"}
+                        </Text>
+                      </View>
+                      <UiSwitch
+                        checked={r.enabled}
+                        accessibilityLabel={`启用断点 ${r.name}`}
+                        onChange={(enabled) => updateCaptureBreakpointRule(r.id, { enabled })}
+                      />
+                    </View>
+                  );
+                })
+              )}
+            </Scroll>
+          </View>
+
+          <View class="flex-1 min-w-0 flex-col gap-3 min-h-0">
+            {(() => {
+              const r = activeRule();
+              if (!r) {
+                return (
+                  <View class={`flex-1 rounded-[9px] border ${borderCls} items-center justify-center p-6 flex-col gap-2`}>
+                    <Text class="text-[12.5px] font-medium text-[#5C5C62] dark:text-[#98989D]">
+                      点击左侧「新建断点」开始配置请求/响应暂停规则
+                    </Text>
+                  </View>
+                );
+              }
+              return (
+                <View class="flex-1 min-h-0 flex-col gap-3">
+                  <View class="flex-row items-center gap-2 shrink-0">
+                    <UiInput
+                      compact
+                      class="w-[180px]"
+                      value={r.name}
+                      placeholder="规则名称"
+                      accessibilityLabel="断点规则名称"
+                      onChange={(name) => updateCaptureBreakpointRule(r.id, { name })}
+                    />
+                    <UiInput
+                      compact
+                      code
+                      class="flex-1 min-w-0"
+                      value={r.urlPattern}
+                      placeholder="URL 通配符或子串（如 *api.example.com/login*）"
+                      accessibilityLabel="断点规则 URL 匹配"
+                      onChange={(urlPattern) => updateCaptureBreakpointRule(r.id, { urlPattern })}
+                    />
+                    <UiToolbarIconButton
+                      icon="trash"
+                      accessibilityLabel={`删除断点规则 ${r.name}`}
+                      tooltip="删除规则"
+                      onPress={() => deleteCaptureBreakpointRule(r.id)}
+                    />
+                  </View>
+
+                  <View class="flex-col gap-1">
+                    <Text class="text-[11px] font-medium text-[#5C5C62] dark:text-[#98989D]">
+                      限定 HTTP 方法（留空表示匹配所有方法，逗号分隔如 GET,POST）
+                    </Text>
+                    <UiInput
+                      compact
+                      code
+                      value={r.methods.join(", ")}
+                      placeholder="ALL（留空）或输入 GET, POST, PUT"
+                      accessibilityLabel="断点限定方法"
+                      onChange={(txt) =>
+                        updateCaptureBreakpointRule(r.id, {
+                          methods: txt
+                            .split(/[,;\s]+/)
+                            .map((s) => s.trim().toUpperCase())
+                            .filter(Boolean),
+                        })
+                      }
+                    />
+                  </View>
+
+                  <View class={`rounded-[9px] border ${borderCls} p-3 flex-col gap-2.5 bg-black/[0.015] dark:bg-white/[0.02]`}>
+                    <View class="flex-row items-center justify-between gap-2">
+                      <View class="flex-col gap-0.5">
+                        <Text class="text-[12px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+                          请求发出前暂停 (Request Breakpoint)
+                        </Text>
+                        <Text class="text-[11px] text-[#8E8E93]">
+                          发送至上游前拦截，可改 Method / URL / Header / Body 或直接返回 Mock 响应。
+                        </Text>
+                      </View>
+                      <UiSwitch
+                        checked={r.breakOnRequest}
+                        accessibilityLabel="请求发出前断点"
+                        onChange={(breakOnRequest) =>
+                          updateCaptureBreakpointRule(r.id, { breakOnRequest })
+                        }
+                      />
+                    </View>
+
+                    <View class={`h-[1px] bg-black/[0.06] dark:bg-white/[0.08]`} />
+
+                    <View class="flex-row items-center justify-between gap-2">
+                      <View class="flex-col gap-0.5">
+                        <Text class="text-[12px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+                          响应返回前暂停 (Response Breakpoint)
+                        </Text>
+                        <Text class="text-[11px] text-[#8E8E93]">
+                          收到服务器响应后拦截，可修改 HTTP 状态码、响应头或 JSON / 文本正文。
+                        </Text>
+                      </View>
+                      <UiSwitch
+                        checked={r.breakOnResponse}
+                        accessibilityLabel="响应返回前断点"
+                        onChange={(breakOnResponse) =>
+                          updateCaptureBreakpointRule(r.id, { breakOnResponse })
+                        }
+                      />
+                    </View>
+                  </View>
+                </View>
+              );
+            })()}
+          </View>
+        </View>
+      </View>
+    </UiDialog>
+  );
+}
+
+function parseRawHeaderLines(raw: string): Array<{ name: string; value: string }> {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const idx = line.indexOf(":");
+      if (idx <= 0) return null;
+      return {
+        name: line.slice(0, idx).trim(),
+        value: line.slice(idx + 1).trim(),
+      };
+    })
+    .filter((x): x is { name: string; value: string } => Boolean(x && x.name));
+}
+
+export function CaptureBreakpointInterceptDialog() {
+  const list = () => pendingBreakpoints();
+  const activeItem = () => {
+    const curId = activePendingBreakpointId();
+    return list().find((b) => b.id === curId) ?? list()[0] ?? null;
+  };
+
+  const methodDraft = signal("GET");
+  const urlDraft = signal("");
+  const statusDraft = signal(200);
+  const headersDraft = signal("");
+  const bodyDraft = signal("");
+
+  let lastSyncedKey = "";
+  effect(() => {
+    const cur = activeItem();
+    const open = breakpointInterceptOpen();
+    if (!open || !cur) {
+      lastSyncedKey = "";
+      return;
+    }
+    const key = `${cur.id}:${cur.phase}`;
+    if (key !== lastSyncedKey) {
+      lastSyncedKey = key;
+      setTimeout(() => {
+        methodDraft.set(cur.method);
+        urlDraft.set(cur.url);
+        statusDraft.set(cur.status || 200);
+        headersDraft.set(cur.headers.map((h) => `${h.name}: ${h.value}`).join("\n"));
+        bodyDraft.set(cur.body);
+      }, 0);
+    }
+  });
+
+  return (
+    <UiDialog
+      open={breakpointInterceptOpen() && Boolean(activeItem())}
+      onOpenChange={(o) => breakpointInterceptOpen.set(o)}
+      title={
+        activeItem()
+          ? `断点命中 · ${activeItem()!.phase === "request" ? "请求拦截 (Request)" : "响应拦截 (Response)"}`
+          : "断点拦截"
+      }
+      widthClass="w-[820px] max-w-[96%]"
+    >
+      {(() => {
+        const cur = activeItem();
+        if (!cur) return <View />;
+        const isReq = cur.phase === "request";
+        const bodyIsJson =
+          cur.headers.some(
+            (h) => h.name.toLowerCase() === "content-type" && h.value.toLowerCase().includes("json"),
+          ) || bodyDraft().trim().startsWith("{") || bodyDraft().trim().startsWith("[");
+
+        return (
+          <View class="flex-col gap-3">
+            {list().length > 1 && (
+              <Scroll horizontal class="h-[30px] shrink-0" contentClass="flex-row items-center gap-1.5">
+                {list().map((item, idx) => (
+                  <UiButton
+                    size="xs"
+                    variant={item.id === cur.id ? "primary" : "secondary"}
+                    label={`#${idx + 1} ${item.phase === "request" ? "REQ" : "RESP"} ${item.method} ${item.host}`}
+                    onPress={() => activePendingBreakpointId.set(item.id)}
+                  />
+                ))}
+              </Scroll>
+            )}
+
+            <View class="flex-row items-center gap-2 shrink-0">
+              <UiBadge
+                tone={isReq ? "primary" : "warning"}
+                label={isReq ? "REQUEST 暂停中" : `RESPONSE · ${cur.status}`}
+              />
+              <Text class="text-[11.5px] font-medium text-[#5C5C62] dark:text-[#98989D] truncate flex-1 min-w-0">
+                规则：{cur.ruleName} · {cur.host}
+              </Text>
+              {cur.bodyTruncated && (
+                <UiBadge tone="warning" label="正文超 512KB 已截断预览" />
+              )}
+            </View>
+
+            {isReq ? (
+              <View class="flex-row items-center gap-2 shrink-0">
+                <UiInput
+                  compact
+                  code
+                  class="w-[92px]"
+                  value={methodDraft()}
+                  accessibilityLabel="断点请求方法"
+                  onChange={(v) => methodDraft.set(v.toUpperCase())}
+                />
+                <UiInput
+                  compact
+                  code
+                  class="flex-1 min-w-0"
+                  value={urlDraft()}
+                  accessibilityLabel="断点请求 URL"
+                  onChange={(v) => urlDraft.set(v)}
+                />
+              </View>
+            ) : (
+              <View class="flex-row items-center gap-2 shrink-0">
+                <Text class="text-[11.5px] font-medium text-[#5C5C62] dark:text-[#98989D]">
+                  HTTP 状态码
+                </Text>
+                <UiNumberInput
+                  min={100}
+                  max={599}
+                  step={1}
+                  value={statusDraft()}
+                  accessibilityLabel="断点响应状态码"
+                  onChange={(n) => statusDraft.set(n ?? 200)}
+                />
+                <Text class="text-[11.5px] font-mono text-[#8E8E93] truncate flex-1 min-w-0">
+                  {cur.method} {cur.url}
+                </Text>
+              </View>
+            )}
+
+            <View class="flex-col gap-1">
+              <Text class="text-[11px] font-semibold text-[#5C5C62] dark:text-[#98989D]">
+                Headers（每行格式 Name: Value）
+              </Text>
+              <View class="h-[118px] flex-col">
+                <ApiCodeEditor
+                  value={headersDraft()}
+                  language="text"
+                  softWrap
+                  onChange={({ value }) => headersDraft.set(value)}
+                  accessibilityLabel="断点 Headers 编辑框"
+                />
+              </View>
+            </View>
+
+            <View class="flex-col gap-1">
+              <Text class="text-[11px] font-semibold text-[#5C5C62] dark:text-[#98989D]">
+                Body 报文体
+              </Text>
+              <View class="h-[188px] flex-col">
+                <ApiCodeEditor
+                  value={bodyDraft()}
+                  language={bodyIsJson ? "json" : "text"}
+                  softWrap
+                  onChange={({ value }) => bodyDraft.set(value)}
+                  accessibilityLabel="断点 Body 编辑框"
+                />
+              </View>
+            </View>
+
+            <View class="flex-row items-center justify-between gap-2 pt-1 shrink-0">
+              <UiButton
+                size="sm"
+                variant="ghost"
+                label={`全部放行 (${list().length})`}
+                onPress={releaseAllBreakpointsAction}
+              />
+              <View class="flex-row items-center gap-2">
+                <UiButton
+                  size="sm"
+                  variant="destructive"
+                  label="中止 (502)"
+                  onPress={() => resolvePendingBreakpointAction(cur.id, { action: "abort" })}
+                />
+                {isReq && (
+                  <UiButton
+                    size="sm"
+                    variant="secondary"
+                    label="直接返回 Mock"
+                    onPress={() =>
+                      resolvePendingBreakpointAction(cur.id, {
+                        action: "mock",
+                        status: statusDraft(),
+                        headers: parseRawHeaderLines(headersDraft()),
+                        body: bodyDraft(),
+                      })
+                    }
+                  />
+                )}
+                <UiButton
+                  size="sm"
+                  variant="primary"
+                  icon="play"
+                  label="修改并放行"
+                  onPress={() =>
+                    resolvePendingBreakpointAction(cur.id, {
+                      action: "continue",
+                      ...(isReq ? { method: methodDraft(), url: urlDraft() } : { status: statusDraft() }),
+                      headers: parseRawHeaderLines(headersDraft()),
+                      body: bodyDraft(),
+                    })
+                  }
+                />
+              </View>
+            </View>
+          </View>
+        );
+      })()}
     </UiDialog>
   );
 }

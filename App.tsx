@@ -21,10 +21,10 @@ let appBootstrapped = false;
 export function MioWireApp() {
   if (!appBootstrapped) {
     appBootstrapped = true;
-    queueMicrotask(() => {
+    setTimeout(() => {
       startSimulationLoop();
       setupDesktopIntegration();
-    });
+    }, 0);
   }
 
   return (

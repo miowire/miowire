@@ -272,7 +272,7 @@ export function SidebarCollapsed(props: SidebarSharedProps) {
                           : "#515156"
                     }
                   />
-                  {(captureHostFilter() || captureProcessFilter()) && (
+                  {Boolean(captureHostFilter() || captureProcessFilter()) && (
                     <View
                       class="w-[6px] h-[6px] rounded-full absolute right-[4px] top-[4px]"
                       style={{ backgroundColor: accent().solid }}

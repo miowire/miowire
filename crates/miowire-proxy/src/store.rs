@@ -40,6 +40,46 @@ pub struct CaptureScriptRule {
     pub script: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CaptureBreakpointRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub url_pattern: String,
+    pub methods: Vec<String>,
+    pub break_on_request: bool,
+    pub break_on_response: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingBreakpointView {
+    pub id: u64,
+    pub rule_id: String,
+    pub rule_name: String,
+    pub phase: String, // "request" | "response"
+    pub created_at_ms: u64,
+    pub method: String,
+    pub url: String,
+    pub host: String,
+    pub status: u16,
+    pub headers: Vec<HeaderEntry>,
+    pub body: String,
+    pub body_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BreakpointResolution {
+    pub action: String, // "continue" | "abort" | "mock"
+    pub method: Option<String>,
+    pub url: Option<String>,
+    pub status: Option<u16>,
+    pub headers: Option<Vec<HeaderEntry>>,
+    pub body: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CaptureConfig {
@@ -56,6 +96,8 @@ pub struct CaptureConfig {
     pub bypass_hosts: Vec<String>,
     pub max_flows: usize,
     pub script_rules: Vec<CaptureScriptRule>,
+    pub breakpoints_enabled: bool,
+    pub breakpoint_rules: Vec<CaptureBreakpointRule>,
 }
 
 impl Default for CaptureConfig {
@@ -78,6 +120,8 @@ impl Default for CaptureConfig {
             ],
             max_flows: 5000,
             script_rules: Vec::new(),
+            breakpoints_enabled: false,
+            breakpoint_rules: Vec::new(),
         }
     }
 }
