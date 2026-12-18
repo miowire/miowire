@@ -108,17 +108,37 @@ const ENV_COLOR_OPTIONS: Array<{ id: ApiEnvColor; label: string }> = [
 
 export function ApiImportDialog() {
   const dark = () => isDark();
+  const debouncedImportText = signal<string>(apiImportInputText());
+  let importPreviewTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleImportPreview = (next: string, immediate = false) => {
+    if (importPreviewTimer !== null) {
+      clearTimeout(importPreviewTimer);
+      importPreviewTimer = null;
+    }
+    if (immediate || !next.trim()) {
+      debouncedImportText.set(next);
+      return;
+    }
+    importPreviewTimer = setTimeout(() => {
+      importPreviewTimer = null;
+      debouncedImportText.set(next);
+    }, 180);
+  };
 
-  const livePreviewLabel = () => {
-    const raw = apiImportInputText().trim();
+  const livePreviewLabel = computed(() => {
+    if (!apiImportDialogOpen()) return null;
+    const raw = debouncedImportText().trim();
     if (!raw) return null;
     if (looksLikeCurlCommand(raw)) {
       const p = parseCurlCommand(raw);
       return p ? `cURL · ${p.method} ${p.url}` : "无法识别完整 URL";
     }
+    if (raw.length > 256 * 1024) {
+      return `大体积导入内容 (${Math.round(raw.length / 1024)} KB) · 点击确认导入解析`;
+    }
     const oa = importOpenApiOrPostmanJson(raw);
     return oa ? oa.summaryLabel : null;
-  };
+  });
 
   return (
     <UiDialog
@@ -161,6 +181,7 @@ export function ApiImportDialog() {
                 return;
               }
               apiImportInputText.set(clip);
+              scheduleImportPreview(clip, true);
               importInlineError.set(null);
             }}
           />
@@ -187,6 +208,7 @@ export function ApiImportDialog() {
             }
             onChange={({ value }) => {
               apiImportInputText.set(value);
+              scheduleImportPreview(value, false);
               importInlineError.set(null);
             }}
             accessibilityLabel="导入接口内容输入框"
@@ -750,9 +772,21 @@ export function ApiEnvAndCookieDialog() {
 }
 
 export function ApiCodeGenDialog() {
-  const snippet = computed(() =>
-    generateCodeSnippet(activeApiTab().draft, getEnvMap(), getGlobalsMap(), apiCodeGenLang()),
-  );
+  const snippet = computed(() => {
+    if (!apiCodeGenDialogOpen()) return "";
+    const draft = activeApiTab().draft;
+    if (draft.body.rawText.length > 256 * 1024) {
+      const trimmedDraft = {
+        ...draft,
+        body: {
+          ...draft.body,
+          rawText: `${draft.body.rawText.slice(0, 64 * 1024)}\n... (预览已截断，原正文 ${Math.round(draft.body.rawText.length / 1024)} KB；复制可导出完整代码)`,
+        },
+      };
+      return generateCodeSnippet(trimmedDraft, getEnvMap(), getGlobalsMap(), apiCodeGenLang());
+    }
+    return generateCodeSnippet(draft, getEnvMap(), getGlobalsMap(), apiCodeGenLang());
+  });
 
   return (
     <UiDialog
@@ -781,7 +815,11 @@ export function ApiCodeGenDialog() {
             icon="copy"
             label="复制代码"
             onPress={async () => {
-              await Clipboard.writeText(snippet());
+              const full =
+                apiCodeGenDialogOpen()
+                  ? generateCodeSnippet(activeApiTab().draft, getEnvMap(), getGlobalsMap(), apiCodeGenLang())
+                  : snippet();
+              await Clipboard.writeText(full);
               pushToast({ title: "已复制生成代码到剪贴板", tone: "success" });
             }}
           />

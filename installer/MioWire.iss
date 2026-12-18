@@ -9,7 +9,7 @@
 #endif
 
 [Setup]
-AppId={{E4C9A812-3D71-4B6E-9A40-8F2D6B1E9C3A}}
+AppId={{E4C9A812-3D71-4B6E-9A40-8F2D6B1E9C3A}
 AppName=MioWire
 AppVersion={#AppVersion}
 AppVerName=MioWire {#AppVersion}
@@ -23,7 +23,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-CloseApplications=yes
+CloseApplications=force
 CloseApplicationsFilter=*.exe
 SetupIconFile={#SourceDir}\nsh\icon.ico
 UninstallDisplayIcon={app}\MioWire.exe

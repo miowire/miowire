@@ -20,7 +20,6 @@ import {
   useAccentPalette,
 } from "../../ui";
 import { formatSpeed } from "../../store/ruleEngine";
-import { updatePhase } from "../../store/updaterStore";
 import {
   activeTab,
   appMode,
@@ -91,7 +90,7 @@ export function SidebarCollapsed(props: SidebarSharedProps) {
   const dark = () => isDark();
   const accent = () => useAccentPalette();
   return (
-        <View class="w-[56px] shrink-0 flex-col items-center bg-transparent border-r border-black/[0.045] dark:border-white/[0.06]">
+        <View class="flex-1 w-full min-w-0 min-h-0 flex-col items-center bg-transparent">
           <View
             desktop={{ windowDrag: true }}
             style={{
@@ -480,32 +479,6 @@ export function SidebarCollapsed(props: SidebarSharedProps) {
                 />
               </View>
             )}
-
-            <View
-              role="tab"
-              accessible
-              accessibilityLabel="设置"
-              tooltip={<UiTooltip text={t("navSettings")} placement="right" />}
-              onPress={() => {
-                if (activeTab() === "settings") {
-                  exitSettingsView();
-                } else {
-                  navigateTab("settings");
-                }
-              }}
-              style={activeTab() === "settings" ? { backgroundColor: accent().softBg } : undefined}
-              class="w-[36px] h-[36px] rounded-[9px] items-center justify-center relative hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-all duration-150"
-            >
-              <AnimatedNavIcon
-                kind="settings"
-                size={16}
-                color={activeTab() === "settings" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
-                trigger={() => props.navIconTriggers.get("settings")?.() ?? 0}
-              />
-              {(updatePhase() === "available" || updatePhase() === "ready") && (
-                <View class="w-[6px] h-[6px] rounded-full bg-[#007AFF] dark:bg-[#0A84FF] absolute right-[4px] top-[4px]" />
-              )}
-            </View>
           </View>
         </View>
   );

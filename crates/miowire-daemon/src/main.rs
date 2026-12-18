@@ -279,11 +279,9 @@ pub fn run_control_server(
 
 fn main() {
     if std::env::args().skip(1).any(|arg| arg == "--uninstall-helper") {
-        if miowire_engine::helper::helper_task_exists_for_current_user() {
-            if let Err(err) = miowire_engine::helper::uninstall_helper_task() {
-                eprintln!("miowire-daemon: uninstall helper failed: {err}");
-                std::process::exit(1);
-            }
+        if let Err(err) = miowire_engine::helper::uninstall_helper_and_stop_daemons(std::process::id()) {
+            eprintln!("miowire-daemon: uninstall helper failed: {err}");
+            std::process::exit(1);
         }
         return;
     }

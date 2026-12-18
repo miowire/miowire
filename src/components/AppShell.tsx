@@ -12,14 +12,18 @@ import {
 } from "nsh";
 import { isAvailable as desktopAvailable, titleBar } from "nsh/desktop";
 import {
+  AnimatedNavIcon,
   Icon,
   MOTION_SPRING,
   TABULAR_NUMS_STYLE,
   UiButton,
   UiMenuItem,
   UiPageTransition,
+  UiSplitPane,
+  UiSplitPaneGroup,
   UiStatusDot,
   UiToastStack,
+  UiTooltip,
   isDark,
   isWinAcrylic,
   playActionAck,
@@ -27,9 +31,10 @@ import {
   useAccentPalette,
 } from "../ui";
 import { formatCountdown } from "../store/ruleEngine";
-import { scheduleStartupUpdateCheck } from "../store/updaterStore";
+import { scheduleStartupUpdateCheck, updatePhase } from "../store/updaterStore";
 import {
   activeTab,
+  apiSidebarWidth,
   appMode,
   apps,
   captureSubTab,
@@ -52,6 +57,8 @@ import {
   selectedAppId,
   selectedPipeId,
   selectedRuleId,
+  setSidebarWidth,
+  sidebarWidth,
   switchAppMode,
   systemLiveDownBps,
   systemLiveUpBps,
@@ -98,7 +105,7 @@ export function AppShell() {
     ["apiMode", signal(0)],
   ]);
   const bumpNavIcon = (key: NavTriggerKey) => {
-    navIconTriggers.get(key)?.update((n) => n + 1);
+    queueMicrotask(() => navIconTriggers.get(key)?.update((n) => n + 1));
   };
   const toggleGlyphMotion = createMotion();
   const togglePillMotion = createMotion();
@@ -111,13 +118,19 @@ export function AppShell() {
       NAV_ITEMS.findIndex((n) => n.id === current),
     );
     const targetY = idx * NAV_STRIDE;
-    if (prevTab === null || reduceMotion()) {
-      pillY.set(targetY);
-    } else if (current !== prevTab) {
-      void pillY.spring(targetY, MOTION_SPRING.selection);
-      bumpNavIcon(current);
-    }
+    const isInitial = prevTab === null;
+    const changed = current !== prevTab;
     prevTab = current;
+    if (isInitial || changed) {
+      queueMicrotask(() => {
+        if (isInitial || reduceMotion()) {
+          pillY.set(targetY);
+        } else {
+          void pillY.spring(targetY, MOTION_SPRING.selection);
+          bumpNavIcon(current);
+        }
+      });
+    }
   });
 
   const creatingFolder = signal(false);
@@ -127,26 +140,32 @@ export function AppShell() {
   effect(() => {
     const mode = appMode();
     if (prevMode !== null && mode !== prevMode) {
-      if (mode === "capture") {
-        bumpNavIcon("captureMode");
-        bumpNavIcon("captureFlows");
-      } else if (mode === "api") {
-        bumpNavIcon("apiMode");
-      } else {
-        bumpNavIcon(activeTab());
-      }
+      queueMicrotask(() => {
+        if (mode === "capture") {
+          bumpNavIcon("captureMode");
+          bumpNavIcon("captureFlows");
+        } else if (mode === "api") {
+          bumpNavIcon("apiMode");
+        } else {
+          bumpNavIcon(activeTab());
+        }
+      });
     }
     prevMode = mode;
   });
 
   let prevEngineState: string | null = null;
   effect(() => {
-    const stateKey = `${engineRunning()}-${globalBypass()}`;
+    const running = engineRunning();
+    const bypass = globalBypass();
+    const stateKey = `${running}-${bypass}`;
     if (prevEngineState !== null && stateKey !== prevEngineState) {
-      playGlyphReplace(toggleGlyphMotion);
-      if (engineRunning() && !globalBypass()) {
-        playActionAck(togglePillMotion);
-      }
+      queueMicrotask(() => {
+        playGlyphReplace(toggleGlyphMotion);
+        if (running && !bypass) {
+          playActionAck(togglePillMotion);
+        }
+      });
     }
     prevEngineState = stateKey;
   });
@@ -166,9 +185,11 @@ export function AppShell() {
   const hasNativeBackdrop = () => preferences().windowBackdrop !== "none";
   const dark = () => isDark();
   const accent = () => useAccentPalette();
-  scheduleStartupUpdateCheck();
-  startCapturePolling();
-  startApiWorkspacePolling();
+  queueMicrotask(() => {
+    scheduleStartupUpdateCheck();
+    startCapturePolling();
+    startApiWorkspacePolling();
+  });
 
   const totalDownBps = () => systemLiveDownBps();
   const totalUpBps = () => systemLiveUpBps();
@@ -393,6 +414,10 @@ export function AppShell() {
     renderModeMenuItems,
   };
 
+  const activeSidebarWidth = () => (appMode() === "api" ? apiSidebarWidth() : sidebarWidth());
+  const activeSidebarMinWidth = () => (appMode() === "api" ? 210 : 180);
+  const activeSidebarMaxWidth = () => (appMode() === "api" ? 480 : 360);
+
   return (
     <View
       class={`flex-1 flex-row min-h-0 min-w-0 ${
@@ -403,13 +428,33 @@ export function AppShell() {
             : "bg-transparent"
       }`}
     >
-      {/* Left Unified Collapsible Sidebar (Both Shaping & Capture Modes) */}
-      {/* Left Unified Collapsible Sidebar (Both Shaping & Capture Modes) */}
-      {isSidebarCollapsed() ? <SidebarCollapsed {...sidebarProps} /> : <SidebarExpanded {...sidebarProps} />}
+      <UiSplitPaneGroup
+        hairline
+        axis="horizontal"
+        disabled={isSidebarCollapsed()}
+        handleAccessibilityLabel="调整侧边栏宽度"
+        class="flex-1 min-h-0 min-w-0"
+      >
+        <UiSplitPane
+          testID="app-sidebar-pane"
+          fixed
+          size={isSidebarCollapsed() ? 56 : activeSidebarWidth()}
+          minSize={isSidebarCollapsed() ? 56 : activeSidebarMinWidth()}
+          maxSize={isSidebarCollapsed() ? 56 : activeSidebarMaxWidth()}
+          onResize={({ size }) => {
+            if (!isSidebarCollapsed() && Number.isFinite(size)) {
+              setSidebarWidth(appMode(), size);
+            }
+          }}
+          class="flex-col min-h-0 overflow-hidden bg-transparent"
+        >
+          {/* Left Unified Collapsible Sidebar (Both Shaping & Capture Modes) */}
+          {isSidebarCollapsed() ? <SidebarCollapsed {...sidebarProps} /> : <SidebarExpanded {...sidebarProps} />}
+        </UiSplitPane>
 
-
-      {/* Main Content Area with Borderless Drag Bar & Secondary Breadcrumb Back Button */}
-      <View class="flex-1 flex-col min-w-0 min-h-0 bg-transparent">
+        <UiSplitPane minSize={520} class="flex-col min-w-0 min-h-0 bg-transparent">
+          {/* Main Content Area with Borderless Drag Bar & Secondary Breadcrumb Back Button */}
+          <View class="flex-1 flex-col min-w-0 min-h-0 bg-transparent">
         <View
           desktop={{ windowDrag: true }}
           class="shrink-0 flex-row items-center bg-transparent"
@@ -423,7 +468,7 @@ export function AppShell() {
                 ? 36
                 : 44,
             paddingLeft: 16,
-            paddingRight: desktopAvailable ? Math.max((titleBar().right || 0) + 14, 152) : 16,
+            paddingRight: desktopAvailable ? Math.max((titleBar().right || 0) + 10, 146) : 16,
           }}
         >
           {/* Left Slot: Secondary Page Back Breadcrumb (when drilled in) */}
@@ -453,9 +498,9 @@ export function AppShell() {
             </Text>
           </View>
 
-          {/* Right Slot: Active Mode Status Pill (Safely Left of Window Caption Controls) */}
+          {/* Right Slot: Active Mode Status Pill + Persistent Settings Button (Safely Left of Window Caption Controls) */}
           <View class="flex-1 min-w-0 flex-row items-center justify-end">
-            <View desktop={{ windowDrag: false }}>
+            <View desktop={{ windowDrag: false }} class="flex-row items-center gap-1.5">
               {(appMode() === "capture" || appMode() === "api") && activeTab() !== "settings" ? null : (
                 <View
                   role="button"
@@ -495,6 +540,44 @@ export function AppShell() {
                   </Text>
                 </View>
               )}
+
+              <View
+                testID="nav-settings"
+                role="button"
+                accessible
+                accessibilityLabel="设置"
+                tooltip={
+                  <UiTooltip
+                    text={
+                      activeTab() === "settings"
+                        ? `${t("navSettings")} · 点击返回`
+                        : updatePhase() === "available" || updatePhase() === "ready"
+                          ? `${t("navSettings")} · 有可用更新`
+                          : t("navSettings")
+                    }
+                    placement="bottom"
+                  />
+                }
+                onPress={() => {
+                  if (activeTab() === "settings") {
+                    exitSettingsView();
+                  } else {
+                    navigateTab("settings");
+                  }
+                }}
+                style={activeTab() === "settings" ? { backgroundColor: accent().softBg } : undefined}
+                class="w-[28px] h-[28px] rounded-[7px] items-center justify-center relative shrink-0 hover:bg-black/[0.06] dark:hover:bg-white/[0.09] transition-all duration-150 active:scale-[0.92]"
+              >
+                <AnimatedNavIcon
+                  kind="settings"
+                  size={14.5}
+                  color={activeTab() === "settings" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
+                  trigger={() => navIconTriggers.get("settings")?.() ?? 0}
+                />
+                {(updatePhase() === "available" || updatePhase() === "ready") && (
+                  <View class="w-[6px] h-[6px] rounded-full bg-[#007AFF] dark:bg-[#0A84FF] absolute right-[4px] top-[4px]" />
+                )}
+              </View>
             </View>
           </View>
         </View>
@@ -516,7 +599,9 @@ export function AppShell() {
 
           <UiToastStack items={toasts()} onDismiss={dismissToast} />
         </View>
-      </View>
+          </View>
+        </UiSplitPane>
+      </UiSplitPaneGroup>
     </View>
   );
 }

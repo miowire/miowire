@@ -1,4 +1,4 @@
-import { Scroll, Text, View } from "nsh";
+import { Scroll, Text, View, computed } from "nsh";
 import {
   AppleNumberInput,
   AppleSegmented,
@@ -160,6 +160,13 @@ export function ApiRequestPane() {
   const tab = () => activeApiTab();
   const draft = () => tab().draft;
   const resp = () => tab().response;
+  const hasPathParams = computed(() => draft().pathParams.length > 0);
+  const bodyKind = computed<"none" | "kv" | "code">(() => {
+    const m = draft().body.mode;
+    if (m === "none") return "none";
+    if (m === "urlencoded" || m === "multipart") return "kv";
+    return "code";
+  });
 
   const reqTabItems = (): Array<{ id: ApiRequestTabId; label: string; count?: number }> => {
     const d = draft();
@@ -211,13 +218,13 @@ export function ApiRequestPane() {
           )}
         </View>
 
-        {body().mode === "none" ? (
+        {bodyKind() === "none" ? (
           <View class="flex-1 items-center justify-center p-6">
             <Text class="text-[12px] text-[#8E8E93]">
               当前请求无 Body（GET / HEAD / DELETE 通常无需请求体）。
             </Text>
           </View>
-        ) : body().mode === "urlencoded" || body().mode === "multipart" ? (
+        ) : bodyKind() === "kv" ? (
           <ApiKvGrid
             rows={() => draft().body.formRows}
             onChange={(formRows) =>
@@ -829,7 +836,7 @@ export function ApiRequestPane() {
             <Scroll
               horizontal
               class={`h-[34px] border-b ${borderCls} shrink-0`}
-              contentClass="px-2.5 flex-row items-center gap-0.5"
+              contentClass="px-2 flex-row items-center gap-0.5"
             >
               {reqTabItems().map((item) => {
                 const active = () => activeApiRequestTab() === item.id;
@@ -839,7 +846,7 @@ export function ApiRequestPane() {
                     accessible
                     accessibilityLabel={`请求 ${item.label}`}
                     onPress={() => activeApiRequestTab.set(item.id)}
-                    class="h-[34px] px-2.5 flex-col items-center justify-center relative shrink-0 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                    class="h-[34px] px-2 flex-col items-center justify-center relative shrink-0 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
                   >
                     <View class="flex-row items-center gap-0.5">
                       <Text
@@ -868,8 +875,8 @@ export function ApiRequestPane() {
               })}
             </Scroll>
 
-            {activeApiRequestTab() === "params" && (
-              draft().pathParams.length > 0 ? (
+            {activeApiRequestTab() === "params" &&
+              (hasPathParams() ? (
                 <View class="flex-1 min-h-0 flex-col">
                   <View class={`h-[146px] border-b ${borderCls} flex-col shrink-0`}>
                     <ApiKvGrid
@@ -877,6 +884,8 @@ export function ApiRequestPane() {
                       rows={() => draft().pathParams}
                       onChange={updateActivePathParams}
                       lockedKeys
+                      keyHeader="占位符"
+                      valueHeader="替换值"
                       keyPlaceholder="路径占位符"
                       valuePlaceholder="替换值"
                     />
@@ -886,6 +895,8 @@ export function ApiRequestPane() {
                       title="Query 参数"
                       rows={() => draft().params}
                       onChange={updateActiveParamsWithUrlSync}
+                      keyHeader="参数名"
+                      valueHeader="参数值"
                       keyPlaceholder="Query 参数名"
                       valuePlaceholder="参数值（支持 {{变量}}）"
                     />
@@ -896,11 +907,12 @@ export function ApiRequestPane() {
                   title="参数列表"
                   rows={() => draft().params}
                   onChange={updateActiveParamsWithUrlSync}
+                  keyHeader="参数名"
+                  valueHeader="参数值"
                   keyPlaceholder="Query 参数名"
                   valuePlaceholder="参数值（支持 {{变量}}）"
                 />
-              )
-            )}
+              ))}
             {activeApiRequestTab() === "headers" && (
               <ApiKvGrid
                 rows={() => draft().headers}

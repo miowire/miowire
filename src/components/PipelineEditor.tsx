@@ -1,4 +1,4 @@
-import { Text, View, effect, signal } from "nsh";
+import { Text, View, linkedSignal, signal } from "nsh";
 import {
   AppleSegmented,
   Icon,
@@ -42,12 +42,12 @@ function ChannelLimitRow(props: {
   const initialUnit: BandwidthUnit =
     (props.bps ?? props.defaultBps) >= 1024 * 1024 ? "mbps" : "kbps";
   const unit = signal<BandwidthUnit>(initialUnit);
-  const lastBps = signal<number>(props.bps && props.bps > 0 ? props.bps : props.defaultBps);
-
-  effect(() => {
+  let prevBps = props.bps && props.bps > 0 ? props.bps : props.defaultBps;
+  const lastBps = linkedSignal<number>(() => {
     if (props.bps !== null && props.bps > 0) {
-      lastBps.set(props.bps);
+      prevBps = props.bps;
     }
+    return prevBps;
   });
 
   const accent = () => useAccentPalette();

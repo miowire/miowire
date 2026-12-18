@@ -1,4 +1,4 @@
-import { Scroll, Text, View, effect, signal } from "nsh";
+import { Scroll, Text, View, computed, signal } from "nsh";
 import {
   AppleCard,
   AppleSegmented,
@@ -223,16 +223,9 @@ export function RulesPage() {
     const r = () => currentRule();
     const id = () => r()?.id ?? "";
 
-    const linkedPipeId = signal<string | null>(
-      (() => {
-        const cur = r();
-        return cur?.binding.kind === "pipeRef" ? cur.binding.pipeId : null;
-      })(),
-    );
-    effect(() => {
+    const linkedPipeId = computed<string | null>(() => {
       const cur = r();
-      const next = cur?.binding.kind === "pipeRef" ? cur.binding.pipeId : null;
-      if (next !== linkedPipeId()) linkedPipeId.set(next);
+      return cur?.binding.kind === "pipeRef" ? cur.binding.pipeId : null;
     });
 
     const linkedPipe = () => {

@@ -1,10 +1,10 @@
-import { Clipboard, Scroll, Text, View, effect, signal } from "nsh";
+import { Clipboard, Scroll, Text, View, computed, signal } from "nsh";
 import { Input } from "nsh/base";
 import type { ApiKeyValueRow } from "../types/api";
 import { nextApiId } from "../store/apiParsers";
 import { pushToast } from "../store/miowireStore";
+import { ApiCodeEditor } from "./ApiCodeEditor";
 import {
-  AppleCodeEditor,
   Icon,
   UiCheckbox,
   UiMenu,
@@ -33,15 +33,16 @@ export function GridCellInput(props: {
   onChange: (value: string) => void;
   class?: string;
 }) {
-  const rev = signal(0);
+  let revCount = 0;
   let lastSynced = props.value;
 
-  effect(() => {
+  const rev = computed(() => {
     const v = props.value;
     if (v !== lastSynced) {
       lastSynced = v;
-      rev.update((n) => n + 1);
+      revCount += 1;
     }
+    return revCount;
   });
 
   return (
@@ -75,6 +76,9 @@ export interface ApiKvGridProps {
   keyPlaceholder: string;
   valuePlaceholder: string;
   descPlaceholder?: string;
+  keyHeader?: string;
+  valueHeader?: string;
+  descHeader?: string;
   lockedKeys?: boolean;
   presetHeaders?: boolean;
   quickChips?: Array<{ label: string; key: string; value: string; description?: string }>;
@@ -85,6 +89,8 @@ export function ApiKvGrid(props: ApiKvGridProps) {
   const dark = () => isDark();
   // Local signal per grid instance (never leaks bulk toggle to sibling tabs)
   const bulkMode = signal(false);
+  const bulkDraft = signal("");
+  let bulkSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
   const toBulkText = (rows: ApiKeyValueRow[]): string =>
     rows
@@ -133,7 +139,34 @@ export function ApiKvGrid(props: ApiKvGridProps) {
     props.onChange(next);
   };
 
-  const rowsWithTrailingBlank = (): ApiKeyValueRow[] => {
+  const flushBulkDraft = () => {
+    if (bulkSyncTimer !== null) {
+      clearTimeout(bulkSyncTimer);
+      bulkSyncTimer = null;
+      applyBulkText(bulkDraft());
+    }
+  };
+
+  const scheduleBulkApply = (text: string) => {
+    bulkDraft.set(text);
+    if (bulkSyncTimer !== null) clearTimeout(bulkSyncTimer);
+    bulkSyncTimer = setTimeout(() => {
+      bulkSyncTimer = null;
+      applyBulkText(text);
+    }, 150);
+  };
+
+  const toggleBulkMode = () => {
+    if (bulkMode()) {
+      flushBulkDraft();
+      bulkMode.set(false);
+    } else {
+      bulkDraft.set(toBulkText(props.rows()));
+      bulkMode.set(true);
+    }
+  };
+
+  const rowsWithTrailingBlank = computed((): ApiKeyValueRow[] => {
     const base = props.rows();
     if (props.lockedKeys) return base;
     const last = base[base.length - 1];
@@ -144,7 +177,7 @@ export function ApiKvGrid(props: ApiKvGridProps) {
       return [...base, { id: "__blank__", enabled: true, key: "", value: "", description: "" }];
     }
     return base;
-  };
+  });
 
   const updateRowAt = (idx: number, patch: Partial<ApiKeyValueRow>) => {
     const base = props.rows();
@@ -242,7 +275,7 @@ export function ApiKvGrid(props: ApiKvGridProps) {
               active={bulkMode()}
               accessibilityLabel={bulkMode() ? "切换为表格模式" : "切换为批量文本模式"}
               tooltip={bulkMode() ? "表格模式" : "批量文本编辑 (key: value)"}
-              onPress={() => bulkMode.update((v) => !v)}
+              onPress={toggleBulkMode}
             />
           )}
 
@@ -252,18 +285,26 @@ export function ApiKvGrid(props: ApiKvGridProps) {
               accessibilityLabel="复制全部键值"
               tooltip="复制为文本"
               onPress={async () => {
-                await Clipboard.writeText(toBulkText(props.rows()));
+                if (bulkMode()) flushBulkDraft();
+                await Clipboard.writeText(bulkMode() ? bulkDraft() : toBulkText(props.rows()));
                 pushToast({ title: "已复制参数列表", tone: "info" });
               }}
             />
           )}
 
-          {!props.lockedKeys && props.rows().some((r) => r.key.trim() || r.value.trim()) && (
+          {!props.lockedKeys && (props.rows().some((r) => r.key.trim() || r.value.trim()) || (bulkMode() && bulkDraft().trim())) && (
             <UiToolbarIconButton
               icon="trash"
               accessibilityLabel="清空列表"
               tooltip="清空"
-              onPress={() => props.onChange([])}
+              onPress={() => {
+                if (bulkSyncTimer !== null) {
+                  clearTimeout(bulkSyncTimer);
+                  bulkSyncTimer = null;
+                }
+                bulkDraft.set("");
+                props.onChange([]);
+              }}
             />
           )}
         </View>
@@ -271,12 +312,12 @@ export function ApiKvGrid(props: ApiKvGridProps) {
 
       {bulkMode() && !props.lockedKeys ? (
         <View class="flex-1 min-h-0 p-2 flex-col gap-1">
-          <AppleCodeEditor
-            value={toBulkText(props.rows())}
-            language="properties"
+          <ApiCodeEditor
+            value={bulkDraft()}
+            language="text"
             softWrap
             placeholder={"每行一条，格式: Key: Value // 可选说明\n例如:\nAuthorization: Bearer {{token}} // 认证头\n// X-Debug: 1"}
-            onChange={({ value }) => applyBulkText(value)}
+            onChange={({ value }) => scheduleBulkApply(value)}
             accessibilityLabel="批量键值编辑器"
           />
         </View>
@@ -288,19 +329,19 @@ export function ApiKvGrid(props: ApiKvGridProps) {
               <View class={`w-[30px] h-full items-center justify-center border-r ${borderCls}`}>
                 <Icon name="check" size={10.5} color={dark() ? "#636366" : "#8E8E93"} />
               </View>
-              <View class={`w-[28%] h-full justify-center px-2 border-r ${borderCls}`}>
+              <View class={`w-[25%] h-full justify-center px-2 border-r ${borderCls}`}>
                 <Text class="text-[10.5px] font-semibold text-[#5C5C62] dark:text-[#8E8E93] truncate">
-                  {props.keyPlaceholder}
+                  {props.keyHeader ?? props.keyPlaceholder}
                 </Text>
               </View>
               <View class={`flex-1 min-w-0 h-full justify-center px-2 border-r ${borderCls}`}>
                 <Text class="text-[10.5px] font-semibold text-[#5C5C62] dark:text-[#8E8E93] truncate">
-                  {props.valuePlaceholder}
+                  {props.valueHeader ?? props.valuePlaceholder}
                 </Text>
               </View>
-              <View class={`w-[24%] h-full justify-center px-2 border-r ${borderCls}`}>
+              <View class={`w-[19%] h-full justify-center px-2 border-r ${borderCls}`}>
                 <Text class="text-[10.5px] font-semibold text-[#5C5C62] dark:text-[#8E8E93] truncate">
-                  {props.descPlaceholder ?? "说明"}
+                  {props.descHeader ?? props.descPlaceholder ?? "说明"}
                 </Text>
               </View>
               <View class="w-[30px] h-full" />
@@ -328,7 +369,7 @@ export function ApiKvGrid(props: ApiKvGridProps) {
                       )}
                     </View>
 
-                    <View class={`w-[28%] h-full flex-row items-center border-r ${borderCls} min-w-0`}>
+                    <View class={`w-[25%] h-full flex-row items-center border-r ${borderCls} min-w-0`}>
                       <GridCellInput
                         value={row.key}
                         readOnly={props.lockedKeys}
@@ -349,7 +390,7 @@ export function ApiKvGrid(props: ApiKvGridProps) {
                       />
                     </View>
 
-                    <View class={`w-[24%] h-full flex-row items-center border-r ${borderCls} min-w-0`}>
+                    <View class={`w-[19%] h-full flex-row items-center border-r ${borderCls} min-w-0`}>
                       <GridCellInput
                         value={row.description ?? ""}
                         placeholder="说明…"

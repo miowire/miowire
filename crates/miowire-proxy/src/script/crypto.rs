@@ -1,14 +1,20 @@
+use std::io::{Read, Write};
+use std::num::NonZeroU32;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use ring::aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::hmac;
+use ring::pbkdf2;
 use ring::rand::SystemRandom;
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256, RsaKeyPair, UnparsedPublicKey};
 use serde::Deserialize;
 use sha1::{Digest as Sha1Digest, Sha1};
-use sha2::{Sha256, Sha512};
+use sha2::{Sha256, Sha384, Sha512};
 
 // ============================================================================
 // Crypto, Hashing, Symmetric AES-CBC/GCM, RSA-SHA256 & JWT Helpers
@@ -68,6 +74,12 @@ pub(crate) fn sha256_bytes(input: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+pub(crate) fn sha384_bytes(input: &[u8]) -> [u8; 48] {
+    let mut h = Sha384::new();
+    h.update(input);
+    h.finalize().into()
+}
+
 pub(crate) fn sha512_bytes(input: &[u8]) -> [u8; 64] {
     let mut h = Sha512::new();
     h.update(input);
@@ -82,6 +94,10 @@ pub(crate) fn sha1_bytes(input: &[u8]) -> [u8; 20] {
 
 pub(crate) fn sha256_hex(input: &str) -> String {
     hex_lower(&sha256_bytes(input.as_bytes()))
+}
+
+pub(crate) fn sha384_hex(input: &str) -> String {
+    hex_lower(&sha384_bytes(input.as_bytes()))
 }
 
 pub(crate) fn sha512_hex(input: &str) -> String {
@@ -506,6 +522,20 @@ pub(super) fn aes_encrypt_impl(plain: &str, key_str: &str, opts_json: &str) -> R
             }
             out
         }
+        "ecb" | "aes-ecb" | "aes-128-ecb" | "aes-192-ecb" | "aes-256-ecb" => {
+            let (nr, rk) = aes_key_expansion(&key_bytes)?;
+            let pad_len = 16 - (plain_bytes.len() % 16);
+            let mut padded = Vec::with_capacity(plain_bytes.len() + pad_len);
+            padded.extend_from_slice(&plain_bytes);
+            padded.resize(plain_bytes.len() + pad_len, pad_len as u8);
+            let mut out = Vec::with_capacity(padded.len());
+            for chunk in padded.chunks_exact(16) {
+                let mut blk = [0u8; 16];
+                blk.copy_from_slice(chunk);
+                out.extend_from_slice(&aes_encrypt_block(nr, &rk, &blk));
+            }
+            out
+        }
         "gcm" | "aes-gcm" | "aes-128-gcm" | "aes-256-gcm" => {
             let alg = match key_bytes.len() {
                 16 => &AES_128_GCM,
@@ -532,7 +562,7 @@ pub(super) fn aes_encrypt_impl(plain: &str, key_str: &str, opts_json: &str) -> R
                 .map_err(|_| "AES-GCM 加密失败".to_owned())?;
             in_out
         }
-        other => return Err(format!("不支持的 AES 模式 `{other}`（支持 cbc / gcm）")),
+        other => return Err(format!("不支持的 AES 模式 `{other}`（支持 cbc / ecb / gcm）")),
     };
 
     let out_enc = if opts.output_encoding.trim().is_empty() {
@@ -594,6 +624,24 @@ pub(super) fn aes_decrypt_impl(cipher_str: &str, key_str: &str, opts_json: &str)
             out.truncate(out.len() - pad);
             out
         }
+        "ecb" | "aes-ecb" | "aes-128-ecb" | "aes-192-ecb" | "aes-256-ecb" => {
+            if cipher_bytes.is_empty() || cipher_bytes.len() % 16 != 0 {
+                return Err("AES-ECB 密文长度必须为 16 字节的整数倍".to_owned());
+            }
+            let (nr, rk) = aes_key_expansion(&key_bytes)?;
+            let mut out = Vec::with_capacity(cipher_bytes.len());
+            for chunk in cipher_bytes.chunks_exact(16) {
+                let mut blk = [0u8; 16];
+                blk.copy_from_slice(chunk);
+                out.extend_from_slice(&aes_decrypt_block(nr, &rk, &blk));
+            }
+            let pad = *out.last().unwrap_or(&0) as usize;
+            if pad == 0 || pad > 16 || pad > out.len() || !out[out.len() - pad..].iter().all(|&b| b as usize == pad) {
+                return Err("AES-ECB PKCS#7 填充校验失败（密钥可能不正确）".to_owned());
+            }
+            out.truncate(out.len() - pad);
+            out
+        }
         "gcm" | "aes-gcm" | "aes-128-gcm" | "aes-256-gcm" => {
             let alg = match key_bytes.len() {
                 16 => &AES_128_GCM,
@@ -621,7 +669,7 @@ pub(super) fn aes_decrypt_impl(cipher_str: &str, key_str: &str, opts_json: &str)
                 .map_err(|_| "AES-GCM 认证解密失败（密钥、IV 或密文可能被篡改）".to_owned())?;
             decrypted.to_vec()
         }
-        other => return Err(format!("不支持的 AES 模式 `{other}`（支持 cbc / gcm）")),
+        other => return Err(format!("不支持的 AES 模式 `{other}`（支持 cbc / ecb / gcm）")),
     };
 
     let out_enc = if opts.output_encoding.trim().is_empty() {
@@ -940,5 +988,109 @@ pub(super) fn jwt_verify_json(token: &str, secret_or_pem: &str) -> String {
         "error": error
     })
     .to_string()
+}
+
+// ---- PBKDF2 Key Derivation & Gzip Compress/Decompress ----
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Pbkdf2Opts {
+    iterations: u32,
+    key_len: usize,
+    digest: String,
+    password_encoding: String,
+    salt_encoding: String,
+    output_encoding: String,
+}
+
+pub(super) fn pbkdf2_impl(password: &str, salt: &str, opts_json: &str) -> Result<String, String> {
+    let opts: Pbkdf2Opts = if opts_json.trim().is_empty() || opts_json.trim() == "null" {
+        Pbkdf2Opts::default()
+    } else {
+        serde_json::from_str(opts_json).map_err(|e| format!("PBKDF2 参数无效: {e}"))?
+    };
+    let pass_bytes = decode_encoded_bytes(password, &opts.password_encoding)?;
+    let salt_bytes = decode_encoded_bytes(salt, &opts.salt_encoding)?;
+    let iters = if opts.iterations == 0 {
+        10_000
+    } else {
+        opts.iterations.clamp(1, 500_000)
+    };
+    let iter_nz = NonZeroU32::new(iters).ok_or_else(|| "PBKDF2 iterations 必须 >= 1".to_owned())?;
+    let key_len = if opts.key_len == 0 { 32 } else { opts.key_len.clamp(1, 128) };
+    let alg = match opts.digest.trim().to_ascii_lowercase().as_str() {
+        "" | "sha256" | "sha-256" | "hmac-sha256" => pbkdf2::PBKDF2_HMAC_SHA256,
+        "sha384" | "sha-384" | "hmac-sha384" => pbkdf2::PBKDF2_HMAC_SHA384,
+        "sha512" | "sha-512" | "hmac-sha512" => pbkdf2::PBKDF2_HMAC_SHA512,
+        other => return Err(format!("PBKDF2 不支持的摘要 `{other}`（支持 sha256 / sha384 / sha512）")),
+    };
+    let mut derived = vec![0u8; key_len];
+    pbkdf2::derive(alg, iter_nz, &salt_bytes, &pass_bytes, &mut derived);
+    let out_enc = if opts.output_encoding.trim().is_empty() {
+        "hex"
+    } else {
+        opts.output_encoding.trim()
+    };
+    encode_bytes_with(&derived, out_enc)
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct GzipOpts {
+    input_encoding: String,
+    output_encoding: String,
+}
+
+const MAX_GZIP_SCRIPT_OUT: usize = 4 * 1024 * 1024;
+
+pub(super) fn gzip_compress_impl(input: &str, opts_json: &str) -> Result<String, String> {
+    let opts: GzipOpts = if opts_json.trim().is_empty() || opts_json.trim() == "null" {
+        GzipOpts::default()
+    } else {
+        serde_json::from_str(opts_json).map_err(|e| format!("gzipCompress 参数无效: {e}"))?
+    };
+    let raw = decode_encoded_bytes(input, &opts.input_encoding)?;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&raw)
+        .map_err(|e| format!("Gzip 压缩写入失败: {e}"))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| format!("Gzip 压缩完成失败: {e}"))?;
+    let out_enc = if opts.output_encoding.trim().is_empty() {
+        "base64"
+    } else {
+        opts.output_encoding.trim()
+    };
+    encode_bytes_with(&compressed, out_enc)
+}
+
+pub(super) fn gzip_decompress_impl(input: &str, opts_json: &str) -> Result<String, String> {
+    let opts: GzipOpts = if opts_json.trim().is_empty() || opts_json.trim() == "null" {
+        GzipOpts::default()
+    } else {
+        serde_json::from_str(opts_json).map_err(|e| format!("gzipDecompress 参数无效: {e}"))?
+    };
+    let in_enc = if opts.input_encoding.trim().is_empty() {
+        "base64"
+    } else {
+        opts.input_encoding.trim()
+    };
+    let compressed = decode_encoded_bytes(input, in_enc)?;
+    let decoder = GzDecoder::new(compressed.as_slice());
+    let mut out = Vec::new();
+    decoder
+        .take((MAX_GZIP_SCRIPT_OUT + 1) as u64)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("Gzip 解压失败: {e}"))?;
+    if out.len() > MAX_GZIP_SCRIPT_OUT {
+        return Err("Gzip 解压结果超过 4 MB 安全上限".to_owned());
+    }
+    let out_enc = if opts.output_encoding.trim().is_empty() {
+        "utf8"
+    } else {
+        opts.output_encoding.trim()
+    };
+    encode_bytes_with(&out, out_enc)
 }
 

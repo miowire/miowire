@@ -419,14 +419,20 @@ function setupNavIconCanvas(
   cx.lineJoin = "round";
 }
 
-function AnimatedGaugeIcon(props: Omit<AnimatedNavIconProps, "kind">) {
-  const needleRad = createAnimatedValue(0);
+function useIconTriggerEffect(trigger: () => number, onTrigger: () => void): void {
   let lastTrigger = 0;
-
   effect(() => {
-    const n = props.trigger();
+    const n = trigger();
     if (n <= 0 || n === lastTrigger) return;
     lastTrigger = n;
+    queueMicrotask(onTrigger);
+  });
+}
+
+function AnimatedGaugeIcon(props: Omit<AnimatedNavIconProps, "kind">) {
+  const needleRad = createAnimatedValue(0);
+
+  useIconTriggerEffect(props.trigger, () => {
     if (reduceMotion()) {
       needleRad.set(0);
       return;
@@ -467,12 +473,8 @@ function AnimatedGaugeIcon(props: Omit<AnimatedNavIconProps, "kind">) {
 
 function AnimatedSlidersIcon(props: Omit<AnimatedNavIconProps, "kind">) {
   const phase = createAnimatedValue(0);
-  let lastTrigger = 0;
 
-  effect(() => {
-    const n = props.trigger();
-    if (n <= 0 || n === lastTrigger) return;
-    lastTrigger = n;
+  useIconTriggerEffect(props.trigger, () => {
     if (reduceMotion()) {
       phase.set(0);
       return;
@@ -521,12 +523,8 @@ function AnimatedAppWindowIcon(props: Omit<AnimatedNavIconProps, "kind">) {
   const lift = createAnimatedValue(0);
   const dotScale1 = createAnimatedValue(1);
   const dotScale2 = createAnimatedValue(1);
-  let lastTrigger = 0;
 
-  effect(() => {
-    const n = props.trigger();
-    if (n <= 0 || n === lastTrigger) return;
-    lastTrigger = n;
+  useIconTriggerEffect(props.trigger, () => {
     if (reduceMotion()) {
       lift.set(0);
       dotScale1.set(1);
@@ -589,12 +587,8 @@ function AnimatedFilterIcon(props: Omit<AnimatedNavIconProps, "kind">) {
   const tilt = createAnimatedValue(0);
   const dropY = createAnimatedValue(0);
   const dropAlpha = createAnimatedValue(0);
-  let lastTrigger = 0;
 
-  effect(() => {
-    const n = props.trigger();
-    if (n <= 0 || n === lastTrigger) return;
-    lastTrigger = n;
+  useIconTriggerEffect(props.trigger, () => {
     if (reduceMotion()) {
       tilt.set(0);
       dropY.set(0);
@@ -646,12 +640,8 @@ function AnimatedFilterIcon(props: Omit<AnimatedNavIconProps, "kind">) {
 
 function AnimatedActivityIcon(props: Omit<AnimatedNavIconProps, "kind">) {
   const dashOffset = createAnimatedValue(0);
-  let lastTrigger = 0;
 
-  effect(() => {
-    const n = props.trigger();
-    if (n <= 0 || n === lastTrigger) return;
-    lastTrigger = n;
+  useIconTriggerEffect(props.trigger, () => {
     if (reduceMotion()) {
       dashOffset.set(0);
       return;
@@ -688,12 +678,8 @@ function AnimatedActivityIcon(props: Omit<AnimatedNavIconProps, "kind">) {
 
 function AnimatedLayersIcon(props: Omit<AnimatedNavIconProps, "kind">) {
   const spread = createAnimatedValue(0);
-  let lastTrigger = 0;
 
-  effect(() => {
-    const n = props.trigger();
-    if (n <= 0 || n === lastTrigger) return;
-    lastTrigger = n;
+  useIconTriggerEffect(props.trigger, () => {
     if (reduceMotion()) {
       spread.set(0);
       return;
@@ -734,12 +720,8 @@ function AnimatedLayersIcon(props: Omit<AnimatedNavIconProps, "kind">) {
 
 function AnimatedSettingsIcon(props: Omit<AnimatedNavIconProps, "kind">) {
   const gearRad = createAnimatedValue(0);
-  let lastTrigger = 0;
 
-  effect(() => {
-    const n = props.trigger();
-    if (n <= 0 || n === lastTrigger) return;
-    lastTrigger = n;
+  useIconTriggerEffect(props.trigger, () => {
     if (reduceMotion()) {
       gearRad.set(0);
       return;
@@ -780,12 +762,8 @@ function AnimatedSettingsIcon(props: Omit<AnimatedNavIconProps, "kind">) {
 
 function AnimatedSendIcon(props: Omit<AnimatedNavIconProps, "kind">) {
   const offset = createAnimatedValue(0);
-  let lastTrigger = 0;
 
-  effect(() => {
-    const n = props.trigger();
-    if (n <= 0 || n === lastTrigger) return;
-    lastTrigger = n;
+  useIconTriggerEffect(props.trigger, () => {
     if (reduceMotion()) {
       offset.set(0);
       return;

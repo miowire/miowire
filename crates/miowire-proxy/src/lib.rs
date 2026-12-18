@@ -1151,4 +1151,230 @@ mod tests {
         ctrl.stop().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn script_stdlib_cryptojs_chai_gzip_pbkdf2_url_and_utils() {
+        let dir = temp_dir("script_stdlib");
+        let ctrl = ProxyController::new(&dir.join("ca"), dir.join("spool")).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let origin_port = rt.block_on(spawn_http_origin(|req| async move {
+            let path = req.uri().path().to_owned();
+            if path == "/sub" {
+                return hyper::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(http_body_util::Full::new(bytes::Bytes::from(r#"{"sub":"ok"}"#)))
+                    .unwrap();
+            }
+            let x_added = req
+                .headers()
+                .get("x-added")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let x_upserted = req
+                .headers()
+                .get("x-upserted")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let payload = serde_json::json!({
+                "ok": true,
+                "user": { "id": 42, "name": "Alice", "tags": ["admin", "dev"] },
+                "items": [
+                    { "id": 101, "meta": { "code": "A" } },
+                    { "id": 102, "meta": { "code": "B" } }
+                ],
+                "hdrAdded": x_added,
+                "hdrUpserted": x_upserted
+            })
+            .to_string();
+            hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json; charset=utf-8")
+                .header("x-server-flag", "v2")
+                .body(http_body_util::Full::new(bytes::Bytes::from(payload)))
+                .unwrap()
+        }));
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("origin".to_owned(), format!("http://127.0.0.1:{origin_port}"));
+
+        let res = ctrl.execute_api_request(ApiExecuteInput {
+            request_token: "script_stdlib_1".to_owned(),
+            method: "POST".to_owned(),
+            url: "{{origin}}/api/test?b=2&a=1".to_owned(),
+            headers: vec![],
+            body: r#"{"hello":"world"}"#.to_owned(),
+            env,
+            pre_scripts: vec![],
+            pre_script: r#"
+                // 1. Headers add({ key, value }) / upsert / each / all / count
+                pm.request.headers.add({ key: "X-Added", value: "yes" });
+                pm.request.headers.upsert({ key: "X-Upserted", value: "v1" });
+                pm.request.headers.upsert("X-Upserted", "v2");
+                let seenHdrs = 0;
+                pm.request.headers.each(() => { seenHdrs++; });
+
+                // 2. pm.variables & pm.collectionVariables
+                pm.variables.set("tmpKey", "localVal");
+                pm.collectionVariables.set("colKey", "colVal");
+                const replaced = pm.variables.replaceIn("{{tmpKey}}-{{colKey}}");
+                const varsObj = pm.variables.toObject();
+
+                // 3. URL & URLSearchParams (live bidirectional sync + resolve relative URL)
+                const u = new URL("/v1/search?x=1&b=hello+world", ctx.env.get("origin"));
+                u.searchParams.append("x", "2");
+                u.searchParams.set("a", "alpha");
+                u.searchParams.sort();
+                const allX = u.searchParams.getAll("x");
+                const uHref = u.href;
+                const uSearch = u.search;
+
+                // 4. TextEncoder / TextDecoder (UTF-8 + 4-byte emoji surrogate pair)
+                const emoji = "Hi🚀Mio";
+                const encodedBytes = new TextEncoder().encode(emoji);
+                const decodedStr = new TextDecoder().decode(encodedBytes);
+
+                // 5. CryptoJS lossless HMAC-SHA256 Base64 (must match Rust ring HMAC byte-for-byte), AES CBC & ECB, PBKDF2
+                const cjsB64 = CryptoJS.HmacSHA256("hello-sign-payload", "super-secret").toString(CryptoJS.enc.Base64);
+                const rustB64 = ctx.crypto.hmacSha256Base64("super-secret", "hello-sign-payload");
+                const aesKey = CryptoJS.enc.Utf8.parse("0123456789abcdef");
+                const aesIv = CryptoJS.enc.Utf8.parse("abcdef9876543210");
+                const cbcEnc = CryptoJS.AES.encrypt("secret-msg-1", aesKey, { iv: aesIv, mode: CryptoJS.mode.CBC });
+                const cbcDec = CryptoJS.AES.decrypt(cbcEnc.toString(), aesKey, { iv: aesIv, mode: CryptoJS.mode.CBC }).toString(CryptoJS.enc.Utf8);
+                const ecbEnc = CryptoJS.AES.encrypt("secret-ecb-2", aesKey, { mode: CryptoJS.mode.ECB });
+                const ecbDec = CryptoJS.AES.decrypt(ecbEnc, aesKey, { mode: CryptoJS.mode.ECB }).toString(CryptoJS.enc.Utf8);
+                const nativeEcbEnc = ctx.crypto.aesEncrypt("native-ecb", "0123456789abcdef", { mode: "ecb" });
+                const nativeEcbDec = ctx.crypto.aesDecrypt(nativeEcbEnc, "0123456789abcdef", { mode: "ecb" });
+
+                // 6. SHA-384, PBKDF2, Gzip compress/decompress
+                const s384 = ctx.crypto.sha384("abc");
+                const s384Cjs = CryptoJS.SHA384("abc").toString();
+                const pbk = ctx.crypto.pbkdf2("pass123", "salt456", { iterations: 200, keyLen: 32, digest: "sha256" });
+                const pbkCjs = CryptoJS.PBKDF2("pass123", "salt456", { keySize: 8, iterations: 200, hasher: CryptoJS.algo.SHA256 }).toString();
+                const gz = ctx.crypto.gzipCompress("repeated-payload-repeated-payload-12345");
+                const ungz = ctx.crypto.gzipDecompress(gz);
+
+                // 7. Global fetch() + ctx.utils helpers
+                const subRes = await fetch(ctx.env.get("origin") + "/sub");
+                const subData = subRes.json();
+                const parsedQ = ctx.utils.parseQuery("https://example.com/p?b=2&a=hello+world&sign=ignore");
+                const canon = ctx.utils.canonicalSignString(parsedQ, { suffix: "&key=k1" });
+                const formStr = ctx.utils.formEncode({ z: "1", a: "a b" });
+                const formBack = ctx.utils.formDecode(formStr);
+
+                ctx.env.set("_check", JSON.stringify({
+                    seenHdrs,
+                    hdrCount: pm.request.headers.count(),
+                    hdrAllLen: pm.request.headers.all().length,
+                    replaced,
+                    hasTmp: pm.variables.has("tmpKey"),
+                    colFromObj: varsObj.colKey,
+                    allX,
+                    uHref,
+                    uSearch,
+                    byteLen: encodedBytes.length,
+                    decodedStr,
+                    cjsB64,
+                    rustB64,
+                    cbcDec,
+                    ecbDec,
+                    nativeEcbDec,
+                    s384,
+                    s384Cjs,
+                    pbk,
+                    pbkCjs,
+                    ungz,
+                    subVal: subData.sub,
+                    canon,
+                    formBackA: formBack.a,
+                }));
+            "#
+            .to_owned(),
+            post_script: r#"
+                const c = JSON.parse(ctx.env.get("_check"));
+                const data = ctx.response.json();
+
+                // Happy-path Chai & pm.response.to assertions
+                pm.test("URL, TextEncoder, Headers & Variables", () => {
+                    pm.expect(c.hdrCount).to.be.at.least(2);
+                    pm.expect(c.seenHdrs).to.equal(c.hdrAllLen);
+                    pm.expect(c.replaced).to.equal("localVal-colVal");
+                    pm.expect(c.hasTmp).to.be.true;
+                    pm.expect(c.colFromObj).to.equal("colVal");
+                    pm.expect(c.allX).to.eql(["1", "2"]);
+                    pm.expect(c.uSearch).to.equal("?a=alpha&b=hello%20world&x=1&x=2");
+                    pm.expect(c.uHref).to.include("/v1/search?a=alpha");
+                    pm.expect(c.byteLen).to.equal(9);
+                    pm.expect(c.decodedStr).to.equal("Hi🚀Mio");
+                });
+
+                pm.test("CryptoJS, SHA384, AES-ECB, PBKDF2, Gzip & global fetch", () => {
+                    pm.expect(c.cjsB64).to.equal(c.rustB64);
+                    pm.expect(c.cbcDec).to.equal("secret-msg-1");
+                    pm.expect(c.ecbDec).to.equal("secret-ecb-2");
+                    pm.expect(c.nativeEcbDec).to.equal("native-ecb");
+                    pm.expect(c.s384).to.have.lengthOf(96);
+                    pm.expect(c.s384Cjs).to.equal(c.s384);
+                    pm.expect(c.pbk).to.have.lengthOf(64);
+                    pm.expect(c.pbkCjs).to.equal(c.pbk);
+                    pm.expect(c.ungz).to.equal("repeated-payload-repeated-payload-12345");
+                    pm.expect(c.subVal).to.equal("ok");
+                    pm.expect(c.canon).to.equal("a=hello world&b=2&key=k1");
+                    pm.expect(c.formBackA).to.equal("a b");
+                });
+
+                pm.test("Chai chains & pm.response.to assertions", () => {
+                    pm.response.to.be.ok;
+                    pm.response.to.be.success;
+                    pm.response.to.be.json;
+                    pm.response.to.not.be.error;
+                    pm.response.to.have.status(200);
+                    pm.response.to.have.header("x-server-flag", "v2");
+                    pm.response.to.have.jsonBody("user.name", "Alice");
+                    pm.response.to.not.have.status(500);
+
+                    pm.expect(data.user).to.be.an("object").and.have.property("id", 42);
+                    pm.expect(data.user.tags).to.be.an("array").and.include("admin").and.have.lengthOf(2);
+                    pm.expect(data.user.name).to.match(/^Ali/).and.be.oneOf(["Alice", "Bob"]);
+                    pm.expect(data.hdrAdded).to.equal("yes");
+                    pm.expect(data.hdrUpserted).to.equal("v2");
+                    pm.expect("").to.be.empty;
+                    pm.expect([1]).to.not.be.empty;
+                    pm.expect(null).to.be.null;
+                    pm.expect(undefined).to.not.exist;
+                });
+
+                pm.test("JSONPath helpers", () => {
+                    const allIds = ctx.utils.jsonPath(data, "$..id");
+                    const codes = ctx.utils.jsonPath(data, "$.items[*].meta.code");
+                    const firstTag = ctx.utils.jsonPathFirst(data, "$.user.tags[-1]");
+                    // serde_json orders object keys alphabetically ("items" before "user")
+                    pm.expect(allIds).to.eql([101, 102, 42]);
+                    pm.expect(codes).to.eql(["A", "B"]);
+                    pm.expect(firstTag).to.equal("dev");
+                });
+
+                pm.test("intentional chai failure check", () => {
+                    pm.expect(data.user.id).to.equal(999);
+                });
+            "#
+            .to_owned(),
+            ..Default::default()
+        });
+
+        assert!(res.ok, "script_stdlib error: {:?}", res.error);
+        assert_eq!(res.assertions.len(), 5, "assertions: {:?}", res.assertions);
+        for a in &res.assertions[..4] {
+            assert!(a.passed, "expected assertion `{}` to pass, error: {:?}", a.name, a.error);
+        }
+        assert!(
+            !res.assertions[4].passed,
+            "expected intentional failure assertion to fail"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

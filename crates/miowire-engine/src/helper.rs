@@ -376,13 +376,17 @@ pub fn is_helper_task_registered() -> bool {
     ok
 }
 
-fn run_uac_powershell(script: &str) -> Result<(), String> {
+fn encode_powershell_base64(script: &str) -> String {
     use base64::Engine;
     let mut utf16 = Vec::with_capacity(script.len() * 2);
     for u in script.encode_utf16() {
         utf16.extend_from_slice(&u.to_le_bytes());
     }
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&utf16);
+    base64::engine::general_purpose::STANDARD.encode(&utf16)
+}
+
+fn run_uac_powershell(script: &str) -> Result<(), String> {
+    let encoded = encode_powershell_base64(script);
     let out = cmd_no_window("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
         .output()
@@ -482,6 +486,108 @@ pub fn uninstall_helper_task() -> Result<(), String> {
         run_uac_powershell(&script)
     };
     if res.is_ok() {
+        HELPER_REGISTERED_CACHE.store(false, Ordering::Relaxed);
+    }
+    res
+}
+
+fn parse_tasklist_pids(csv_stdout: &str, exclude_pid: u32) -> Vec<u32> {
+    csv_stdout
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("INFO:") {
+                return None;
+            }
+            let mut cols = trimmed.split("\",\"");
+            let img = cols.next()?.trim_matches('"');
+            if !img.eq_ignore_ascii_case(DAEMON_EXE_NAME) {
+                return None;
+            }
+            let pid_str = cols.next()?.trim_matches('"').replace(',', "");
+            let pid = pid_str.trim().parse::<u32>().ok()?;
+            (pid != exclude_pid).then_some(pid)
+        })
+        .collect()
+}
+
+fn has_other_daemon_process(exclude_pid: u32) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let filter = format!("IMAGENAME eq {DAEMON_EXE_NAME}");
+    let Ok(out) = cmd_no_window("tasklist.exe")
+        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+        .output()
+    else {
+        return false;
+    };
+    !parse_tasklist_pids(&String::from_utf8_lossy(&out.stdout), exclude_pid).is_empty()
+}
+
+pub fn uninstall_helper_and_stop_daemons(exclude_pid: u32) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    // Give any running daemon whose parent UI just exited ~800ms to exit cleanly via its watchdog.
+    for _ in 0..8 {
+        if !has_other_daemon_process(exclude_pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let has_task = helper_task_exists_for_current_user();
+    let has_daemon = has_other_daemon_process(exclude_pid);
+    if !has_task && !has_daemon {
+        return Ok(());
+    }
+
+    if is_elevated() {
+        if has_daemon {
+            let img_filter = format!("IMAGENAME eq {DAEMON_EXE_NAME}");
+            let pid_filter = format!("PID ne {exclude_pid}");
+            let _ = cmd_no_window("taskkill.exe")
+                .args(["/F", "/FI", &img_filter, "/FI", &pid_filter])
+                .output();
+            for _ in 0..10 {
+                if !has_other_daemon_process(exclude_pid) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        if has_task {
+            uninstall_helper_task()?;
+        }
+        return Ok(());
+    }
+
+    let task_name = task_name_for_current_user().replace('\'', "''");
+    let task_block = if has_task {
+        format!(
+            "& schtasks.exe /Delete /TN '{task_name}' /F 2>$null | Out-Null; $rc = $LASTEXITCODE; "
+        )
+    } else {
+        "$rc = 0; ".to_owned()
+    };
+    let inner = format!(
+        "Get-Process -Name 'miowire-daemon' -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -ne {exclude_pid} }} | Stop-Process -Force -ErrorAction SilentlyContinue; \
+         {task_block}\
+         $deadline = [DateTime]::UtcNow.AddSeconds(1); \
+         while ([DateTime]::UtcNow -lt $deadline) {{ \
+           if (-not (Get-Process -Name 'miowire-daemon' -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -ne {exclude_pid} }})) {{ break }}; \
+           Start-Sleep -Milliseconds 100 \
+         }}; \
+         if ($rc -ne 0) {{ & schtasks.exe /Query /TN '{task_name}' 2>$null | Out-Null; if ($LASTEXITCODE -eq 0) {{ exit $rc }} }}; \
+         exit 0"
+    );
+    let inner_b64 = encode_powershell_base64(&inner);
+    let outer = format!(
+        "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','{inner_b64}') -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($p) {{ exit $p.ExitCode }}"
+    );
+    let res = run_uac_powershell(&outer);
+    if res.is_ok() && has_task {
         HELPER_REGISTERED_CACHE.store(false, Ordering::Relaxed);
     }
     res
@@ -754,5 +860,15 @@ mod tests {
             Path::new(r"C:\Other\miowire-daemon.exe"),
             &req
         ));
+    }
+
+    #[test]
+    fn parse_tasklist_pids_filters_current_pid_and_info_lines() {
+        let csv = "\"INFO: No tasks are running which match the specified criteria.\"\r\n\
+                   \"miowire-daemon.exe\",\"1024\",\"Console\",\"1\",\"12,340 K\"\r\n\
+                   \"miowire-daemon.exe\",\"2048\",\"Console\",\"1\",\"8,000 K\"\r\n\
+                   \"other.exe\",\"3072\",\"Console\",\"1\",\"1,000 K\"\r\n";
+        assert_eq!(parse_tasklist_pids(csv, 1024), vec![2048]);
+        assert!(parse_tasklist_pids("\"INFO: None\"\r\n", 1024).is_empty());
     }
 }

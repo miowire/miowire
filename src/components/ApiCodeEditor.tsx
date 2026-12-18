@@ -1,4 +1,4 @@
-import { Text, View, keymap, signal } from "nsh";
+import { Text, View, computed, effect, keymap, signal } from "nsh";
 import { Menu, isAvailable as desktopAvailable, type MenuItem } from "nsh/desktop";
 import {
   AppleCodeEditor,
@@ -18,6 +18,8 @@ import {
   type EditorSearchResult,
 } from "../ui";
 import {
+  LARGE_EDITOR_DIAGNOSTIC_LIMIT_BYTES,
+  analyzeLargeTextProfile,
   buildEditorCompletions,
   computeJsSyntaxDiagnostics,
   computeJsonTemplateDiagnostics,
@@ -61,6 +63,7 @@ export function ApiCodeEditor(props: ApiCodeEditorProps) {
   const findOpen = signal(false);
   const replaceOpen = signal(false);
   const findQuery = signal("");
+  const debouncedFindQuery = signal("");
   const replaceQuery = signal("");
   const caseSensitive = signal(false);
   const regexMode = signal(false);
@@ -72,11 +75,53 @@ export function ApiCodeEditor(props: ApiCodeEditorProps) {
   const lang = () => props.language ?? "text";
   const isJs = () => lang() === "javascript" || lang() === "typescript";
   const isJson = () => lang() === "json";
-  const tplEnabled = () => Boolean(props.enableTemplateVars || isJson() || lang() === "text");
+  const tplEnabled = () => Boolean(props.enableTemplateVars || (props.readOnly ? false : isJson() || lang() === "text"));
+
+  const largeProfile = computed(() => analyzeLargeTextProfile(props.value ?? ""));
+  const debouncedValue = signal<string>(props.value ?? "");
+  let diagTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastScheduledText = props.value ?? "";
+
+  effect(() => {
+    const next = props.value ?? "";
+    const ro = Boolean(props.readOnly);
+    if (ro || next === lastScheduledText) return;
+    lastScheduledText = next;
+    if (diagTimer !== null) {
+      clearTimeout(diagTimer);
+      diagTimer = null;
+    }
+    if (next.length > LARGE_EDITOR_DIAGNOSTIC_LIMIT_BYTES) {
+      queueMicrotask(() => debouncedValue.set(""));
+      return;
+    }
+    const delay = next.length === 0 ? 10 : next.length > 64 * 1024 ? 260 : 140;
+    diagTimer = setTimeout(() => {
+      diagTimer = null;
+      debouncedValue.set(next);
+    }, delay);
+  });
+
+  let findTimer: ReturnType<typeof setTimeout> | null = null;
+  const setFindQueryInput = (next: string) => {
+    findQuery.set(next);
+    if (findTimer !== null) {
+      clearTimeout(findTimer);
+      findTimer = null;
+    }
+    if (!next.trim()) {
+      debouncedFindQuery.set("");
+      return;
+    }
+    findTimer = setTimeout(() => {
+      findTimer = null;
+      debouncedFindQuery.set(next);
+    }, 120);
+  };
 
   const effectiveSearch = (): EditorSearch | null => {
     if (props.externalSearch !== undefined) return props.externalSearch;
-    const q = findQuery().trim();
+    const q = debouncedFindQuery().trim();
     if (!findOpen() || !q) return null;
     return {
       query: q,
@@ -85,9 +130,9 @@ export function ApiCodeEditor(props: ApiCodeEditorProps) {
     };
   };
 
-  const diagnosticsList = (): EditorDiagnostic[] => {
-    if (props.readOnly) return [];
-    const text = props.value ?? "";
+  const diagnosticsList = computed((): EditorDiagnostic[] => {
+    if (props.readOnly || largeProfile().isLargeDiagnostics) return [];
+    const text = debouncedValue();
     const envMap = getEnvMap();
     const globalsMap = getGlobalsMap();
     if (isJson()) {
@@ -100,12 +145,13 @@ export function ApiCodeEditor(props: ApiCodeEditorProps) {
       return computeTemplateVarDiagnostics(text, envMap, globalsMap);
     }
     return [];
-  };
+  });
 
-  const decorationsList = (): EditorDecoration[] => {
-    if (!tplEnabled()) return [];
-    return computeTemplateDecorations(props.value ?? "", getEnvMap(), getGlobalsMap());
-  };
+  const decorationsList = computed((): EditorDecoration[] => {
+    if (!tplEnabled() || largeProfile().isLargeDiagnostics) return [];
+    const text = props.readOnly ? (props.value ?? "") : debouncedValue();
+    return computeTemplateDecorations(text, getEnvMap(), getGlobalsMap());
+  });
 
   const firstErrorDiag = () => diagnosticsList().find((d) => d.severity === "error") ?? null;
   const warningCount = () => diagnosticsList().filter((d) => d.severity === "warning").length;
@@ -119,6 +165,7 @@ export function ApiCodeEditor(props: ApiCodeEditorProps) {
         const sel = (await editorRef.selectedText()).trim();
         if (sel && !sel.includes("\n") && sel.length <= 80) {
           findQuery.set(sel);
+          debouncedFindQuery.set(sel);
         }
       } catch {
         // Ignore
@@ -260,7 +307,7 @@ export function ApiCodeEditor(props: ApiCodeEditorProps) {
               value={findQuery()}
               placeholder="查找内容…"
               accessibilityLabel="编辑器查找输入框"
-              onChange={(v) => findQuery.set(v)}
+              onChange={setFindQueryInput}
             />
             <Text class="text-[10.5px] text-[#6E6E73] dark:text-[#98989D] px-1 shrink-0" style={TABULAR_NUMS_STYLE}>
               {searchResult().count > 0
@@ -363,19 +410,23 @@ export function ApiCodeEditor(props: ApiCodeEditorProps) {
             props.ref?.(r);
           }}
           value={props.value}
-          language={props.language}
+          language={largeProfile().isLargeHighlight ? "text" : props.language}
           readOnly={props.readOnly}
-          softWrap={props.softWrap}
+          softWrap={largeProfile().hasUltraLongLine ? false : props.softWrap}
+          folding={!largeProfile().isLargeHighlight}
+          indentGuides={!largeProfile().isLargeHighlight}
+          autoClose={!largeProfile().isLargeDiagnostics}
+          autoIndent={!largeProfile().isLargeDiagnostics}
           placeholder={props.placeholder}
           accessibilityLabel={props.accessibilityLabel}
           class="border-0 rounded-none"
           search={effectiveSearch()}
           diagnostics={diagnosticsList()}
           decorations={decorationsList()}
-          completion={!props.readOnly && (isJs() || tplEnabled())}
+          completion={!props.readOnly && !largeProfile().isLargeDiagnostics && (isJs() || tplEnabled())}
           completionTriggerCharacters={[".", "{", "$", '"']}
           onCompletionRequest={(req) => {
-            if (!editorRef) return;
+            if (!editorRef || largeProfile().isLargeDiagnostics) return;
             const items = buildEditorCompletions({
               text: props.value ?? "",
               request: req,
@@ -398,6 +449,7 @@ export function ApiCodeEditor(props: ApiCodeEditorProps) {
           onFindWithSelection={({ query }) => {
             if (props.externalSearch === undefined && query) {
               findQuery.set(query);
+              debouncedFindQuery.set(query);
               findOpen.set(true);
             }
           }}
@@ -456,6 +508,17 @@ export function ApiCodeEditor(props: ApiCodeEditorProps) {
       {props.showStatusBar && !props.readOnly && (
         <View class={`h-[24px] px-2.5 border-t ${borderCls} bg-black/[0.02] dark:bg-white/[0.025] flex-row items-center justify-between gap-2 shrink-0 overflow-hidden`}>
           {(() => {
+            const prof = largeProfile();
+            if (prof.isLargeDiagnostics) {
+              return (
+                <View class="flex-row items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+                  <Icon name="zap" size={11} color={dark() ? "#64D2FF" : "#007AFF"} />
+                  <Text class="text-[10.5px] text-[#5C5C62] dark:text-[#98989D] truncate min-w-0 flex-1" style={TABULAR_NUMS_STYLE}>
+                    大文本模式 ({Math.round(prof.length / 1024)} KB) · 已关闭实时校验
+                  </Text>
+                </View>
+              );
+            }
             const err = firstErrorDiag();
             const warnN = warningCount();
             if (err) {

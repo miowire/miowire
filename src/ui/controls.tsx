@@ -3,9 +3,11 @@ import {
   Scroll,
   Text,
   View,
+  computed,
   createAnimatedValue,
   createMotion,
   effect,
+  linkedSignal,
   reduceMotion,
   signal,
   type ViewStyle,
@@ -106,16 +108,18 @@ export function UiPageTransition(props: { keyId: () => string; children: JSX.Ele
     }
     if (nextKey === lastKey) return;
     lastKey = nextKey;
-    if (reduceMotion()) {
-      motion.reset();
-      return;
-    }
-    void motion.play({
-      keyframes: [
-        { opacity: 0.15, translateY: 7 },
-        { opacity: 1, translateY: 0 },
-      ],
-      duration: MOTION_DURATION.fast,
+    queueMicrotask(() => {
+      if (reduceMotion()) {
+        motion.reset();
+        return;
+      }
+      void motion.play({
+        keyframes: [
+          { opacity: 0.15, translateY: 7 },
+          { opacity: 1, translateY: 0 },
+        ],
+        duration: MOTION_DURATION.fast,
+      });
     });
   });
 
@@ -740,18 +744,19 @@ export function AppleSlider(props: {
   class?: string;
 }) {
   const accent = () => useAccentPalette();
-  const rev = signal(0);
+  let revCount = 0;
   let lastCommitted = props.value;
   let dragging = false;
 
   // Remount slider only when props.value changes externally (e.g. preset chip or numeric input),
   // never during native drag so GPUI tracks the thumb at full frame rate without JS bridge contention.
-  effect(() => {
+  const rev = computed(() => {
     const v = props.value;
     if (!dragging && v !== lastCommitted) {
       lastCommitted = v;
-      rev.update((n) => n + 1);
+      revCount += 1;
     }
+    return revCount;
   });
 
   return (
@@ -808,16 +813,8 @@ export function AppleNumberInput(props: {
   onChange: (value: number | null) => void;
   class?: string;
 }) {
-  const draft = signal(formatNumDraft(props.value));
-  let syncedValue = formatNumDraft(props.value);
-
-  effect(() => {
-    const nextText = formatNumDraft(props.value);
-    if (nextText !== syncedValue) {
-      syncedValue = nextText;
-      draft.set(nextText);
-    }
-  });
+  const draft = linkedSignal(() => formatNumDraft(props.value));
+  const syncedValue = () => formatNumDraft(props.value);
 
   const clampNum = (n: number): number => {
     let res = n;
@@ -829,17 +826,16 @@ export function AppleNumberInput(props: {
   const commitDraft = () => {
     const raw = draft().trim();
     if (!raw) {
-      draft.set(syncedValue);
+      draft.set(syncedValue());
       return;
     }
     const parsed = Number(raw);
     if (!Number.isFinite(parsed)) {
-      draft.set(syncedValue);
+      draft.set(syncedValue());
       return;
     }
     const clamped = clampNum(parsed);
     const formatted = formatNumDraft(clamped);
-    syncedValue = formatted;
     draft.set(formatted);
     props.onChange(clamped);
   };
@@ -849,7 +845,6 @@ export function AppleNumberInput(props: {
     const base = props.value ?? props.min ?? 0;
     const next = clampNum(base + dir * (props.step ?? 1));
     const formatted = formatNumDraft(next);
-    syncedValue = formatted;
     draft.set(formatted);
     props.onChange(next);
   };
@@ -929,15 +924,16 @@ export function AppleInput(props: {
   class?: string;
 }) {
   const dark = () => isDark();
-  const rev = signal(0);
+  let revCount = 0;
   let lastSynced = props.value;
 
-  effect(() => {
+  const rev = computed(() => {
     const v = props.value;
     if (v !== lastSynced) {
       lastSynced = v;
-      rev.update((n) => n + 1);
+      revCount += 1;
     }
+    return revCount;
   });
 
   return (
@@ -1087,11 +1083,13 @@ export function AppleSegmented<T extends string>(props: {
     );
     const pw = pillWidth();
     if (pw > 0) {
-      if (reduceMotion()) {
-        pillX.set(idx * pw);
-      } else {
-        void pillX.spring(idx * pw, { stiffness: 380, damping: 30, mass: 0.8 });
-      }
+      queueMicrotask(() => {
+        if (reduceMotion()) {
+          pillX.set(idx * pw);
+        } else {
+          void pillX.spring(idx * pw, { stiffness: 380, damping: 30, mass: 0.8 });
+        }
+      });
     }
   });
 

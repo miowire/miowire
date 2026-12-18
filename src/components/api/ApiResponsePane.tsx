@@ -1,4 +1,4 @@
-import { Clipboard, Image, Scroll, Text, View, signal } from "nsh";
+import { Clipboard, Image, Scroll, Text, View, computed, signal } from "nsh";
 import {
   AppleSegmented,
   Icon,
@@ -51,9 +51,45 @@ import type { ApiResponseTabId, ApiResponseViewMode } from "../../types/api";
 // Compact local UI toggle states
 export const respSearchOpen = signal<boolean>(false);
 const respSearchQuery = signal<string>("");
+const debouncedRespSearch = signal<string>("");
 const respSearchResult = signal<EditorSearchResult>({ count: 0, current: null });
 const respFilterOpen = signal<boolean>(false);
 const respFilterQuery = signal<string>("");
+const debouncedRespFilter = signal<string>("");
+let respSearchTimer: ReturnType<typeof setTimeout> | null = null;
+let respFilterTimer: ReturnType<typeof setTimeout> | null = null;
+
+function setRespSearchInput(next: string): void {
+  respSearchQuery.set(next);
+  if (respSearchTimer !== null) {
+    clearTimeout(respSearchTimer);
+    respSearchTimer = null;
+  }
+  if (!next.trim()) {
+    debouncedRespSearch.set("");
+    return;
+  }
+  respSearchTimer = setTimeout(() => {
+    respSearchTimer = null;
+    debouncedRespSearch.set(next);
+  }, 120);
+}
+
+function setRespFilterInput(next: string): void {
+  respFilterQuery.set(next);
+  if (respFilterTimer !== null) {
+    clearTimeout(respFilterTimer);
+    respFilterTimer = null;
+  }
+  if (!next.trim()) {
+    debouncedRespFilter.set("");
+    return;
+  }
+  respFilterTimer = setTimeout(() => {
+    respFilterTimer = null;
+    debouncedRespFilter.set(next);
+  }, 150);
+}
 const respBodyWrap = signal<boolean>(true);
 const sseViewMode = signal<"ai" | "events" | "raw">("ai");
 const aiReasoningOpen = signal<boolean>(false);
@@ -310,8 +346,8 @@ export function ApiResponsePane() {
               <Text class="text-[13px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
                 {t("apiRespEmptyHint")}
               </Text>
-              <Text class="text-[11.5px] text-[#8E8E93] text-center">
-                支持 HTTP/1.1 · H2 · SSE · WebSocket · QuickJS 沙箱与声明式断言
+              <Text class="text-[11.5px] text-[#8E8E93] text-center max-w-[300px]">
+                支持 HTTP/1.1 · H2 · SSE · WS · QuickJS 与声明式断言
               </Text>
             </View>
           </View>
@@ -326,8 +362,8 @@ export function ApiResponsePane() {
       return r.responseBody.prettyJson ?? r.responseBody.text ?? "";
     };
 
-    const bodyText = () => {
-      const filt = respFilterQuery().trim();
+    const bodyText = computed(() => {
+      const filt = debouncedRespFilter().trim();
       if (filt && (tab().respBodyMode === "pretty" || tab().respBodyMode === "raw")) {
         const parsed = parseResponseJsonSafe(r);
         if (parsed.ok) {
@@ -338,7 +374,7 @@ export function ApiResponsePane() {
         }
       }
       return baseJsonText();
-    };
+    });
 
     const bodyLang = () => {
       if (tab().respBodyMode === "hex" || tab().respBodyMode === "raw") return "text";
@@ -354,8 +390,7 @@ export function ApiResponsePane() {
     const secrets = getSecretValuesList();
     const aiSse = r.sseEvents.length > 0 ? parseAiSseStream(r.sseEvents) : null;
     const hasImagePreview = Boolean(r.responseBody.imageDataUri);
-    const hasHtmlPreview = (r.responseBody.contentType || "").toLowerCase().includes("html");
-    const hasPreview = hasImagePreview || hasHtmlPreview;
+    const hasPreview = hasImagePreview;
 
     const bodyModes: Array<{ value: ApiResponseViewMode; label: string }> = hasPreview
       ? [
@@ -510,7 +545,7 @@ export function ApiResponsePane() {
           <View class={`h-[32px] px-2 border-b ${borderCls} flex-row items-center justify-between gap-1.5 shrink-0`}>
             <AppleSegmented<ApiResponseViewMode>
               size="sm"
-              class={hasPreview ? "w-[250px]" : "w-[206px]"}
+              class={hasPreview ? "w-[256px]" : "w-[210px]"}
               value={tab().respBodyMode}
               options={bodyModes}
               onChange={(m) => setActiveTabRespBodyMode(m)}
@@ -564,7 +599,7 @@ export function ApiResponsePane() {
                   icon="search"
                   value={respSearchQuery()}
                   placeholder="在响应中查找文本…"
-                  onChange={(q) => respSearchQuery.set(q)}
+                  onChange={setRespSearchInput}
                 />
                 {Boolean(respSearchQuery().trim()) && (
                   <View class="flex-row items-center gap-0.5 px-1.5 h-[24px] rounded-[6px] bg-black/[0.04] dark:bg-white/[0.07] shrink-0">
@@ -597,7 +632,7 @@ export function ApiResponsePane() {
                 icon="filter"
                 value={respFilterQuery()}
                 placeholder="JSONPath / 节点过滤 (如 $.data.items[0])…"
-                onChange={(q) => respFilterQuery.set(q)}
+                onChange={setRespFilterInput}
               />
             )}
           </View>
@@ -739,7 +774,7 @@ export function ApiResponsePane() {
             ) : tab().respBodyMode === "tree" ? (
               <ApiJsonTree
                 rawJson={r.responseBody.prettyJson ?? r.responseBody.text ?? ""}
-                filterText={respFilterQuery()}
+                filterText={debouncedRespFilter()}
               />
             ) : tab().respBodyMode === "preview" && hasImagePreview ? (
               <Scroll class="flex-1 min-h-0" contentClass="p-4 items-center justify-center flex-col gap-2">
@@ -760,7 +795,7 @@ export function ApiResponsePane() {
                 language={bodyLang()}
                 readOnly
                 softWrap={respBodyWrap()}
-                externalSearch={respSearchQuery().trim() ? { query: respSearchQuery().trim() } : null}
+                externalSearch={debouncedRespSearch().trim() ? { query: debouncedRespSearch().trim() } : null}
                 onExternalSearchChange={(result) => respSearchResult.set(result)}
                 accessibilityLabel="API 响应体代码视图"
               />

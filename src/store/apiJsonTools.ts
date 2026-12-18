@@ -35,97 +35,104 @@ export function envColorHex(color: ApiEnvColor | undefined, dark: boolean): stri
 // JSON Comment & Trailing Comma Stripper (Preserves string literals safely)
 // ============================================================================
 
+function stripWithSpans(
+  raw: string,
+  edits: Array<{ start: number; end: number; text: string }>,
+): string {
+  if (edits.length === 0) return raw;
+  edits.sort((a, b) => a.start - b.start);
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const edit of edits) {
+    if (edit.start > cursor) parts.push(raw.slice(cursor, edit.start));
+    if (edit.text) parts.push(edit.text);
+    cursor = edit.end;
+  }
+  if (cursor < raw.length) parts.push(raw.slice(cursor));
+  return parts.join("");
+}
+
 export function stripJsonCommentsAndTrailingCommas(raw: string): string {
-  let out = "";
+  const n = raw.length;
+  if (n === 0) return raw;
+  const hasComments = raw.includes("//") || raw.includes("/*");
+  if (!hasComments) {
+    if (!raw.includes(",")) return raw;
+    try {
+      JSON.parse(raw);
+      return raw;
+    } catch {
+      // May contain trailing commas before } or ]; scan once to strip them cleanly
+    }
+  }
+
+  const edits: Array<{ start: number; end: number; text: string }> = [];
   let inString = false;
   let escaped = false;
-  let inLineComment = false;
-  let inBlockComment = false;
+  let pendingComma = -1;
 
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!;
-    const next = raw[i + 1] ?? "";
-
-    if (inLineComment) {
-      if (ch === "\n") {
-        inLineComment = false;
-        out += ch;
-      }
-      continue;
-    }
-
-    if (inBlockComment) {
-      if (ch === "*" && next === "/") {
-        inBlockComment = false;
-        i += 1;
-      } else if (ch === "\n") {
-        out += "\n";
-      }
-      continue;
-    }
+  for (let i = 0; i < n; i += 1) {
+    const code = raw.charCodeAt(i);
+    const next = i + 1 < n ? raw.charCodeAt(i + 1) : 0;
 
     if (inString) {
-      out += ch;
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      continue;
-    }
-
-    if (ch === "/" && next === "/") {
-      inLineComment = true;
-      i += 1;
-      continue;
-    }
-
-    if (ch === "/" && next === "*") {
-      inBlockComment = true;
-      i += 1;
-      continue;
-    }
-
-    out += ch;
-  }
-
-  // Remove trailing commas outside string literals before `}` or `]`
-  let clean = "";
-  inString = false;
-  escaped = false;
-  for (let i = 0; i < out.length; i += 1) {
-    const ch = out[i]!;
-    if (inString) {
-      clean += ch;
       if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
+      else if (code === 92 /* \ */) escaped = true;
+      else if (code === 34 /* " */) inString = false;
       continue;
     }
-    if (ch === '"') {
+
+    if (code === 34 /* " */) {
       inString = true;
-      clean += ch;
+      pendingComma = -1;
       continue;
     }
-    if (ch === ",") {
-      let j = i + 1;
-      while (j < out.length && /\s/.test(out[j]!)) j += 1;
-      if (out[j] === "}" || out[j] === "]") {
-        continue;
-      }
+
+    if (code === 47 /* / */ && next === 47 /* / */) {
+      const start = i;
+      i += 2;
+      while (i < n && raw.charCodeAt(i) !== 10 /* \n */) i += 1;
+      edits.push({ start, end: i, text: "" });
+      continue;
     }
-    clean += ch;
+
+    if (code === 47 /* / */ && next === 42 /* * */) {
+      const start = i;
+      i += 2;
+      let newlines = "";
+      while (i < n) {
+        const c = raw.charCodeAt(i);
+        if (c === 42 /* * */ && i + 1 < n && raw.charCodeAt(i + 1) === 47 /* / */) {
+          i += 2;
+          break;
+        }
+        if (c === 10 /* \n */) newlines += "\n";
+        i += 1;
+      }
+      edits.push({ start, end: i, text: newlines });
+      i -= 1;
+      continue;
+    }
+
+    if (code === 44 /* , */) {
+      pendingComma = i;
+      continue;
+    }
+
+    if (code === 32 || code === 9 || code === 10 || code === 13) {
+      continue;
+    }
+
+    if ((code === 125 /* } */ || code === 93 /* ] */) && pendingComma >= 0) {
+      edits.push({ start: pendingComma, end: pendingComma + 1, text: "" });
+      pendingComma = -1;
+      continue;
+    }
+
+    pendingComma = -1;
   }
 
-  return clean;
+  return stripWithSpans(raw, edits);
 }
 
 // ============================================================================
@@ -332,14 +339,24 @@ export function stringifyJsonScalar(v: unknown): string {
 // Live Declarative Assertions & Variable Extractions
 // ============================================================================
 
+const parsedResponseJsonCache = new WeakMap<ApiRunResult, { ok: boolean; data: unknown }>();
+
 export function parseResponseJsonSafe(res: ApiRunResult): { ok: boolean; data: unknown } {
+  const cached = parsedResponseJsonCache.get(res);
+  if (cached) return cached;
   const raw = res.responseBody.prettyJson ?? res.responseBody.text ?? "";
-  if (!raw.trim()) return { ok: false, data: undefined };
-  try {
-    return { ok: true, data: JSON.parse(raw) };
-  } catch {
-    return { ok: false, data: undefined };
+  let out: { ok: boolean; data: unknown };
+  if (!raw.trim()) {
+    out = { ok: false, data: undefined };
+  } else {
+    try {
+      out = { ok: true, data: JSON.parse(raw) };
+    } catch {
+      out = { ok: false, data: undefined };
+    }
   }
+  parsedResponseJsonCache.set(res, out);
+  return out;
 }
 
 export function evaluateDeclarativeAssertions(
@@ -669,4 +686,108 @@ export function buildResponseLineDiff(
     j += 1;
   }
   return out;
+}
+
+export interface JsonTreeRow {
+  path: string;
+  keyLabel: string;
+  depth: number;
+  kind: "object" | "array" | "string" | "number" | "boolean" | "null";
+  summary: string;
+  rawValue: unknown;
+  expandable: boolean;
+}
+
+export function buildJsonTreeRows(
+  root: unknown,
+  collapsedPaths: Set<string>,
+  filterQuery: string,
+  maxRows = 1200,
+): { rows: JsonTreeRow[]; totalTruncated: boolean } {
+  const rows: JsonTreeRow[] = [];
+  const kw = filterQuery.trim().toLowerCase();
+  let truncated = false;
+
+  const visit = (val: unknown, path: string, keyLabel: string, depth: number) => {
+    if (rows.length >= maxRows) {
+      truncated = true;
+      return;
+    }
+    const isArr = Array.isArray(val);
+    const isObj = val !== null && typeof val === "object" && !isArr;
+    const expandable = isArr || isObj;
+    let kind: JsonTreeRow["kind"] = "null";
+    let summary = "";
+
+    if (isArr) {
+      kind = "array";
+      summary = `[ ${val.length} items ]`;
+    } else if (isObj) {
+      const keys = Object.keys(val as Record<string, unknown>);
+      kind = "object";
+      summary = `{ ${keys.length} fields }`;
+    } else if (typeof val === "string") {
+      kind = "string";
+      summary =
+        val.length > 240
+          ? `${JSON.stringify(val.slice(0, 240))}… (${val.length} chars)`
+          : JSON.stringify(val);
+    } else if (typeof val === "number") {
+      kind = "number";
+      summary = String(val);
+    } else if (typeof val === "boolean") {
+      kind = "boolean";
+      summary = String(val);
+    } else {
+      kind = "null";
+      summary = "null";
+    }
+
+    const matchesFilter =
+      !kw ||
+      path.toLowerCase().includes(kw) ||
+      keyLabel.toLowerCase().includes(kw) ||
+      summary.toLowerCase().includes(kw);
+
+    if (matchesFilter || expandable) {
+      if (!kw || matchesFilter) {
+        rows.push({
+          path,
+          keyLabel,
+          depth,
+          kind,
+          summary,
+          rawValue: val,
+          expandable,
+        });
+      }
+    }
+
+    if (expandable && (!collapsedPaths.has(path) || Boolean(kw))) {
+      if (isArr) {
+        for (let i = 0; i < val.length; i += 1) {
+          if (rows.length >= maxRows) {
+            truncated = true;
+            break;
+          }
+          visit(val[i], `${path}[${i}]`, `[${i}]`, depth + 1);
+        }
+      } else if (isObj) {
+        const rec = val as Record<string, unknown>;
+        for (const k of Object.keys(rec)) {
+          if (rows.length >= maxRows) {
+            truncated = true;
+            break;
+          }
+          const childPath = /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)
+            ? `${path}.${k}`
+            : `${path}[${JSON.stringify(k)}]`;
+          visit(rec[k], childPath, k, depth + 1);
+        }
+      }
+    }
+  };
+
+  visit(root, "$", "$", 0);
+  return { rows, totalTruncated: truncated };
 }

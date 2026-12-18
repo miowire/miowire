@@ -101,8 +101,25 @@ function PayloadCodePane(props: {
   const mode = payloadBodyMode;
   const wrap = payloadBodyWrap;
   const findQuery = signal<string>("");
+  const debouncedFindQuery = signal<string>("");
   const searchResult = signal<EditorSearchResult>({ count: 0, current: null });
   let editorRef: EditorRef | null = null;
+  let findTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleFindQuery = (next: string) => {
+    findQuery.set(next);
+    if (findTimer !== null) {
+      clearTimeout(findTimer);
+      findTimer = null;
+    }
+    if (!next.trim()) {
+      debouncedFindQuery.set("");
+      return;
+    }
+    findTimer = setTimeout(() => {
+      findTimer = null;
+      debouncedFindQuery.set(next);
+    }, 120);
+  };
   const dark = () => isDark();
 
   const displayBody = () => {
@@ -149,7 +166,7 @@ function PayloadCodePane(props: {
             icon="search"
             value={findQuery()}
             placeholder={props.findPlaceholder ?? t("captureBodySearchPlaceholder")}
-            onChange={(v) => findQuery.set(v)}
+            onChange={scheduleFindQuery}
           />
           {Boolean(findQuery().trim()) && (
             <View class="flex-row items-center gap-0.5 px-1.5 h-[24px] rounded-[6px] bg-black/[0.04] dark:bg-white/[0.07]">
@@ -210,7 +227,7 @@ function PayloadCodePane(props: {
         readOnly
         softWrap={wrap()}
         class="flex-1 min-h-0 rounded-none border-0 bg-transparent text-[#1D1D1F] dark:text-[#E5E5EA] overflow-hidden"
-        externalSearch={findQuery().trim() ? { query: findQuery().trim() } : null}
+        externalSearch={debouncedFindQuery().trim() ? { query: debouncedFindQuery().trim() } : null}
         onExternalSearchChange={(result) => searchResult.set(result)}
         accessibilityLabel="抓包正文代码视图"
       />
@@ -946,12 +963,16 @@ export function FlowInspectorDrawer(props: {
 
   effect(() => {
     if (selectedFlowId() === null) {
-      drawerInspectorTab.set("response");
-      reqPaneSubTab.set("headers");
-      respPaneSubTab.set("body");
-      payloadBodyMode.set("pretty");
-      payloadBodyWrap.set(true);
-      sseAggregatedMode.set(false);
+      queueMicrotask(() => {
+        if (selectedFlowId() === null) {
+          drawerInspectorTab.set("response");
+          reqPaneSubTab.set("headers");
+          respPaneSubTab.set("body");
+          payloadBodyMode.set("pretty");
+          payloadBodyWrap.set(true);
+          sseAggregatedMode.set(false);
+        }
+      });
     }
   });
 

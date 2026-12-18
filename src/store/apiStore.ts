@@ -678,6 +678,8 @@ export function updateActiveDraft(updater: (prev: ApiRequestDraft) => ApiRequest
   }));
 }
 
+let urlParamSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
 export function updateActiveUrlWithParamSync(nextUrl: string): void {
   if (looksLikeCurlCommand(nextUrl)) {
     const parsed = parseCurlCommand(nextUrl);
@@ -692,6 +694,14 @@ export function updateActiveUrlWithParamSync(nextUrl: string): void {
     }
   }
 
+  if (urlParamSyncTimer !== null) {
+    clearTimeout(urlParamSyncTimer);
+    urlParamSyncTimer = null;
+  }
+
+  const targetTabId = activeApiTab().tabId;
+  const deferParamSync = nextUrl.length > 512;
+
   updateActiveDraft((prev) => {
     const lower = nextUrl.trim().toLowerCase();
     const autoWs = lower.startsWith("ws://") || lower.startsWith("wss://");
@@ -700,6 +710,9 @@ export function updateActiveUrlWithParamSync(nextUrl: string): void {
       : prev.method === "WS" && (lower.startsWith("http://") || lower.startsWith("https://"))
         ? "GET"
         : prev.method;
+    if (deferParamSync) {
+      return { ...prev, method, url: nextUrl };
+    }
     return {
       ...prev,
       method,
@@ -708,6 +721,23 @@ export function updateActiveUrlWithParamSync(nextUrl: string): void {
       params: parseQueryRowsFromUrl(nextUrl, prev.params),
     };
   });
+
+  if (deferParamSync) {
+    urlParamSyncTimer = setTimeout(() => {
+      urlParamSyncTimer = null;
+      mutateTab(targetTabId, (prev) => {
+        if (prev.draft.url !== nextUrl) return prev;
+        return {
+          ...prev,
+          draft: {
+            ...prev.draft,
+            pathParams: syncPathParamRows(nextUrl, prev.draft.pathParams),
+            params: parseQueryRowsFromUrl(nextUrl, prev.draft.params),
+          },
+        };
+      });
+    }, 120);
+  }
 }
 
 export function updateActiveParamsWithUrlSync(nextParams: ApiKeyValueRow[]): void {

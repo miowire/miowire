@@ -79,7 +79,7 @@ export function ApiLabPage() {
             }}
           >
             <UiSplitPane
-              size={tab().responseCollapsed ? undefined : (apiRequestPaneSize() ?? undefined)}
+              size={tab().responseCollapsed ? undefined : (apiRequestPaneSize() ?? 500)}
               minSize={220}
               class="flex-col min-w-0 min-h-0 overflow-hidden"
             >
@@ -87,7 +87,7 @@ export function ApiLabPage() {
             </UiSplitPane>
 
             <UiSplitPane
-              size={tab().responseCollapsed ? 38 : undefined}
+              size={tab().responseCollapsed ? 38 : apiRequestPaneSize() ? undefined : 500}
               fixed={tab().responseCollapsed}
               minSize={tab().responseCollapsed ? 38 : 220}
               class="flex-col min-w-0 min-h-0 overflow-hidden"

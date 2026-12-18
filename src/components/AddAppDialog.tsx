@@ -50,13 +50,16 @@ export function AddAppDialog(props: {
   let wasOpen = false;
   effect(() => {
     const isOpen = props.open;
+    const defPipeId = props.defaultPipeId;
     if (isOpen && !wasOpen) {
-      selectedPipeId.set(props.defaultPipeId ?? "__custom__");
-      query.set("");
-      pathDraft.set("");
-      pickedDir.set(null);
-      includeSubdirs.set(true);
-      void refreshRunningProcesses();
+      queueMicrotask(() => {
+        selectedPipeId.set(defPipeId ?? "__custom__");
+        query.set("");
+        pathDraft.set("");
+        pickedDir.set(null);
+        includeSubdirs.set(true);
+        void refreshRunningProcesses();
+      });
     }
     wasOpen = isOpen;
   });

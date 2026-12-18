@@ -429,17 +429,16 @@ export async function toggleCaptureProxyAction(): Promise<void> {
   }
 }
 
-export function updateCaptureConfigAction(patch: Partial<CaptureClientConfig>): void {
-  captureConfigDirtyBeforeHydration = true;
-  const next = sanitizeConfig({ ...captureConfig(), ...patch });
-  captureConfig.set(next);
+let captureConfigSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+function applyCaptureConfigSync(next: CaptureClientConfig, notifyIfNoDriver = false): void {
   if (captureConfigHydrated) {
     persistCaptureConfigNow();
   }
   try {
     const res = CaptureProxy.updateConfig(JSON.stringify(next));
     captureStatus.set(res.status);
-    syncCaptureQuicBlockState({ notifyIfNoDriver: patch.blockQuicUdp443 === true });
+    syncCaptureQuicBlockState({ notifyIfNoDriver });
     if (!res.ok) {
       pushToast({ title: "抓包配置未生效", description: res.message, tone: "warning" });
     }
@@ -448,7 +447,27 @@ export function updateCaptureConfigAction(patch: Partial<CaptureClientConfig>): 
   }
 }
 
+export function flushCaptureConfigSyncNow(): void {
+  if (captureConfigSyncTimer !== null) {
+    clearTimeout(captureConfigSyncTimer);
+    captureConfigSyncTimer = null;
+    applyCaptureConfigSync(captureConfig(), false);
+  }
+}
+
+export function updateCaptureConfigAction(patch: Partial<CaptureClientConfig>): void {
+  if (captureConfigSyncTimer !== null) {
+    clearTimeout(captureConfigSyncTimer);
+    captureConfigSyncTimer = null;
+  }
+  captureConfigDirtyBeforeHydration = true;
+  const next = sanitizeConfig({ ...captureConfig(), ...patch });
+  captureConfig.set(next);
+  applyCaptureConfigSync(next, patch.blockQuicUdp443 === true);
+}
+
 export function addCaptureScriptRule(initial?: Partial<CaptureScriptRuleConfig>): CaptureScriptRuleConfig {
+  flushCaptureConfigSyncNow();
   const rule: CaptureScriptRuleConfig = {
     id: `cap_rule_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     name: initial?.name?.trim() || `抓包脚本 #${captureConfig().scriptRules.length + 1}`,
@@ -474,11 +493,28 @@ export function updateCaptureScriptRule(
   ruleId: string,
   patch: Partial<CaptureScriptRuleConfig>,
 ): void {
-  const next = captureConfig().scriptRules.map((r) => (r.id === ruleId ? { ...r, ...patch } : r));
-  updateCaptureConfigAction({ scriptRules: next });
+  const onlyTextEdit =
+    patch.enabled === undefined && patch.phase === undefined && patch.methods === undefined;
+  if (!onlyTextEdit) {
+    const next = captureConfig().scriptRules.map((r) => (r.id === ruleId ? { ...r, ...patch } : r));
+    updateCaptureConfigAction({ scriptRules: next });
+    return;
+  }
+  captureConfigDirtyBeforeHydration = true;
+  const nextRules = captureConfig().scriptRules.map((r) => (r.id === ruleId ? { ...r, ...patch } : r));
+  const next = sanitizeConfig({ ...captureConfig(), scriptRules: nextRules });
+  captureConfig.set(next);
+  if (captureConfigSyncTimer !== null) {
+    clearTimeout(captureConfigSyncTimer);
+  }
+  captureConfigSyncTimer = setTimeout(() => {
+    captureConfigSyncTimer = null;
+    applyCaptureConfigSync(captureConfig(), false);
+  }, 240);
 }
 
 export function deleteCaptureScriptRule(ruleId: string): void {
+  flushCaptureConfigSyncNow();
   const next = captureConfig().scriptRules.filter((r) => r.id !== ruleId);
   updateCaptureConfigAction({ scriptRules: next });
   if (selectedCaptureScriptId() === ruleId) {
@@ -833,9 +869,13 @@ export function startCapturePolling(): void {
     void captureCategory();
     void captureHostFilter();
     void captureProcessFilter();
-    if (appMode() === "capture" && activeTab() !== "settings") {
-      refreshCaptureFlowsNow(true);
-    }
+    void appMode();
+    void activeTab();
+    queueMicrotask(() => {
+      if (appMode() === "capture" && activeTab() !== "settings") {
+        refreshCaptureFlowsNow(true);
+      }
+    });
   });
 
   setInterval(() => {

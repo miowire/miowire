@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::store::HeaderEntry;
 use super::crypto::{
-    aes_decrypt_impl, aes_encrypt_impl, decode_hex_bytes, hex_lower, hmac_md5_bytes,
-    hmac_sha256_bytes, jwt_decode_json, jwt_sign_impl, jwt_verify_json, md5_bytes, md5_hex,
-    percent_decode_str, percent_encode_str, ring_hmac_bytes, rsa_sign_sha256_impl,
-    rsa_verify_sha256_impl, sha1_bytes, sha1_hex, sha256_bytes, sha256_hex, sha512_bytes,
-    sha512_hex,
+    aes_decrypt_impl, aes_encrypt_impl, decode_hex_bytes, gzip_compress_impl, gzip_decompress_impl,
+    hex_lower, hmac_md5_bytes, hmac_sha256_bytes, jwt_decode_json, jwt_sign_impl,
+    jwt_verify_json, md5_bytes, md5_hex, pbkdf2_impl, percent_decode_str, percent_encode_str,
+    ring_hmac_bytes, rsa_sign_sha256_impl, rsa_verify_sha256_impl, sha1_bytes, sha1_hex,
+    sha256_bytes, sha256_hex, sha384_bytes, sha384_hex, sha512_bytes, sha512_hex,
 };
 use super::mock::{generate_uuid_v4, mock_generate, rand_hex_string};
 use super::{
@@ -100,6 +100,13 @@ pub(super) fn register_host_crypto<'js>(
         Func::from(|s: String| B64_STD.encode(sha256_bytes(s.as_bytes()))),
     )
     .map_err(|e| format!("绑定 __mw_sha256_b64 失败: {e}"))?;
+    g.set("__mw_sha384", Func::from(|s: String| sha384_hex(&s)))
+        .map_err(|e| format!("绑定 __mw_sha384 失败: {e}"))?;
+    g.set(
+        "__mw_sha384_b64",
+        Func::from(|s: String| B64_STD.encode(sha384_bytes(s.as_bytes()))),
+    )
+    .map_err(|e| format!("绑定 __mw_sha384_b64 失败: {e}"))?;
     g.set("__mw_sha512", Func::from(|s: String| sha512_hex(&s)))
         .map_err(|e| format!("绑定 __mw_sha512 失败: {e}"))?;
     g.set(
@@ -228,6 +235,23 @@ pub(super) fn register_host_crypto<'js>(
         }),
     )
     .map_err(|e| format!("绑定 __mw_aes_enc 失败: {e}"))?;
+    g.set(
+        "__mw_pbkdf2",
+        Func::from(|password: String, salt: String, opts: String| {
+            host_result(pbkdf2_impl(&password, &salt, &opts))
+        }),
+    )
+    .map_err(|e| format!("绑定 __mw_pbkdf2 失败: {e}"))?;
+    g.set(
+        "__mw_gzip_compress",
+        Func::from(|input: String, opts: String| host_result(gzip_compress_impl(&input, &opts))),
+    )
+    .map_err(|e| format!("绑定 __mw_gzip_compress 失败: {e}"))?;
+    g.set(
+        "__mw_gzip_decompress",
+        Func::from(|input: String, opts: String| host_result(gzip_decompress_impl(&input, &opts))),
+    )
+    .map_err(|e| format!("绑定 __mw_gzip_decompress 失败: {e}"))?;
     g.set(
         "__mw_aes_dec",
         Func::from(|cipher: String, key: String, opts: String| {

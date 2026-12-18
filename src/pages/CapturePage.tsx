@@ -95,7 +95,7 @@ export function CapturePage() {
   const detail = () => selectedFlowDetail();
   const dark = () => isDark();
   const accent = () => useAccentPalette();
-  const expandedHosts = signal<string[]>([]);
+  const manualHostExpand = signal<Record<string, boolean>>({});
   let flowTableRef: DataTableRef | null = null;
 
   const sortedFlows = computed<CaptureFlowSummary[]>(() => {
@@ -216,21 +216,18 @@ export function CapturePage() {
     return { items, groups, flowById };
   });
 
-  const seenHosts = new Set<string>();
-  effect(() => {
+  const expandedHosts = computed<string[]>(() => {
     const items = treeData().items;
-    const toExpand: string[] = [];
-    for (const item of items) {
-      if (!seenHosts.has(item.id)) {
-        seenHosts.add(item.id);
-        if (seenHosts.size <= 6) {
-          toExpand.push(item.id);
-        }
+    const overrides = manualHostExpand();
+    const out: string[] = [];
+    for (let i = 0; i < items.length; i += 1) {
+      const id = items[i]!.id;
+      const ov = overrides[id];
+      if (ov === true || (ov === undefined && i < 6)) {
+        out.push(id);
       }
     }
-    if (toExpand.length > 0) {
-      expandedHosts.update((prev) => Array.from(new Set([...prev, ...toExpand])));
-    }
+    return out;
   });
 
   const renderTreeItem = (entry: TreeEntry) => {
@@ -729,7 +726,14 @@ export function CapturePage() {
             class="flex-1 min-h-0"
             items={treeData().items}
             expanded={expandedHosts()}
-            onExpandedChange={({ expanded }) => expandedHosts.set(expanded)}
+            onExpandedChange={({ expanded }) => {
+              const expSet = new Set(expanded);
+              const next: Record<string, boolean> = {};
+              for (const item of treeData().items) {
+                next[item.id] = expSet.has(item.id);
+              }
+              manualHostExpand.set(next);
+            }}
             selected={selectedFlowId() !== null ? `flow:${selectedFlowId()}` : null}
             onSelectedChange={({ selected }) => {
               if (selected.startsWith("flow:")) {

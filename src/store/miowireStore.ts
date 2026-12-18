@@ -31,6 +31,9 @@ import {
 import { applyAccentTheme } from "../ui/theme";
 import { pollAgentApiHistoryIfChanged, startAgentApiBridge } from "./agentApiBridge";
 import {
+  DEFAULT_LOCALS,
+  clampApiSidebarWidth,
+  clampSidebarWidth,
   flushLocalsNow,
   hydrateLocals,
   updateLocals,
@@ -158,6 +161,21 @@ export const appMode = signal<AppMode>("shaping");
 export const captureSubTab = signal<CaptureSubTab>("flows");
 export const lastShapingTab = signal<Exclude<NavTab, "settings">>("overview");
 export const activeTab = signal<NavTab>("overview");
+export const sidebarWidth = signal<number>(DEFAULT_LOCALS.sidebarWidth);
+export const apiSidebarWidth = signal<number>(DEFAULT_LOCALS.apiSidebarWidth);
+
+export function setSidebarWidth(mode: AppMode, width: number): void {
+  if (!Number.isFinite(width)) return;
+  if (mode === "api") {
+    const clamped = clampApiSidebarWidth(width);
+    apiSidebarWidth.set(clamped);
+    updateLocals({ apiSidebarWidth: clamped });
+  } else {
+    const clamped = clampSidebarWidth(width);
+    sidebarWidth.set(clamped);
+    updateLocals({ sidebarWidth: clamped });
+  }
+}
 export const engineRunning = signal<boolean>(true);
 export const globalBypass = signal<boolean>(false);
 export const globalExpiresAt = signal<number | null>(null);
@@ -608,6 +626,12 @@ async function hydratePersistedState(): Promise<void> {
     }
 
     const { locals, mutatedKeys } = await hydrateLocals();
+    if (!mutatedKeys.has("sidebarWidth")) {
+      sidebarWidth.set(locals.sidebarWidth);
+    }
+    if (!mutatedKeys.has("apiSidebarWidth")) {
+      apiSidebarWidth.set(locals.apiSidebarWidth);
+    }
     preferences.update((prev) => ({
       ...prev,
       ...(!mutatedKeys.has("sidebarCollapsed") ? { sidebarCollapsed: locals.sidebarCollapsed } : {}),

@@ -1064,6 +1064,8 @@ test("Reopen restores last active mode, shaping tab, and sidebar collapse from l
           lastAppMode: "capture",
           lastShapingTab: "rules",
           sidebarCollapsed: true,
+          sidebarWidth: 268,
+          apiSidebarWidth: 320,
           windowBackdrop: "mica",
           minimizeToTray: true,
           updateMirror: "official",
@@ -1089,8 +1091,18 @@ test("Reopen restores last active mode, shaping tab, and sidebar collapse from l
   await app.waitFor("label:开启抓包");
   await app.waitFor("label:展开侧边栏");
 
+  // Collapsed sidebar width should be 56px; expanding restores persisted sidebarWidth (268px)
+  expect(Math.round(app.layout("id:app-sidebar-pane")!.width)).toBe(56);
+  await app.press("label:展开侧边栏");
+  await app.waitUntil(() => Math.abs((app.layout("id:app-sidebar-pane")?.width ?? 0) - 268) <= 2);
+
   await switchModeViaDropdown(app, "流控模式");
   await app.waitFor("新建规则 >> nth=0");
+  await app.waitUntil(() => Math.abs((app.layout("id:app-sidebar-pane")?.width ?? 0) - 268) <= 2);
+
+  // API Lab restores its own wider persisted apiSidebarWidth (320px)
+  await switchModeViaDropdown(app, "接口调试");
+  await app.waitUntil(() => Math.abs((app.layout("id:app-sidebar-pane")?.width ?? 0) - 320) <= 2);
 });
 
 test("API Lab workbench: cURL/OpenAPI import, env variables, quickjs-jit scripts, Capture handoff & AI API", async () => {
@@ -1383,7 +1395,6 @@ test("API Lab workbench: cURL/OpenAPI import, env variables, quickjs-jit scripts
 
       await app.press("label:设置");
       await app.waitFor("返回接口调试");
-      await app.waitFor("返回接口工作台");
       await app.press("返回接口调试");
       await app.waitFor("200 OK");
       await app.press("label:设置");

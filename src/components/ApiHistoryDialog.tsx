@@ -1,4 +1,4 @@
-import { Clipboard, Scroll, Text, View, effect, signal } from "nsh";
+import { Clipboard, Scroll, Text, View, effect, linkedSignal, signal } from "nsh";
 import type { ApiHistoryEntry } from "miowire-native";
 import {
   AppleSegmented,
@@ -59,13 +59,17 @@ export function ApiHistoryDialog(props: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const selectedId = signal<string | null>(null);
   const detailTab = signal<DetailTab>("response");
-  const copyFeedback = signal<string>("");
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   const accent = () => useAccentPalette();
 
   const items = () => agentApiHistory();
+  const selectedId = linkedSignal<string | null>(() => items()[0]?.requestId ?? null);
+  const copyFeedback = linkedSignal<string>(() => {
+    void props.open;
+    void selectedId();
+    return "";
+  });
   const selectedItem = () => {
     const list = items();
     if (list.length === 0) return null;
@@ -75,25 +79,7 @@ export function ApiHistoryDialog(props: {
 
   effect(() => {
     if (props.open) {
-      refreshAgentApiHistory();
-      copyFeedback.set("");
-    }
-  });
-
-  effect(() => {
-    void selectedId();
-    copyFeedback.set("");
-  });
-
-  effect(() => {
-    const list = items();
-    if (list.length === 0) {
-      if (selectedId() !== null) selectedId.set(null);
-      return;
-    }
-    const cur = selectedId();
-    if (!cur || !list.some((e) => e.requestId === cur)) {
-      selectedId.set(list[0].requestId);
+      queueMicrotask(() => refreshAgentApiHistory());
     }
   });
 

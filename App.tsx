@@ -16,9 +16,16 @@ function resolveWindowBackdrop(pref: WindowBackdrop): Backdrop {
   return "window";
 }
 
+let appBootstrapped = false;
+
 export function MioWireApp() {
-  startSimulationLoop();
-  setupDesktopIntegration();
+  if (!appBootstrapped) {
+    appBootstrapped = true;
+    queueMicrotask(() => {
+      startSimulationLoop();
+      setupDesktopIntegration();
+    });
+  }
 
   return (
     <Window

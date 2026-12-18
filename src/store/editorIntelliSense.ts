@@ -10,6 +10,46 @@ import type {
 
 export type ApiScriptScope = "api-pre" | "api-post" | "capture";
 
+export const LARGE_EDITOR_DIAGNOSTIC_LIMIT_BYTES = 128 * 1024;
+export const LARGE_EDITOR_HIGHLIGHT_LIMIT_BYTES = 256 * 1024;
+export const MAX_LONG_LINE_WRAP_CHARS = 16 * 1024;
+
+export interface LargeTextProfile {
+  length: number;
+  isLargeDiagnostics: boolean;
+  isLargeHighlight: boolean;
+  hasUltraLongLine: boolean;
+}
+
+export function analyzeLargeTextProfile(text: string): LargeTextProfile {
+  const length = text.length;
+  let hasUltraLongLine = false;
+  if (length > MAX_LONG_LINE_WRAP_CHARS) {
+    // O(1) multi-offset line-length probe (catches minified JSON & inline HTML <script> blobs cleanly)
+    const firstNl = text.indexOf("\n");
+    if (firstNl < 0 || firstNl > MAX_LONG_LINE_WRAP_CHARS) {
+      hasUltraLongLine = true;
+    } else {
+      for (let step = 1; step <= 8; step += 1) {
+        const off = Math.floor((length * step) / 9);
+        const prevNl = text.lastIndexOf("\n", off);
+        const nextNl = text.indexOf("\n", off);
+        const lineEnd = nextNl < 0 ? length : nextNl;
+        if (lineEnd - (prevNl + 1) > MAX_LONG_LINE_WRAP_CHARS) {
+          hasUltraLongLine = true;
+          break;
+        }
+      }
+    }
+  }
+  return {
+    length,
+    isLargeDiagnostics: length > LARGE_EDITOR_DIAGNOSTIC_LIMIT_BYTES,
+    isLargeHighlight: length > LARGE_EDITOR_HIGHLIGHT_LIMIT_BYTES,
+    hasUltraLongLine,
+  };
+}
+
 export interface DynamicTemplateSpec {
   key: string;
   insertText: string;
@@ -87,8 +127,12 @@ const HEADER_MEMBERS_MUTABLE: ApiMemberDoc[] = [
   { label: "get", kind: "method", detail: "(name: string) => string | undefined", documentation: "大小写不敏感获取请求/响应头。", insertText: 'get("")' },
   { label: "has", kind: "method", detail: "(name: string) => boolean", documentation: "判断指定 Header 是否存在。", insertText: 'has("")' },
   { label: "set", kind: "method", detail: "(name: string, value: string) => void", documentation: "覆盖或新增 Header。", insertText: 'set("", "")' },
-  { label: "add", kind: "method", detail: "(name: string, value: string) => void", documentation: "追加一条可重复 Header（如多条 Set-Cookie）。", insertText: 'add("", "")' },
+  { label: "add", kind: "method", detail: "(name | { key, value }, value?) => void", documentation: "追加一条可重复 Header，兼容 Postman add({ key, value })。", insertText: 'add("", "")' },
+  { label: "upsert", kind: "method", detail: "(name | { key, value }, value?) => void", documentation: "兼容 Postman：覆盖或新增 Header。", insertText: 'upsert("", "")' },
   { label: "remove", kind: "method", detail: "(name: string) => void", documentation: "删除指定 Header。", insertText: 'remove("")' },
+  { label: "each", kind: "method", detail: "(cb: ({ key, name, value }, idx) => void) => void", documentation: "遍历全部 Header。" },
+  { label: "all", kind: "method", detail: "() => Array<{ key, name, value }>", documentation: "返回 Header 数组。" },
+  { label: "count", kind: "method", detail: "() => number", documentation: "返回 Header 总数。" },
   { label: "toObject", kind: "method", detail: "() => Record<string, string>", documentation: "转换为键值对对象。" },
 ];
 
@@ -128,6 +172,7 @@ const RESPONSE_MEMBERS: ApiMemberDoc[] = [
   { label: "setJson", kind: "method", detail: "(obj: unknown) => void", documentation: "仅抓包 onResponse 阶段可用：覆盖响应 JSON 体。" },
   { label: "headers", kind: "property", detail: "HeadersMap", documentation: "响应头集合（抓包 onResponse 阶段可修改）。" },
   { label: "cookies", kind: "property", detail: "HeadersMap", documentation: "Set-Cookie 响应 Cookie 集合。" },
+  { label: "to", kind: "property", detail: "ResponseAssertion", documentation: "Postman 风格断言：pm.response.to.have.status(200) / .to.be.ok / .to.be.json。" },
 ];
 
 const CRYPTO_MEMBERS: ApiMemberDoc[] = [
@@ -137,6 +182,8 @@ const CRYPTO_MEMBERS: ApiMemberDoc[] = [
   { label: "sha1Base64", kind: "method", detail: "(text: string) => string", documentation: "计算 SHA-1 并输出 Base64。" },
   { label: "sha256", kind: "method", detail: "(text: string) => string", documentation: "计算 SHA-256 摘要（Hex）。" },
   { label: "sha256Base64", kind: "method", detail: "(text: string) => string", documentation: "计算 SHA-256 并输出 Base64。" },
+  { label: "sha384", kind: "method", detail: "(text: string) => string", documentation: "计算 SHA-384 摘要（Hex）。" },
+  { label: "sha384Base64", kind: "method", detail: "(text: string) => string", documentation: "计算 SHA-384 并输出 Base64。" },
   { label: "sha512", kind: "method", detail: "(text: string) => string", documentation: "计算 SHA-512 摘要（128 位 Hex）。" },
   { label: "sha512Base64", kind: "method", detail: "(text: string) => string", documentation: "计算 SHA-512 并输出 Base64。" },
   { label: "hmacMd5", kind: "method", detail: "(secret: string, msg: string) => string", documentation: "HMAC-MD5 签名（Hex）。" },
@@ -149,8 +196,11 @@ const CRYPTO_MEMBERS: ApiMemberDoc[] = [
   { label: "hmacSha384Base64", kind: "method", detail: "(secret: string, msg: string) => string", documentation: "HMAC-SHA384 签名（Base64）。" },
   { label: "hmacSha512", kind: "method", detail: "(secret: string, msg: string) => string", documentation: "HMAC-SHA512 签名（Hex）。" },
   { label: "hmacSha512Base64", kind: "method", detail: "(secret: string, msg: string) => string", documentation: "HMAC-SHA512 签名（Base64）。" },
-  { label: "aesEncrypt", kind: "method", detail: "(plain, key, opts?: { mode?: 'cbc'|'gcm', iv?, aad?, outputEncoding? }) => string", documentation: "AES-128/192/256 CBC (PKCS#7) 与 AES-128/256-GCM 加密。" },
-  { label: "aesDecrypt", kind: "method", detail: "(cipher, key, opts?: { mode?: 'cbc'|'gcm', iv?, aad?, inputEncoding? }) => string", documentation: "AES-CBC / AES-GCM 解密。" },
+  { label: "aesEncrypt", kind: "method", detail: "(plain, key, opts?: { mode?: 'cbc'|'ecb'|'gcm', iv?, aad?, outputEncoding? }) => string", documentation: "AES-128/192/256 CBC/ECB (PKCS#7) 与 AES-128/256-GCM 加密。" },
+  { label: "aesDecrypt", kind: "method", detail: "(cipher, key, opts?: { mode?: 'cbc'|'ecb'|'gcm', iv?, aad?, inputEncoding? }) => string", documentation: "AES-CBC / ECB / GCM 解密。" },
+  { label: "pbkdf2", kind: "method", detail: "(password, salt, opts?: { iterations?, keyLen?, digest?: 'sha256'|'sha384'|'sha512', outputEncoding? }) => string", documentation: "PBKDF2-HMAC 密钥派生（默认 SHA-256 / 10000 轮）。" },
+  { label: "gzipCompress", kind: "method", detail: "(input: string, opts?: { inputEncoding?, outputEncoding? }) => string", documentation: "Gzip 压缩，默认输出标准 Base64。" },
+  { label: "gzipDecompress", kind: "method", detail: "(input: string, opts?: { inputEncoding?, outputEncoding? }) => string", documentation: "Gzip 解压（上限 4MB），默认接收 Base64 输出 UTF-8。" },
   { label: "rsaSignSha256", kind: "method", detail: "(privatePem: string, msg: string, outEnc?: 'base64'|'hex') => string", documentation: "使用 PKCS#1 / PKCS#8 RSA 私钥生成 SHA-256 PKCS1v15 签名。" },
   { label: "rsaVerifySha256", kind: "method", detail: "(publicPem: string, msg: string, sig: string, inEnc?: 'base64'|'hex') => boolean", documentation: "验证 RSA-SHA256 签名。" },
   { label: "jwtDecode", kind: "method", detail: "(token: string) => { header, payload, signature }", documentation: "解码 JWT 的 header / payload 与签名分段。" },
@@ -203,7 +253,56 @@ const EXPECT_MEMBERS: ApiMemberDoc[] = [
   { label: "toBeGreaterThanOrEqual", kind: "method", detail: "(n: number) => void", documentation: "数值 >= n。" },
   { label: "toBeLessThanOrEqual", kind: "method", detail: "(n: number) => void", documentation: "数值 <= n。" },
   { label: "toMatch", kind: "method", detail: "(regex: RegExp | string) => void", documentation: "正则匹配断言。" },
-  { label: "not", kind: "property", detail: "ExpectChain", documentation: "对后续断言取反（如 ctx.expect(x).not.toBe(0)）。" },
+  { label: "not", kind: "property", detail: "ExpectChain", documentation: "对后续断言取反（如 ctx.expect(x).not.toBe(0) 或 .to.not.equal(0)）。" },
+  { label: "to", kind: "property", detail: "ExpectChain", documentation: "Chai 链式连接词：.to.equal / .to.eql / .to.be.ok。" },
+  { label: "be", kind: "property", detail: "ExpectChain", documentation: "Chai 链式连接词：.to.be.a('object') / .to.be.above(10)。" },
+  { label: "have", kind: "property", detail: "ExpectChain", documentation: "Chai 链式连接词：.to.have.property / .to.have.lengthOf。" },
+  { label: "equal", kind: "method", detail: "(expected: any) => ExpectChain", documentation: "Chai 严格相等断言 (===)。" },
+  { label: "eql", kind: "method", detail: "(expected: any) => ExpectChain", documentation: "Chai 递归深度相等断言。" },
+  { label: "a", kind: "method", detail: "(type: string) => ExpectChain", documentation: "Chai 类型断言（'string'|'number'|'array'|'object'|'boolean'|'null'）。" },
+  { label: "an", kind: "method", detail: "(type: string) => ExpectChain", documentation: "Chai 类型断言（a 的语义别名，如 .to.be.an('array')）。" },
+  { label: "include", kind: "method", detail: "(item: any) => ExpectChain", documentation: "Chai 包含断言（字符串子串、数组元素、对象子集）。" },
+  { label: "property", kind: "method", detail: "(prop: string, val?: any) => ExpectChain", documentation: "Chai 属性存在或属性值校验。" },
+  { label: "lengthOf", kind: "method", detail: "(n: number) => ExpectChain", documentation: "Chai 长度断言（string / array / URLSearchParams）。" },
+  { label: "above", kind: "method", detail: "(n: number) => ExpectChain", documentation: "Chai 大于断言 (> n)。" },
+  { label: "below", kind: "method", detail: "(n: number) => ExpectChain", documentation: "Chai 小于断言 (< n)。" },
+  { label: "least", kind: "method", detail: "(n: number) => ExpectChain", documentation: "Chai 大于等于断言 (>= n)。" },
+  { label: "most", kind: "method", detail: "(n: number) => ExpectChain", documentation: "Chai 小于等于断言 (<= n)。" },
+  { label: "match", kind: "method", detail: "(regex: RegExp | string) => ExpectChain", documentation: "Chai 正则匹配断言。" },
+  { label: "oneOf", kind: "method", detail: "(list: any[]) => ExpectChain", documentation: "Chai 枚举成员断言。" },
+  { label: "ok", kind: "property", detail: "ExpectChain", documentation: "Chai 真值断言（Boolean(val) === true）。" },
+  { label: "true", kind: "property", detail: "ExpectChain", documentation: "Chai 布尔严格 true 断言。" },
+  { label: "false", kind: "property", detail: "ExpectChain", documentation: "Chai 布尔严格 false 断言。" },
+  { label: "empty", kind: "property", detail: "ExpectChain", documentation: "Chai 空集合/空字符串断言。" },
+  { label: "exist", kind: "property", detail: "ExpectChain", documentation: "Chai 非 null/undefined 断言。" },
+];
+
+const UTILS_MEMBERS: ApiMemberDoc[] = [
+  { label: "parseQuery", kind: "method", detail: "(queryOrUrl: string) => Record<string, string | string[]>", documentation: "解析 Query 字符串或完整 URL 的查询参数。" },
+  { label: "buildQuery", kind: "method", detail: "(obj, opts?: { sort?, skipEmpty?, encode?, excludeKeys?, separator? }) => string", documentation: "按选项拼接 Query 字符串（支持排序与忽略空值）。" },
+  { label: "canonicalSignString", kind: "method", detail: "(params, opts?: { excludeKeys?, suffix?, encode? }) => string", documentation: "构造签名用标准字典序拼串（默认排除 sign、忽略空值、不 URL 编码）。" },
+  { label: "formEncode", kind: "method", detail: "(obj: Record<string, unknown>) => string", documentation: "序列化为 x-www-form-urlencoded 表单字符串。" },
+  { label: "formDecode", kind: "method", detail: "(formStr: string) => Record<string, string | string[]>", documentation: "解析表单键值对。" },
+  { label: "jsonPath", kind: "method", detail: "(objOrJson, path: string) => any[]", documentation: "执行 JSONPath 提取全部匹配值（如 $.data.items[*].id / $..token）。" },
+  { label: "jsonPathFirst", kind: "method", detail: "(objOrJson, path: string) => any", documentation: "执行 JSONPath 并返回首个匹配值。" },
+];
+
+const CRYPTOJS_MEMBERS: ApiMemberDoc[] = [
+  { label: "MD5", kind: "method", detail: "(msg) => WordArray", documentation: "CryptoJS MD5 摘要。" },
+  { label: "SHA1", kind: "method", detail: "(msg) => WordArray", documentation: "CryptoJS SHA-1 摘要。" },
+  { label: "SHA256", kind: "method", detail: "(msg) => WordArray", documentation: "CryptoJS SHA-256 摘要。" },
+  { label: "SHA384", kind: "method", detail: "(msg) => WordArray", documentation: "CryptoJS SHA-384 摘要。" },
+  { label: "SHA512", kind: "method", detail: "(msg) => WordArray", documentation: "CryptoJS SHA-512 摘要。" },
+  { label: "HmacMD5", kind: "method", detail: "(msg, secret) => WordArray", documentation: "CryptoJS HMAC-MD5（注意参数序为 message, secret）。" },
+  { label: "HmacSHA1", kind: "method", detail: "(msg, secret) => WordArray", documentation: "CryptoJS HMAC-SHA1。" },
+  { label: "HmacSHA256", kind: "method", detail: "(msg, secret) => WordArray", documentation: "CryptoJS HMAC-SHA256。" },
+  { label: "HmacSHA384", kind: "method", detail: "(msg, secret) => WordArray", documentation: "CryptoJS HMAC-SHA384。" },
+  { label: "HmacSHA512", kind: "method", detail: "(msg, secret) => WordArray", documentation: "CryptoJS HMAC-SHA512。" },
+  { label: "PBKDF2", kind: "method", detail: "(password, salt, { keySize?, iterations?, hasher? }) => WordArray", documentation: "CryptoJS PBKDF2 密钥派生。" },
+  { label: "AES", kind: "module", detail: "{ encrypt, decrypt }", documentation: "CryptoJS AES-CBC / ECB 加密解密。" },
+  { label: "enc", kind: "module", detail: "{ Hex, Base64, Base64url, Utf8, Latin1 }", documentation: "WordArray 编码转换器。" },
+  { label: "mode", kind: "module", detail: "{ CBC, ECB }", documentation: "AES 加密模式枚举。" },
+  { label: "pad", kind: "module", detail: "{ Pkcs7 }", documentation: "AES 填充模式枚举。" },
 ];
 
 const CTX_MEMBERS: ApiMemberDoc[] = [
@@ -211,8 +310,9 @@ const CTX_MEMBERS: ApiMemberDoc[] = [
   { label: "response", kind: "property", detail: "ScriptResponse | null", documentation: "响应对象（后置断言与抓包 onResponse 阶段可用）。" },
   { label: "env", kind: "property", detail: "VarStore", documentation: "当前环境变量读写（set 会安全写入运行时变量）。" },
   { label: "globals", kind: "property", detail: "VarStore", documentation: "全局变量读写。" },
-  { label: "crypto", kind: "module", detail: "CryptoApi", documentation: "完整哈希 / HMAC / AES-CBC/GCM / RSA / JWT / 编码能力。" },
+  { label: "crypto", kind: "module", detail: "CryptoApi", documentation: "完整哈希 / HMAC / PBKDF2 / Gzip / AES-CBC/ECB/GCM / RSA / JWT / 编码能力。" },
   { label: "mock", kind: "module", detail: "MockApi", documentation: "动态测试数据生成（uuid / cnPhone / email / randomInt 等）。" },
+  { label: "utils", kind: "module", detail: "UtilsApi", documentation: "接口签名排序拼串、表单编解码与 JSONPath 提取工具。" },
   { label: "fetch", kind: "function", detail: "(urlOrInit, init?) => Promise<Response>", documentation: "异步发起 HTTP/HTTPS 子请求（走当前抓包代理链与 TLS 配置）。" },
   { label: "sleep", kind: "function", detail: "(ms: number) => Promise<void>", documentation: "异步暂停指定毫秒数。" },
   { label: "respond", kind: "function", detail: "({ status, headers, body | json }) => void", documentation: "仅抓包请求阶段可用：短路本地直接返回 Mock 响应。" },
@@ -223,8 +323,9 @@ const CTX_MEMBERS: ApiMemberDoc[] = [
 
 const PM_MEMBERS: ApiMemberDoc[] = [
   { label: "environment", kind: "property", detail: "VarStore", documentation: "当前环境变量读写（等价 ctx.env）。" },
+  { label: "collectionVariables", kind: "property", detail: "VarStore", documentation: "兼容 Postman 集合变量读写。" },
   { label: "globals", kind: "property", detail: "VarStore", documentation: "全局变量读写（等价 ctx.globals）。" },
-  { label: "variables", kind: "property", detail: "{ get(k) }", documentation: "按 环境 -> 全局 优先级只读取值。" },
+  { label: "variables", kind: "property", detail: "VarStore + { replaceIn }", documentation: "支持 get / set / unset / has / toObject / replaceIn。" },
   { label: "request", kind: "property", detail: "ScriptRequest", documentation: "等价 ctx.request。" },
   { label: "response", kind: "property", detail: "ScriptResponse | null", documentation: "等价 ctx.response。" },
   { label: "sendRequest", kind: "function", detail: "(reqOrUrl, cb?: (err, res) => void) => Promise<Response>", documentation: "兼容 Postman 回调与 async/await 的子请求发送。" },
@@ -349,21 +450,57 @@ export function buildEditorCompletions(ctxInput: BuildCompletionContext): Editor
     else if (rootExpr === "pm") list = PM_MEMBERS;
     else if (rootExpr === "ctx.crypto") list = CRYPTO_MEMBERS;
     else if (rootExpr === "ctx.mock") list = MOCK_MEMBERS;
-    else if (rootExpr === "ctx.env" || rootExpr === "ctx.globals" || rootExpr === "pm.environment" || rootExpr === "pm.globals") {
+    else if (rootExpr === "ctx.utils") list = UTILS_MEMBERS;
+    else if (rootExpr === "CryptoJS") list = CRYPTOJS_MEMBERS;
+    else if (
+      rootExpr === "ctx.env" ||
+      rootExpr === "ctx.globals" ||
+      rootExpr === "pm.environment" ||
+      rootExpr === "pm.collectionVariables" ||
+      rootExpr === "pm.globals" ||
+      rootExpr === "pm.variables"
+    ) {
       list = STORE_MEMBERS;
-    } else if (rootExpr === "pm.variables") {
-      list = [STORE_MEMBERS[0]!];
     } else if (rootExpr === "ctx.request" || rootExpr === "pm.request") {
       list = REQUEST_MEMBERS;
     } else if (rootExpr === "ctx.response" || rootExpr === "pm.response") {
       list = RESPONSE_MEMBERS;
+    } else if (rootExpr === "pm.response.to" || rootExpr === "ctx.response.to") {
+      list = [
+        { label: "have", kind: "property", detail: "{ status, header, jsonBody, body }", documentation: "响应状态码 / 响应头 / JSONPath 断言。" },
+        { label: "be", kind: "property", detail: "{ ok, success, error, clientError, serverError, json }", documentation: "响应状态分类与 JSON 类型断言。" },
+        { label: "not", kind: "property", detail: "ResponseAssertion", documentation: "对后续响应断言取反。" },
+      ];
+    } else if (rootExpr.endsWith("response.to.have") || rootExpr.endsWith("response.to.not.have")) {
+      list = [
+        { label: "status", kind: "method", detail: "(code: number | string) => void", documentation: "断言 HTTP 状态码。" },
+        { label: "header", kind: "method", detail: "(name: string, val?: string | RegExp) => void", documentation: "断言包含指定响应头。" },
+        { label: "jsonBody", kind: "method", detail: "(pathOrObj?, val?) => void", documentation: "断言响应 JSON 结构或字段值。" },
+        { label: "body", kind: "method", detail: "(textOrRe?) => void", documentation: "断言响应体包含文本或正则匹配。" },
+      ];
+    } else if (rootExpr.endsWith("response.to.be") || rootExpr.endsWith("response.to.not.be")) {
+      list = [
+        { label: "ok", kind: "property", detail: "boolean assertion", documentation: "断言响应为 2xx 成功状态。" },
+        { label: "success", kind: "property", detail: "boolean assertion", documentation: "断言响应为 2xx 成功状态。" },
+        { label: "json", kind: "property", detail: "boolean assertion", documentation: "断言响应体为合法 JSON。" },
+        { label: "clientError", kind: "property", detail: "boolean assertion", documentation: "断言响应为 4xx 状态。" },
+        { label: "serverError", kind: "property", detail: "boolean assertion", documentation: "断言响应为 5xx 状态。" },
+        { label: "error", kind: "property", detail: "boolean assertion", documentation: "断言响应为 >=400 错误状态。" },
+      ];
     } else if (rootExpr.endsWith(".headers")) {
       list = rootExpr.includes("request") || scriptScope === "capture" ? HEADER_MEMBERS_MUTABLE : HEADER_MEMBERS_RO;
     } else if (rootExpr.endsWith(".query")) {
       list = QUERY_MEMBERS;
     } else if (rootExpr.endsWith(".cookies")) {
       list = STORE_MEMBERS.slice(0, 4);
-    } else if (rootExpr.startsWith("ctx.expect(") || rootExpr.startsWith("pm.expect(") || rootExpr.endsWith(".not")) {
+    } else if (
+      rootExpr.startsWith("ctx.expect(") ||
+      rootExpr.startsWith("pm.expect(") ||
+      rootExpr.endsWith(".not") ||
+      rootExpr.endsWith(".to") ||
+      rootExpr.endsWith(".be") ||
+      rootExpr.endsWith(".have")
+    ) {
       list = EXPECT_MEMBERS;
     } else if (rootExpr === "console") {
       list = [
@@ -383,8 +520,15 @@ export function buildEditorCompletions(ctxInput: BuildCompletionContext): Editor
   const topItems: EditorCompletionItem[] = [
     { label: "ctx", kind: "variable", detail: "MioWire Script Context", documentation: "MioWire 统一脚本上下文对象" },
     { label: "pm", kind: "variable", detail: "Postman Compatibility Object", documentation: "Postman 兼容对象（pm.environment / pm.sendRequest / pm.test）" },
-    { label: "ctx.crypto", kind: "module", detail: "AES / RSA / JWT / HMAC / Hash", documentation: "内置硬件加速加密与摘要模块" },
+    { label: "ctx.crypto", kind: "module", detail: "AES / RSA / JWT / HMAC / PBKDF2 / Gzip", documentation: "内置硬件加速加密、摘要与压缩模块" },
     { label: "ctx.mock", kind: "module", detail: "Dynamic Mock Generators", documentation: "动态生成 UUID、手机号、随机整数、姓名、邮箱" },
+    { label: "ctx.utils", kind: "module", detail: "Sign / Query / JSONPath Helpers", documentation: "签名拼串、表单编解码与 JSONPath 提取工具" },
+    { label: "CryptoJS", kind: "module", detail: "Postman CryptoJS Compat", documentation: "无缝兼容 Postman CryptoJS（AES / HmacSHA256 / MD5 / PBKDF2 / enc）" },
+    { label: "URL", kind: "function", detail: "new URL(input, base?)", documentation: "WHATWG 标准 URL 解析与实时双向同步 searchParams" },
+    { label: "URLSearchParams", kind: "function", detail: "new URLSearchParams(init?)", documentation: "标准 URL Query 参数集合（get/getAll/set/append/sort/toString）" },
+    { label: "TextEncoder", kind: "function", detail: "new TextEncoder()", documentation: "UTF-8 字符串转 Uint8Array 编码器" },
+    { label: "TextDecoder", kind: "function", detail: "new TextDecoder()", documentation: "Uint8Array 转 UTF-8 字符串解码器" },
+    { label: "fetch", kind: "function", detail: "async (urlOrInit, init?) => Promise<Response>", documentation: "全局异步 HTTP/HTTPS 子请求（等价 ctx.fetch）" },
     { label: "ctx.fetch", kind: "function", detail: "async HTTP Sub-Request", documentation: "在前置/后置/抓包脚本中异步发起 HTTP/HTTPS 子请求", insertText: 'const res = await ctx.fetch("https://httpbin.org/get");\nconst data = res.json();' },
     { label: "ctx.sleep", kind: "function", detail: "(ms: number) => Promise<void>", documentation: "异步等待指定毫秒", insertText: "await ctx.sleep(100);" },
     { label: "ctx.test", kind: "snippet", detail: "响应断言模板", documentation: "编写断言检查状态码或返回字段", insertText: 'ctx.test("状态码为 200", () => {\n  ctx.expect(ctx.response.status).toBe(200);\n});' },
@@ -444,7 +588,7 @@ export function computeTemplateDecorations(
   envMap: Record<string, string>,
   globalsMap: Record<string, string>,
 ): EditorDecoration[] {
-  if (!text.includes("{{")) return [];
+  if (text.length > LARGE_EDITOR_DIAGNOSTIC_LIMIT_BYTES || !text.includes("{{")) return [];
   const starts = computeLineStarts(text);
   const out: EditorDecoration[] = [];
   const re = /\{\{([^}\r\n]+)\}\}/g;
@@ -481,7 +625,7 @@ export function computeTemplateVarDiagnostics(
   envMap: Record<string, string>,
   globalsMap: Record<string, string>,
 ): EditorDiagnostic[] {
-  if (!text.includes("{{")) return [];
+  if (text.length > LARGE_EDITOR_DIAGNOSTIC_LIMIT_BYTES || !text.includes("{{")) return [];
   const starts = computeLineStarts(text);
   const out: EditorDiagnostic[] = [];
   const re = /\{\{([^}\r\n]+)\}\}/g;
@@ -511,91 +655,109 @@ export function computeTemplateVarDiagnostics(
  * and substitutes unquoted `{{var}}` expressions with fixed-length valid JSON number tokens (`0`..),
  * so `JSON.parse` errors map to exact 0-based line/column positions in the original editor text.
  */
-function sanitizeJsonPreserveOffsets(raw: string): string {
-  const chars = raw.split("");
-  const n = chars.length;
+function blankPreservingNewlines(raw: string, start: number, end: number): string {
+  let out = "";
+  let chunkStart = start;
+  for (let i = start; i < end; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code === 10 || code === 13) {
+      if (i > chunkStart) out += " ".repeat(i - chunkStart);
+      out += raw[i]!;
+      chunkStart = i + 1;
+    }
+  }
+  if (end > chunkStart) out += " ".repeat(end - chunkStart);
+  return out;
+}
+
+export function sanitizeJsonPreserveOffsets(raw: string): string {
+  const n = raw.length;
+  if (n === 0) return raw;
+  const edits: Array<{ start: number; end: number; text: string }> = [];
   let inString = false;
   let escaped = false;
+  let pendingComma = -1;
 
   for (let i = 0; i < n; i += 1) {
-    const ch = chars[i]!;
-    const next = chars[i + 1] ?? "";
+    const code = raw.charCodeAt(i);
+    const next = i + 1 < n ? raw.charCodeAt(i + 1) : 0;
+
     if (inString) {
       if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
+      else if (code === 92 /* \ */) escaped = true;
+      else if (code === 34 /* " */) inString = false;
       continue;
     }
-    if (ch === '"') {
+
+    if (code === 34 /* " */) {
       inString = true;
+      pendingComma = -1;
       continue;
     }
-    if (ch === "/" && next === "/") {
-      chars[i] = " ";
-      chars[i + 1] = " ";
+
+    if (code === 47 /* / */ && next === 47 /* / */) {
+      const start = i;
       i += 2;
-      while (i < n && chars[i] !== "\n") {
-        if (chars[i] !== "\r") chars[i] = " ";
-        i += 1;
-      }
+      while (i < n && raw.charCodeAt(i) !== 10 /* \n */) i += 1;
+      edits.push({ start, end: i, text: blankPreservingNewlines(raw, start, i) });
       continue;
     }
-    if (ch === "/" && next === "*") {
-      chars[i] = " ";
-      chars[i + 1] = " ";
+
+    if (code === 47 /* / */ && next === 42 /* * */) {
+      const start = i;
       i += 2;
       while (i < n) {
-        if (chars[i] === "*" && chars[i + 1] === "/") {
-          chars[i] = " ";
-          chars[i + 1] = " ";
-          i += 1;
+        if (raw.charCodeAt(i) === 42 /* * */ && i + 1 < n && raw.charCodeAt(i + 1) === 47 /* / */) {
+          i += 2;
           break;
         }
-        if (chars[i] !== "\n" && chars[i] !== "\r") chars[i] = " ";
         i += 1;
       }
+      edits.push({ start, end: i, text: blankPreservingNewlines(raw, start, i) });
+      i -= 1;
       continue;
     }
-    if (ch === "{" && next === "{") {
+
+    if (code === 123 /* { */ && next === 123 /* { */) {
       const close = raw.indexOf("}}", i + 2);
       if (close >= 0) {
-        // Replace `{{...}}` with ` 1 ` (or `"0"`? wait: `'1' + ' '.repeat(...)` outside strings parses as valid JSON value `1`!)
-        chars[i] = "1";
-        for (let k = i + 1; k <= close + 1; k += 1) {
-          chars[k] = " ";
-        }
-        i = close + 1;
+        pendingComma = -1;
+        const end = close + 2;
+        edits.push({ start: i, end, text: `1${blankPreservingNewlines(raw, i + 1, end)}` });
+        i = end - 1;
+        continue;
       }
     }
-  }
 
-  // Strip trailing commas outside strings preserving character positions
-  inString = false;
-  escaped = false;
-  for (let i = 0; i < n; i += 1) {
-    const ch = chars[i]!;
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
+    if (code === 44 /* , */) {
+      pendingComma = i;
       continue;
     }
-    if (ch === '"') {
-      inString = true;
+
+    if (code === 32 || code === 9 || code === 10 || code === 13) {
       continue;
     }
-    if (ch === ",") {
-      let j = i + 1;
-      while (j < n && (chars[j] === " " || chars[j] === "\t" || chars[j] === "\n" || chars[j] === "\r")) {
-        j += 1;
-      }
-      if (chars[j] === "}" || chars[j] === "]") {
-        chars[i] = " ";
-      }
+
+    if ((code === 125 /* } */ || code === 93 /* ] */) && pendingComma >= 0) {
+      edits.push({ start: pendingComma, end: pendingComma + 1, text: " " });
+      pendingComma = -1;
+      continue;
     }
+
+    pendingComma = -1;
   }
 
-  return chars.join("");
+  if (edits.length === 0) return raw;
+  edits.sort((a, b) => a.start - b.start);
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const edit of edits) {
+    if (edit.start > cursor) parts.push(raw.slice(cursor, edit.start));
+    parts.push(edit.text);
+    cursor = edit.end;
+  }
+  if (cursor < n) parts.push(raw.slice(cursor));
+  return parts.join("");
 }
 
 function findFirstJsonError(sanitized: string): { offset: number; message: string } | null {
@@ -743,9 +905,19 @@ export function computeJsonTemplateDiagnostics(
   envMap: Record<string, string>,
   globalsMap: Record<string, string>,
 ): EditorDiagnostic[] {
-  const out: EditorDiagnostic[] = [...computeTemplateVarDiagnostics(raw, envMap, globalsMap)];
-  if (!raw.trim()) return out;
+  if (raw.length > LARGE_EDITOR_DIAGNOSTIC_LIMIT_BYTES || !raw.trim()) return [];
+  const hasTemplates = raw.includes("{{");
+  const hasComments = raw.includes("//") || raw.includes("/*");
+  if (!hasTemplates && !hasComments) {
+    try {
+      JSON.parse(raw);
+      return [];
+    } catch {
+      // Fall through to exact offset diagnostic
+    }
+  }
 
+  const out: EditorDiagnostic[] = hasTemplates ? [...computeTemplateVarDiagnostics(raw, envMap, globalsMap)] : [];
   const sanitized = sanitizeJsonPreserveOffsets(raw);
   const err = findFirstJsonError(sanitized);
   if (err) {
@@ -767,7 +939,7 @@ export function computeJsonTemplateDiagnostics(
 }
 
 export function computeJsSyntaxDiagnostics(script: string): EditorDiagnostic[] {
-  if (!script.trim()) return [];
+  if (script.length > LARGE_EDITOR_DIAGNOSTIC_LIMIT_BYTES || !script.trim()) return [];
   try {
     const diag = ApiRunner.validateScript(script);
     if (!diag) return [];
@@ -833,7 +1005,20 @@ const API_HOVER_DOCS: Record<string, { sig: string; desc: string }> = {
   jwtVerify: { sig: "ctx.crypto.jwtVerify(token, secretOrPem)", desc: "校验 JWT 签名并检查 exp 过期时间。" },
   jwtDecode: { sig: "ctx.crypto.jwtDecode(token)", desc: "解码 JWT 的 header 与 payload。" },
   setJson: { sig: ".setJson(obj: unknown) => void", desc: "序列化 JSON 对象写入报文体，并自动补全 Content-Type: application/json。" },
-  expect: { sig: "ctx.expect(actual)", desc: "测试断言链：.toBe / .toEqual / .toContain / .toHaveProperty / .toMatch / .not。" },
+  expect: { sig: "ctx.expect(actual) / pm.expect(actual)", desc: "同时支持 Jest (.toBe / .toEqual) 与 Chai 链式断言 (.to.equal / .to.be.a / .to.have.property / .to.not)。" },
+  sha384: { sig: "ctx.crypto.sha384(text) => hex", desc: "计算 SHA-384 摘要（96 位小写十六进制字符串）。" },
+  pbkdf2: { sig: "ctx.crypto.pbkdf2(password, salt, { iterations, keyLen, digest })", desc: "使用 PBKDF2-HMAC-SHA256/384/512 派生密钥。" },
+  gzipCompress: { sig: "ctx.crypto.gzipCompress(text, opts?)", desc: "将字符串或二进制做 Gzip 压缩，默认返回 Base64。" },
+  gzipDecompress: { sig: "ctx.crypto.gzipDecompress(b64, opts?)", desc: "将 Gzip 压缩数据解压还原（4MB 安全上限）。" },
+  CryptoJS: { sig: "CryptoJS.{AES, MD5, SHA256, HmacSHA256, PBKDF2, enc, mode, pad}", desc: "兼容 Postman 标准 CryptoJS API，底层直接由 Rust 原生加密加速执行。" },
+  URL: { sig: "new URL(input, base?)", desc: "Web 标准 URL 对象，支持 origin/pathname/searchParams 读写联动。" },
+  URLSearchParams: { sig: "new URLSearchParams(init?)", desc: "Web 标准 Query 键值管理（支持多值 getAll / sort / 迭代器）。" },
+  TextEncoder: { sig: "new TextEncoder().encode(str)", desc: "将 UTF-16 字符串无损编码为 UTF-8 Uint8Array。" },
+  TextDecoder: { sig: "new TextDecoder().decode(bytes)", desc: "将 Uint8Array / ArrayBuffer 解码为 UTF-8 字符串。" },
+  buildQuery: { sig: "ctx.utils.buildQuery(obj, { sort?, skipEmpty?, encode?, excludeKeys? })", desc: "按字典序、去空值等规则拼接请求或签名查询串。" },
+  canonicalSignString: { sig: "ctx.utils.canonicalSignString(params, opts?)", desc: "生成常用于开放平台鉴权的规范签名源串。" },
+  jsonPath: { sig: "ctx.utils.jsonPath(objOrJson, '$.data..id')", desc: "按 JSONPath 语法提取嵌套数组与字段全部匹配结果。" },
+  formEncode: { sig: "ctx.utils.formEncode(obj) => string", desc: "将普通对象编码为 application/x-www-form-urlencoded 文本。" },
 };
 
 export function resolveEditorHoverCard(params: {

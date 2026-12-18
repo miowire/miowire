@@ -23,6 +23,7 @@ import {
   captureScriptDialogOpen,
   captureStatus,
   deleteCaptureScriptRule,
+  flushCaptureConfigSyncNow,
   detectLocalUpstreamsAction,
   detectedUpstreams,
   harImportDialogOpen,
@@ -524,7 +525,10 @@ export function CaptureScriptsDialog() {
   return (
     <UiDialog
       open={captureScriptDialogOpen()}
-      onOpenChange={(o) => captureScriptDialogOpen.set(o)}
+      onOpenChange={(o) => {
+        if (!o) flushCaptureConfigSyncNow();
+        captureScriptDialogOpen.set(o);
+      }}
       title="抓包流量重写与本地 Mock 脚本"
       widthClass="w-[820px] max-w-[96%]"
     >

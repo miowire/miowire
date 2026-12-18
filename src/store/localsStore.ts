@@ -31,12 +31,22 @@ export interface LocalsSnapshot {
   lastAppMode: AppMode;
   lastShapingTab: ShapingTabId;
   sidebarCollapsed: boolean;
+  sidebarWidth: number;
+  apiSidebarWidth: number;
   windowBackdrop: WindowBackdrop;
   minimizeToTray: boolean;
   updateMirror: UpdateMirrorId;
   aiRedactCaptureSecrets: boolean;
   captureUi: CaptureUiLocals;
   apiUi: ApiUiLocals;
+}
+
+export function clampSidebarWidth(n: number): number {
+  return Math.max(180, Math.min(360, Math.round(n)));
+}
+
+export function clampApiSidebarWidth(n: number): number {
+  return Math.max(210, Math.min(480, Math.round(n)));
 }
 
 export const LOCALS_STORAGE_KEY = "miowire.locals.v1";
@@ -70,6 +80,8 @@ export const DEFAULT_LOCALS: LocalsSnapshot = {
   lastAppMode: "shaping",
   lastShapingTab: "overview",
   sidebarCollapsed: false,
+  sidebarWidth: 210,
+  apiSidebarWidth: 256,
   windowBackdrop: "mica",
   minimizeToTray: true,
   updateMirror: "ghproxy",
@@ -172,6 +184,12 @@ export function sanitizeLocals(
   }
   if (typeof obj.sidebarCollapsed === "boolean") {
     out.sidebarCollapsed = obj.sidebarCollapsed;
+  }
+  if (typeof obj.sidebarWidth === "number" && Number.isFinite(obj.sidebarWidth)) {
+    out.sidebarWidth = clampSidebarWidth(obj.sidebarWidth);
+  }
+  if (typeof obj.apiSidebarWidth === "number" && Number.isFinite(obj.apiSidebarWidth)) {
+    out.apiSidebarWidth = clampApiSidebarWidth(obj.apiSidebarWidth);
   }
   if (isWindowBackdrop(obj.windowBackdrop)) {
     out.windowBackdrop = obj.windowBackdrop;
@@ -298,6 +316,10 @@ export function updateLocals(
     ...(patch.lastAppMode !== undefined ? { lastAppMode: patch.lastAppMode } : {}),
     ...(patch.lastShapingTab !== undefined ? { lastShapingTab: patch.lastShapingTab } : {}),
     ...(patch.sidebarCollapsed !== undefined ? { sidebarCollapsed: patch.sidebarCollapsed } : {}),
+    ...(patch.sidebarWidth !== undefined ? { sidebarWidth: clampSidebarWidth(patch.sidebarWidth) } : {}),
+    ...(patch.apiSidebarWidth !== undefined
+      ? { apiSidebarWidth: clampApiSidebarWidth(patch.apiSidebarWidth) }
+      : {}),
     ...(patch.windowBackdrop !== undefined ? { windowBackdrop: patch.windowBackdrop } : {}),
     ...(patch.minimizeToTray !== undefined ? { minimizeToTray: patch.minimizeToTray } : {}),
     ...(patch.updateMirror !== undefined ? { updateMirror: patch.updateMirror } : {}),
@@ -370,6 +392,12 @@ export async function hydrateLocals(): Promise<{
             : {}),
           ...(!mutatedKeys.has("sidebarCollapsed") && parsedPartial.sidebarCollapsed !== undefined
             ? { sidebarCollapsed: parsedPartial.sidebarCollapsed }
+            : {}),
+          ...(!mutatedKeys.has("sidebarWidth") && parsedPartial.sidebarWidth !== undefined
+            ? { sidebarWidth: parsedPartial.sidebarWidth }
+            : {}),
+          ...(!mutatedKeys.has("apiSidebarWidth") && parsedPartial.apiSidebarWidth !== undefined
+            ? { apiSidebarWidth: parsedPartial.apiSidebarWidth }
             : {}),
           ...(!mutatedKeys.has("windowBackdrop") && parsedPartial.windowBackdrop !== undefined
             ? { windowBackdrop: parsedPartial.windowBackdrop }

@@ -1,4 +1,4 @@
-import { Text, View, effect, signal } from "nsh";
+import { Text, View, computed, untracked } from "nsh";
 import {
   AppleDrawer,
   Icon,
@@ -54,13 +54,9 @@ export function RuleTraceDrawer() {
 
   // Snapshot metadata & match trace only when inspectedConnectionId changes so 1Hz throughput ticks
   // never re-evaluate or remount the step cards inside the drawer.
-  const inspectedConnMeta = signal<LiveConnection | null>(null);
-  let lastId: string | null = null;
-  effect(() => {
+  const inspectedConnMeta = computed<LiveConnection | null>(() => {
     const id = inspectedConnectionId();
-    if (id === lastId) return;
-    lastId = id;
-    inspectedConnMeta.set(id ? connections().find((c) => c.id === id) ?? null : null);
+    return id ? untracked(() => connections().find((c) => c.id === id) ?? null) : null;
   });
 
   const liveConn = () => {

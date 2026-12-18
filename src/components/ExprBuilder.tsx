@@ -1,4 +1,4 @@
-import { Scroll, Text, View, effect, signal } from "nsh";
+import { Scroll, Text, View, computed, signal } from "nsh";
 import {
   AppleSegmented,
   CircularIconButton,
@@ -207,31 +207,19 @@ export function ExprBuilder(props: {
   const procSearch = signal("");
 
   // Deduplicate structural switches so typing never remounts inputs or drops focus
-  const activeMode = signal<"visual" | "expression">(props.mode);
-  effect(() => {
-    const m = props.mode;
-    if (m !== activeMode()) {
-      activeMode.set(m);
-    }
-  });
+  const activeMode = computed<"visual" | "expression">(() => props.mode);
 
-  const visualStructure = signal<VisualStructure>(computeVisualStructure(props.visualDraft));
-  let lastStructKey = visualStructureKey(visualStructure());
-  effect(() => {
-    const next = computeVisualStructure(props.visualDraft);
-    const nextKey = visualStructureKey(next);
-    if (nextKey !== lastStructKey) {
-      lastStructKey = nextKey;
-      visualStructure.set(next);
-    }
-  });
+  const visualStructure = computed<VisualStructure>(
+    () => computeVisualStructure(props.visualDraft),
+    { equals: (a, b) => visualStructureKey(a) === visualStructureKey(b) },
+  );
 
   const generatedPreview = () => buildExpressionFromVisual(props.visualDraft);
   const activeExpr = () =>
     (props.mode === "visual" ? generatedPreview() : props.expression).trim();
-  const validation = () => validateExpression(activeExpr());
+  const validation = computed(() => validateExpression(activeExpr()));
 
-  const liveMatches = (): { hit: number; total: number; samples: LiveConnection[] } => {
+  const liveMatches = computed((): { hit: number; total: number; samples: LiveConnection[] } => {
     const conns = connections();
     if (conns.length === 0 || !validation().valid) {
       return { hit: 0, total: conns.length, samples: [] };
@@ -242,7 +230,7 @@ export function ExprBuilder(props: {
       if (results[i]) matched.push(conns[i]!);
     }
     return { hit: matched.length, total: conns.length, samples: matched.slice(0, 6) };
-  };
+  });
 
   const totalRowCount = () =>
     props.visualDraft.conditions.length +
@@ -411,36 +399,27 @@ export function ExprBuilder(props: {
     const initialRow = findRow(rowProps.groupId, rowProps.rowId);
     const initialKind = initialRow ? getVisualFieldDef(initialRow.field).valueKind : "port";
 
-    const stableKind = signal(initialKind);
-    effect(() => {
+    const stableKind = computed(() => {
       const cur = row();
-      if (!cur) return;
-      const k = getVisualFieldDef(cur.field).valueKind;
-      if (k !== stableKind()) stableKind.set(k);
+      return cur ? getVisualFieldDef(cur.field).valueKind : initialKind;
     });
 
-    const showIpQuickPills = signal(
-      initialKind === "ip" && (initialRow?.op === "in" || initialRow?.op === "not_in"),
-    );
-    effect(() => {
+    const showIpQuickPills = computed(() => {
       const cur = row();
-      const next =
+      return (
         Boolean(cur) &&
         stableKind() === "ip" &&
-        (cur!.op === "in" || cur!.op === "not_in");
-      if (next !== showIpQuickPills()) showIpQuickPills.set(next);
+        (cur!.op === "in" || cur!.op === "not_in")
+      );
     });
 
-    const showPortQuickPill = signal(
-      initialKind === "port" && (initialRow?.op === "in" || initialRow?.op === "not_in"),
-    );
-    effect(() => {
+    const showPortQuickPill = computed(() => {
       const cur = row();
-      const next =
+      return (
         Boolean(cur) &&
         stableKind() === "port" &&
-        (cur!.op === "in" || cur!.op === "not_in");
-      if (next !== showPortQuickPill()) showPortQuickPill.set(next);
+        (cur!.op === "in" || cur!.op === "not_in")
+      );
     });
 
     const def = () => getVisualFieldDef(row()?.field ?? "dst.port");

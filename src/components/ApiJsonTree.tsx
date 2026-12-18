@@ -1,5 +1,5 @@
-import { Clipboard, Scroll, Text, View, signal } from "nsh";
-import { stringifyJsonScalar } from "../store/apiJsonTools";
+import { Clipboard, Scroll, Text, View, computed, signal } from "nsh";
+import { buildJsonTreeRows, stringifyJsonScalar, type JsonTreeRow } from "../store/apiJsonTools";
 import {
   addQuickAssertionFromTree,
   addQuickExtractionFromTree,
@@ -7,107 +7,7 @@ import {
 import { pushToast } from "../store/miowireStore";
 import { Icon, TABULAR_NUMS_STYLE, UiContextMenu, UiMenuItem, UiMenuSeparator, isDark } from "../ui";
 
-interface JsonTreeRow {
-  path: string;
-  keyLabel: string;
-  depth: number;
-  kind: "object" | "array" | "string" | "number" | "boolean" | "null";
-  summary: string;
-  scalarStr: string;
-  expandable: boolean;
-}
-
-function buildJsonTreeRows(
-  root: unknown,
-  collapsedPaths: Set<string>,
-  filterQuery: string,
-  maxRows = 1200,
-): { rows: JsonTreeRow[]; totalTruncated: boolean } {
-  const rows: JsonTreeRow[] = [];
-  const kw = filterQuery.trim().toLowerCase();
-  let truncated = false;
-
-  const visit = (val: unknown, path: string, keyLabel: string, depth: number) => {
-    if (rows.length >= maxRows) {
-      truncated = true;
-      return;
-    }
-    const isArr = Array.isArray(val);
-    const isObj = val !== null && typeof val === "object" && !isArr;
-    const expandable = isArr || isObj;
-    let kind: JsonTreeRow["kind"] = "null";
-    let summary = "";
-    let scalarStr = "";
-
-    if (isArr) {
-      kind = "array";
-      summary = `[ ${val.length} items ]`;
-      scalarStr = JSON.stringify(val);
-    } else if (isObj) {
-      const keys = Object.keys(val as Record<string, unknown>);
-      kind = "object";
-      summary = `{ ${keys.length} fields }`;
-      scalarStr = JSON.stringify(val);
-    } else if (typeof val === "string") {
-      kind = "string";
-      scalarStr = val;
-      summary = JSON.stringify(val);
-    } else if (typeof val === "number") {
-      kind = "number";
-      scalarStr = String(val);
-      summary = scalarStr;
-    } else if (typeof val === "boolean") {
-      kind = "boolean";
-      scalarStr = String(val);
-      summary = scalarStr;
-    } else {
-      kind = "null";
-      scalarStr = "null";
-      summary = "null";
-    }
-
-    const matchesFilter =
-      !kw ||
-      path.toLowerCase().includes(kw) ||
-      keyLabel.toLowerCase().includes(kw) ||
-      summary.toLowerCase().includes(kw);
-
-    if (matchesFilter || expandable) {
-      if (!kw || matchesFilter) {
-        rows.push({
-          path,
-          keyLabel,
-          depth,
-          kind,
-          summary,
-          scalarStr: stringifyJsonScalar(val),
-          expandable,
-        });
-      }
-    }
-
-    if (expandable && (!collapsedPaths.has(path) || Boolean(kw))) {
-      if (isArr) {
-        for (let i = 0; i < val.length; i += 1) {
-          visit(val[i], `${path}[${i}]`, `[${i}]`, depth + 1);
-          if (rows.length >= maxRows) break;
-        }
-      } else if (isObj) {
-        const rec = val as Record<string, unknown>;
-        for (const k of Object.keys(rec)) {
-          const childPath = /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)
-            ? `${path}.${k}`
-            : `${path}[${JSON.stringify(k)}]`;
-          visit(rec[k], childPath, k, depth + 1);
-          if (rows.length >= maxRows) break;
-        }
-      }
-    }
-  };
-
-  visit(root, "$", "$", 0);
-  return { rows, totalTruncated: truncated };
-}
+export { buildJsonTreeRows, type JsonTreeRow };
 
 function scalarColor(kind: JsonTreeRow["kind"], dark: boolean): string {
   switch (kind) {
@@ -131,13 +31,13 @@ export function ApiJsonTree(props: {
   const dark = () => isDark();
   const collapsed = signal<Set<string>>(new Set());
 
-  const parsed = (): { ok: true; data: unknown } | { ok: false } => {
+  const parsed = computed((): { ok: true; data: unknown } | { ok: false } => {
     try {
       return { ok: true, data: JSON.parse(props.rawJson) };
     } catch {
       return { ok: false };
     }
-  };
+  });
 
   const toggleNode = (path: string) => {
     const next = new Set(collapsed());
@@ -146,8 +46,13 @@ export function ApiJsonTree(props: {
     collapsed.set(next);
   };
 
-  const p = parsed();
-  if (!p.ok) {
+  const built = computed(() => {
+    const p = parsed();
+    if (!p.ok) return { rows: [] as JsonTreeRow[], totalTruncated: false };
+    return buildJsonTreeRows(p.data, collapsed(), props.filterText ?? "");
+  });
+
+  if (!parsed().ok) {
     return (
       <View class="flex-1 items-center justify-center p-6">
         <Text class="text-[12px] text-[#8E8E93]">
@@ -156,8 +61,6 @@ export function ApiJsonTree(props: {
       </View>
     );
   }
-
-  const built = () => buildJsonTreeRows(p.data, collapsed(), props.filterText ?? "");
 
   return (
     <View class="flex-1 min-h-0 flex-col">
@@ -242,7 +145,7 @@ export function ApiJsonTree(props: {
                         role="button"
                         accessible
                         accessibilityLabel={`对 ${row.path} 添加断言`}
-                        onPress={() => addQuickAssertionFromTree(row.path, row.scalarStr, leafKey)}
+                        onPress={() => addQuickAssertionFromTree(row.path, stringifyJsonScalar(row.rawValue), leafKey)}
                         class="px-1.5 py-0.5 rounded-[4px] bg-black/[0.05] hover:bg-black/[0.10] dark:bg-white/[0.08] dark:hover:bg-white/[0.15]"
                       >
                         <Text class="text-[10px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
@@ -253,7 +156,7 @@ export function ApiJsonTree(props: {
                         role="button"
                         accessible
                         accessibilityLabel={`提取 ${row.path} 为变量`}
-                        onPress={() => addQuickExtractionFromTree(row.path, leafKey, row.scalarStr)}
+                        onPress={() => addQuickExtractionFromTree(row.path, leafKey, stringifyJsonScalar(row.rawValue))}
                         class="px-1.5 py-0.5 rounded-[4px] bg-[#007AFF]/12 hover:bg-[#007AFF]/20 dark:bg-[#0A84FF]/20"
                       >
                         <Text class="text-[10px] font-medium text-[#007AFF] dark:text-[#64D2FF]">
@@ -269,8 +172,9 @@ export function ApiJsonTree(props: {
                 label="复制值"
                 icon="copy"
                 onSelect={async () => {
-                  await Clipboard.writeText(row.scalarStr);
-                  pushToast({ title: "已复制字段值", description: row.scalarStr.slice(0, 60), tone: "info" });
+                  const valStr = stringifyJsonScalar(row.rawValue);
+                  await Clipboard.writeText(valStr);
+                  pushToast({ title: "已复制字段值", description: valStr.slice(0, 60), tone: "info" });
                 }}
               />
               <UiMenuItem
@@ -285,12 +189,12 @@ export function ApiJsonTree(props: {
               <UiMenuItem
                 label="添加 JSONPath 断言"
                 icon="check"
-                onSelect={() => addQuickAssertionFromTree(row.path, row.scalarStr, leafKey)}
+                onSelect={() => addQuickAssertionFromTree(row.path, stringifyJsonScalar(row.rawValue), leafKey)}
               />
               <UiMenuItem
                 label="提取到运行时变量"
                 icon="zap"
-                onSelect={() => addQuickExtractionFromTree(row.path, leafKey, row.scalarStr)}
+                onSelect={() => addQuickExtractionFromTree(row.path, leafKey, stringifyJsonScalar(row.rawValue))}
               />
             </UiContextMenu>
           );

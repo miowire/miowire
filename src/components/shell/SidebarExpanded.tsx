@@ -93,7 +93,7 @@ export function SidebarExpanded(props: SidebarSharedProps) {
   const dark = () => isDark();
   const accent = () => useAccentPalette();
   return (
-      <View class={`${appMode() === "api" ? "w-[232px]" : "w-[210px]"} shrink-0 flex-col bg-transparent`}>
+      <View class="flex-1 w-full min-w-0 min-h-0 flex-col bg-transparent">
         <View
           desktop={{ windowDrag: true }}
           style={{
@@ -409,26 +409,6 @@ export function SidebarExpanded(props: SidebarSharedProps) {
             </View>
           ) : (
             <View class="flex-1 flex-col gap-1.5 min-h-0">
-              {activeTab() === "settings" && (
-                <View
-                  role="button"
-                  accessible
-                  accessibilityLabel="返回接口工作台"
-                  onPress={exitSettingsView}
-                  class="h-[30px] px-2.5 rounded-[8px] bg-[#007AFF]/12 hover:bg-[#007AFF]/18 dark:bg-[#0A84FF]/18 dark:hover:bg-[#0A84FF]/26 border border-[#007AFF]/25 flex-row items-center justify-between gap-1.5 shrink-0"
-                >
-                  <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
-                    <Icon name="chevronLeft" size={12} color={accent().icon} />
-                    <Text class="text-[11.5px] font-semibold truncate" style={{ color: accent().icon }}>
-                      返回接口工作台
-                    </Text>
-                  </View>
-                  <Text class="text-[10px] text-[#8E8E93] shrink-0" style={TABULAR_NUMS_STYLE}>
-                    {apiTabs().length} Tab
-                  </Text>
-                </View>
-              )}
-
               {/* Row 1: Environment Switcher + New Request Menu + Import */}
               <View class="flex-row items-center gap-1 shrink-0">
                 <View class="flex-1 min-w-0">
@@ -885,7 +865,7 @@ export function SidebarExpanded(props: SidebarSharedProps) {
                 </View>
               </View>
             </View>
-          ) : appMode() === "api" && activeTab() !== "settings" ? (
+          ) : appMode() === "api" ? (
             <View class={`mt-2 rounded-[12px] p-2.5 ${cardSurfaceClass()} flex-col gap-2 shrink-0`}>
               <View class="flex-row items-center justify-between gap-1.5">
                 <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
@@ -1043,54 +1023,6 @@ export function SidebarExpanded(props: SidebarSharedProps) {
             </View>
           </View>
           )}
-
-          {/* Bottom-Left Persistent Global Settings Row (Option A) */}
-          <View
-            role="tab"
-            accessible
-            accessibilityLabel="设置"
-            onPress={() => {
-              if (activeTab() === "settings") {
-                exitSettingsView();
-              } else {
-                navigateTab("settings");
-              }
-            }}
-            class={`mt-1.5 h-[34px] px-3 rounded-[9px] flex-row items-center justify-between shrink-0 transition-all duration-150 active:scale-[0.985] ${
-              activeTab() === "settings"
-                ? "bg-black/[0.08] dark:bg-white/[0.13] border border-black/[0.03] dark:border-white/[0.05]"
-                : "hover:bg-black/[0.045] dark:hover:bg-white/[0.065]"
-            }`}
-          >
-            <View class="flex-row items-center gap-2.5 min-w-0">
-              <AnimatedNavIcon
-                kind="settings"
-                size={16}
-                color={activeTab() === "settings" ? accent().icon : dark() ? "#AEAEB2" : "#515156"}
-                trigger={() => props.navIconTriggers.get("settings")?.() ?? 0}
-              />
-              <Text
-                class={`text-[13px] truncate ${
-                  activeTab() === "settings"
-                    ? "font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]"
-                    : "font-medium text-[#3A3A3C] dark:text-[#E5E5EA]"
-                }`}
-              >
-                {t("navSettings")}
-              </Text>
-            </View>
-
-            {activeTab() === "settings" ? (
-              <View class="flex-row items-center gap-0.5 px-1.5 py-0.5 rounded-[5px] bg-black/[0.06] dark:bg-white/[0.10] shrink-0">
-                <Icon name="chevronLeft" size={10.5} color={accent().icon} />
-                <Text class="text-[10.5px] font-semibold" style={{ color: accent().icon }}>
-                  返回
-                </Text>
-              </View>
-            ) : (updatePhase() === "available" || updatePhase() === "ready") ? (
-              <View class="w-2 h-2 rounded-full bg-[#007AFF] dark:bg-[#0A84FF] shrink-0" />
-            ) : null}
-          </View>
         </View>
       </View>
   );
