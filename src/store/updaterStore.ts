@@ -182,9 +182,12 @@ export async function downloadAppUpdateAction(): Promise<void> {
   updateProgress.set({ received: 0, total: null, pct: 0 });
 
   try {
+    let knownTotal: number | null = null;
     await downloadUpdate(
       ({ received, total }) => {
-        const knownTotal = typeof total === "number" && total > 0 ? total : null;
+        if (typeof total === "number" && total > 0) {
+          knownTotal = total;
+        }
         const pct = knownTotal ? Math.min(100, Math.round((received / knownTotal) * 100)) : 0;
         updateProgress.set({ received, total: knownTotal, pct });
       },
