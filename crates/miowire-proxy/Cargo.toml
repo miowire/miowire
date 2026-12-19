@@ -12,12 +12,15 @@ brotli-decompressor = "4"
 bytes = "1"
 flate2 = "1"
 http = "1"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto", "client-legacy"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = { version = "0.13", features = ["ring", "pem", "x509-parser"] }
 ring = "0.17"
-rquickjs = { package = "quickjs-jit", version = "=0.14.2", default-features = false, features = ["std"] }
+rquickjs = { package = "quickjs-jit", version = "=0.15.1", default-features = false, features = ["std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 ruzstd = "0.7"

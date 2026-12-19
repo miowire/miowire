@@ -113,6 +113,7 @@ export async function checkAppUpdateAction(opts?: { silent?: boolean }): Promise
 
   updatePhase.set("checking");
   updateError.set(null);
+  updateProgress.set(null);
 
   const candidates = buildManifestCandidates(preferences().updateMirror ?? "ghproxy");
   let lastErr: string | null = null;
@@ -177,19 +178,23 @@ export async function downloadAppUpdateAction(): Promise<void> {
   const controller = new AbortController();
   downloadAbort = controller;
 
-  updatePhase.set("downloading");
   updateError.set(null);
   updateProgress.set({ received: 0, total: null, pct: 0 });
+  updatePhase.set("downloading");
 
   try {
     let knownTotal: number | null = null;
     await downloadUpdate(
       ({ received, total }) => {
-        if (typeof total === "number" && total > 0) {
+        const safeReceived = Number.isFinite(received) && received > 0 ? received : 0;
+        if (typeof total === "number" && Number.isFinite(total) && total > 0) {
           knownTotal = total;
         }
-        const pct = knownTotal ? Math.min(100, Math.round((received / knownTotal) * 100)) : 0;
-        updateProgress.set({ received, total: knownTotal, pct });
+        const pct =
+          knownTotal && knownTotal > 0
+            ? Math.max(0, Math.min(100, Math.round((safeReceived / knownTotal) * 100)))
+            : 0;
+        updateProgress.set({ received: safeReceived, total: knownTotal, pct });
       },
       { signal: controller.signal },
     );
@@ -211,6 +216,7 @@ export async function downloadAppUpdateAction(): Promise<void> {
       pushToast({ title: "已取消更新下载", tone: "info" });
     } else {
       updatePhase.set("error");
+      updateProgress.set(null);
       updateError.set(msg);
       pushToast({
         title: "下载更新失败",

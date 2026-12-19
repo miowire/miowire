@@ -18,6 +18,13 @@ jobs:
   build-windows:
     name: Build Windows x64 (Inno Setup + Portable ZIP)
     runs-on: windows-latest
+    env:
+      CARGO_PROFILE_RUNNER_OPT_LEVEL: "s"
+      CARGO_PROFILE_RUNNER_LTO: "thin"
+      CARGO_PROFILE_RUNNER_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_RUNNER_PANIC: "abort"
+      CARGO_PROFILE_RUNNER_DEBUG: "0"
+      CARGO_PROFILE_RUNNER_STRIP: "symbols"
     defaults:
       run:
         shell: pwsh
@@ -49,18 +56,20 @@ jobs:
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@v2
         with:
+          cache-all-crates: true
           workspaces: |
             crates/miowire-engine
             crates/miowire-daemon
             crates/miowire-proxy
             ext/miowire-native
+            .nsh/pruned-runner -> .nsh/rust/target
 
-      - name: Install NSH v0.9.0
+      - name: Install NSH v0.10.1
         run: |
-          $env:NSH_VERSION = "v0.9.0"
+          $env:NSH_VERSION = "v0.10.1"
           $env:NSH_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "nsh"
           $installer = Join-Path $env:RUNNER_TEMP "install-nsh.ps1"
-          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/longbridge/nsh/releases/download/v0.9.0/install.ps1" -OutFile $installer
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/longbridge/nsh/releases/download/v0.10.1/install.ps1" -OutFile $installer
           & $installer
           $nshBin = Join-Path $env:NSH_INSTALL_DIR "bin"
           Add-Content -Path $env:GITHUB_PATH -Value $nshBin
@@ -79,43 +88,23 @@ jobs:
           nsh check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build elevated WinDivert daemon (release)
+      - name: Ensure Inno Setup 6 is installed
         run: |
-          cargo build --release --manifest-path crates/miowire-daemon/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $built = @("crates\miowire-daemon\target\release\miowire-daemon.exe", "target\release\miowire-daemon.exe") |
-            Where-Object { Test-Path $_ } |
-            Select-Object -First 1
-          if (-not $built) { throw "miowire-daemon.exe release binary not found" }
-          Copy-Item -Force $built "bin\miowire-daemon.exe"
-
-      - name: Package Windows app bundle with NSH
-        run: |
-          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist
-          nsh package --target windows --app-version "${{ steps.meta.outputs.version }}" -o dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $binDir = "dist\MioWire\bin"
-          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-          Copy-Item -Force "bin\WinDivert.dll", "bin\WinDivert64.sys", "bin\miowire-daemon.exe" -Destination $binDir
-          $rootExes = @(Get-ChildItem -File "dist\MioWire\*.exe" | Select-Object -ExpandProperty Name)
-          if ($rootExes.Count -ne 1 -or $rootExes[0] -ne "MioWire.exe") {
-            throw "Expected only MioWire.exe at bundle root, found: $($rootExes -join ', ')"
+          $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+          $iscc = if ($isccCmd) {
+            $isccCmd.Source
+          } else {
+            @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
-          foreach ($req in @("dist\MioWire\MioWire.exe", "dist\MioWire\bin\miowire-daemon.exe", "dist\MioWire\bin\WinDivert.dll", "dist\MioWire\bin\WinDivert64.sys", "dist\MioWire\nsh\icon.ico")) {
-            if (-not (Test-Path $req)) { throw "Missing required runtime asset: $req" }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          $sig = (Get-AuthenticodeSignature "dist\MioWire\bin\WinDivert64.sys").Status
-          if ($sig -ne "Valid") { throw "Unexpected WinDivert64.sys signature status: $sig" }
 
-      - name: Create Portable ZIP & Updater Archive (uses global AppData / ~/.miowire)
-        run: |
-          $ver = "${{ steps.meta.outputs.version }}"
-          New-Item -ItemType Directory -Force -Path "release" | Out-Null
-          $zipPath = "release\MioWire-$ver-windows-x86_64.zip"
-          Compress-Archive -Path "dist\MioWire" -DestinationPath $zipPath -CompressionLevel Optimal -Force
-          Get-Item $zipPath | Format-List FullName, Length
-
-      - name: Generate signed NSH updater manifest (latest.json + latest.json.sig)
+      - name: Build slimmed Windows app, installer, ZIP & signed updater manifest
         env:
           NSH_UPDATER_PRIVATE_KEY: ${{ secrets.NSH_UPDATER_PRIVATE_KEY }}
         run: |
@@ -129,7 +118,13 @@ jobs:
           try {
             $keyRaw.Trim() | Out-File -FilePath $keyFile -Encoding ascii -NoNewline
             "MioWire v$ver (Windows x64)" | Out-File -FilePath $notesFile -Encoding utf8
-            nsh update-manifest "release\MioWire-$ver-windows-x86_64.zip" --entry . --key $keyFile --notes $notesFile -o release
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist, release
+            pwsh -File scripts/release-windows.ps1 `
+              -AppVersion $ver `
+              -OutDir release `
+              -RebuildDaemon `
+              -UpdaterKeyFile $keyFile `
+              -ReleaseNotesFile $notesFile
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $keyFile, $notesFile
@@ -138,37 +133,6 @@ jobs:
             throw "nsh update-manifest did not emit latest.json and latest.json.sig"
           }
           Get-Content "release\latest.json"
-
-      - name: Build Inno Setup installer & SHA256SUMS
-        run: |
-          $ver = "${{ steps.meta.outputs.version }}"
-          $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
-          $iscc = if ($isccCmd) {
-            $isccCmd.Source
-          } else {
-            @(
-              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-              "C:\Program Files\Inno Setup 6\ISCC.exe"
-            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-          }
-          if (-not $iscc) {
-            choco install innosetup -y --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $iscc = @(
-              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-              "C:\Program Files\Inno Setup 6\ISCC.exe"
-            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-          }
-          if (-not $iscc) { throw "ISCC.exe not found after setup" }
-          & $iscc "/DAppVersion=$ver" "/DSourceDir=$PWD\dist\MioWire" "/DOutputDir=$PWD\release" "installer\MioWire.iss"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $setup = Get-Item "release\MioWire-$ver-windows-x64-setup.exe"
-          $zip = Get-Item "release\MioWire-$ver-windows-x86_64.zip"
-          @($setup, $zip) | ForEach-Object {
-            $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
-            "$hash  $($_.Name)"
-          } | Out-File -FilePath "release\SHA256SUMS.txt" -Encoding utf8
           Get-Content "release\SHA256SUMS.txt"
 
       - name: Publish GitHub Release

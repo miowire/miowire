@@ -410,14 +410,16 @@ export function SettingsPage() {
           </View>
 
           {updatePhase() === "downloading" && (
-            <View class="h-[5px] rounded-full bg-black/[0.06] dark:bg-white/[0.10] overflow-hidden">
-              <View
-                class="h-full rounded-full"
-                style={{
-                  width: `${updateProgress()?.pct ?? 0}%`,
-                  backgroundColor: dark() ? "#0A84FF" : "#007AFF",
-                }}
-              />
+            <View class="w-full h-[5px] rounded-full bg-black/[0.06] dark:bg-white/[0.10] overflow-hidden">
+              {(updateProgress()?.pct ?? 0) > 0 && (
+                <View
+                  class="h-full rounded-full"
+                  style={{
+                    width: `${updateProgress()?.pct ?? 0}%`,
+                    backgroundColor: dark() ? "#0A84FF" : "#007AFF",
+                  }}
+                />
+              )}
             </View>
           )}
 
