@@ -54,6 +54,7 @@ pub trait PlatformProcessLookup: Send + Sync {
 mod windows;
 #[cfg(not(windows))]
 mod unix;
+pub mod unix_helpers;
 
 #[cfg(windows)]
 pub type HostPlatform = windows::WindowsPlatform;

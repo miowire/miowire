@@ -130,8 +130,10 @@ pub struct CaAuthority {
     leaf_cache: Mutex<LeafCache>,
     upstream_tls_alpn_h2: Arc<rustls::ClientConfig>,
     upstream_tls_http1: Arc<rustls::ClientConfig>,
+    upstream_tls_h3: Arc<rustls::ClientConfig>,
     insecure_tls_alpn_h2: Arc<rustls::ClientConfig>,
     insecure_tls_http1: Arc<rustls::ClientConfig>,
+    insecure_tls_h3: Arc<rustls::ClientConfig>,
 }
 
 fn hex_upper(bytes: &[u8]) -> String {
@@ -236,9 +238,17 @@ impl CaAuthority {
         let mut tls_h1 = rustls::ClientConfig::builder_with_provider(prov.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| format!("tls_h1 protocol versions: {e}"))?
-            .with_root_certificates(root_store)
+            .with_root_certificates(root_store.clone())
             .with_no_client_auth();
         tls_h1.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+        let mut tls_h3 = rustls::ClientConfig::builder_with_provider(prov.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("tls_h3 protocol versions: {e}"))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        tls_h3.alpn_protocols = vec![b"h3".to_vec()];
+        tls_h3.enable_early_data = true;
 
         let verifier = Arc::new(NoCertVerifier);
         let mut insecure_h2 = rustls::ClientConfig::builder_with_provider(prov.clone())
@@ -249,13 +259,22 @@ impl CaAuthority {
             .with_no_client_auth();
         insecure_h2.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
-        let mut insecure_h1 = rustls::ClientConfig::builder_with_provider(prov)
+        let mut insecure_h1 = rustls::ClientConfig::builder_with_provider(prov.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| format!("insecure_h1 protocol versions: {e}"))?
             .dangerous()
-            .with_custom_certificate_verifier(verifier)
+            .with_custom_certificate_verifier(verifier.clone())
             .with_no_client_auth();
         insecure_h1.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+        let mut insecure_h3 = rustls::ClientConfig::builder_with_provider(prov)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("insecure_h3 protocol versions: {e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        insecure_h3.alpn_protocols = vec![b"h3".to_vec()];
+        insecure_h3.enable_early_data = true;
 
         Ok(Self {
             meta: CaMetadata {
@@ -272,8 +291,10 @@ impl CaAuthority {
             leaf_cache: Mutex::new(LeafCache::new()),
             upstream_tls_alpn_h2: Arc::new(tls_h2),
             upstream_tls_http1: Arc::new(tls_h1),
+            upstream_tls_h3: Arc::new(tls_h3),
             insecure_tls_alpn_h2: Arc::new(insecure_h2),
             insecure_tls_http1: Arc::new(insecure_h1),
+            insecure_tls_h3: Arc::new(insecure_h3),
         })
     }
 
@@ -297,20 +318,21 @@ impl CaAuthority {
         }
     }
 
+    pub fn upstream_client_config_h3(&self) -> Arc<rustls::ClientConfig> {
+        self.upstream_tls_h3.clone()
+    }
+
+    pub fn insecure_upstream_client_config_h3(&self) -> Arc<rustls::ClientConfig> {
+        self.insecure_tls_h3.clone()
+    }
+
     pub fn ca_der(&self) -> CertificateDer<'static> {
         self.ca_der.clone()
     }
 
-    pub fn server_config_for_host(&self, host: &str) -> Result<Arc<rustls::ServerConfig>, String> {
-        let key = host.trim().to_ascii_lowercase();
-        if let Ok(mut guard) = self.leaf_cache.lock() {
-            if let Some(existing) = guard.get(&key) {
-                return Ok(existing);
-            }
-        }
-
+    fn build_leaf_server_config(&self, key: &str, alpn: Vec<Vec<u8>>) -> Result<Arc<rustls::ServerConfig>, String> {
         let mut params = CertificateParams::default();
-        params.distinguished_name.push(DnType::CommonName, &key);
+        params.distinguished_name.push(DnType::CommonName, key);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,
@@ -319,7 +341,7 @@ impl CaAuthority {
         if let Ok(ip) = key.parse::<IpAddr>() {
             params.subject_alt_names.push(SanType::IpAddress(ip));
         } else {
-            let dns = rcgen::Ia5String::try_from(key.clone())
+            let dns = rcgen::Ia5String::try_from(key.to_owned())
                 .map_err(|e| format!("invalid SNI DNS name `{key}`: {e}"))?;
             params.subject_alt_names.push(SanType::DnsName(dns));
         }
@@ -340,9 +362,23 @@ impl CaAuthority {
             .with_no_client_auth()
             .with_single_cert(cert_chain, priv_key)
             .map_err(|e| format!("build rustls ServerConfig failed: {e}"))?;
-        server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        let arc_cfg = Arc::new(server_cfg);
+        server_cfg.alpn_protocols = alpn;
+        Ok(Arc::new(server_cfg))
+    }
 
+    pub fn server_config_for_host_h3(&self, host: &str) -> Result<Arc<rustls::ServerConfig>, String> {
+        let key = host.trim().to_ascii_lowercase();
+        self.build_leaf_server_config(&key, vec![b"h3".to_vec()])
+    }
+
+    pub fn server_config_for_host(&self, host: &str) -> Result<Arc<rustls::ServerConfig>, String> {
+        let key = host.trim().to_ascii_lowercase();
+        if let Ok(mut guard) = self.leaf_cache.lock() {
+            if let Some(existing) = guard.get(&key) {
+                return Ok(existing);
+            }
+        }
+        let arc_cfg = self.build_leaf_server_config(&key, vec![b"h2".to_vec(), b"http/1.1".to_vec()])?;
         if let Ok(mut guard) = self.leaf_cache.lock() {
             guard.insert(key, arc_cfg.clone());
         }

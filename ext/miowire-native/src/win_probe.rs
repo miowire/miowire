@@ -1502,33 +1502,352 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    use super::{NetworkSample, ProcessEntry};
+    use super::{
+        aggregate_app_traffic, parse_proc_net_dev_totals, parse_ps_output_lines, LiveConnEntry,
+        NetworkSample, ProcessEntry, RawProcessNode,
+    };
+    use std::collections::{HashMap, HashSet};
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
 
-    pub fn list_processes_sync() -> Vec<ProcessEntry> {
+    #[derive(Default)]
+    struct NicBaseline {
+        last_at: Option<Instant>,
+        last_rx: u64,
+        last_tx: u64,
+    }
+
+    static NIC_BASELINE: OnceLock<Mutex<NicBaseline>> = OnceLock::new();
+
+    fn nic_slot() -> &'static Mutex<NicBaseline> {
+        NIC_BASELINE.get_or_init(|| Mutex::new(NicBaseline::default()))
+    }
+
+    pub fn reset_telemetry_baselines() {
+        if let Ok(mut g) = nic_slot().lock() {
+            *g = NicBaseline::default();
+        }
+    }
+
+    fn run_out(bin: &str, args: &[&str]) -> Option<String> {
+        let out = Command::new(bin).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn is_lan_host(ip_str: &str) -> bool {
+        if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+            match ip {
+                std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+                std::net::IpAddr::V6(v6) => {
+                    v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80
+                }
+            }
+        } else {
+            false
+        }
+    }
+
+    fn snapshot_raw_processes() -> Vec<RawProcessNode> {
+        if let Some(out) = run_out("ps", &["-eo", "pid=,ppid=,comm="]) {
+            let parsed = parse_ps_output_lines(&out);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
         Vec::new()
     }
 
-    pub fn reset_telemetry_baselines() {}
+    pub fn list_processes_sync() -> Vec<ProcessEntry> {
+        build_picker_list(&snapshot_raw_processes())
+    }
 
-    pub fn sample_network_tiered_sync(_mode: &str) -> NetworkSample {
+    fn build_picker_list(raw: &[RawProcessNode]) -> Vec<ProcessEntry> {
+        let mut grouped: HashMap<String, Vec<&RawProcessNode>> = HashMap::new();
+        for node in raw {
+            grouped.entry(node.name.to_ascii_lowercase()).or_default().push(node);
+        }
+        let mut out: Vec<ProcessEntry> = grouped
+            .into_values()
+            .filter_map(|items| {
+                let first = items.first()?;
+                Some(ProcessEntry {
+                    name: first.name.clone(),
+                    exe_path: first.exe_path.clone(),
+                    pid: first.pid,
+                    parent_pid: first.parent_pid,
+                    child_count: items.len().saturating_sub(1) as u32,
+                    has_full_path: first.exe_path.contains('/'),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        out
+    }
+
+    fn sample_nic_totals_bytes() -> Option<(u64, u64)> {
+        #[cfg(target_os = "linux")]
+        {
+            let content = std::fs::read_to_string("/proc/net/dev").ok()?;
+            return Some(parse_proc_net_dev_totals(&content));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let out = run_out("netstat", &["-ibn"])?;
+            let mut rx = 0u64;
+            let mut tx = 0u64;
+            let mut seen = HashSet::new();
+            for line in out.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 10 {
+                    let iface = cols[0];
+                    if iface.starts_with("lo") || seen.contains(iface) {
+                        continue;
+                    }
+                    if let (Ok(ib), Ok(ob)) = (cols[6].parse::<u64>(), cols[9].parse::<u64>()) {
+                        seen.insert(iface.to_owned());
+                        rx = rx.saturating_add(ib);
+                        tx = tx.saturating_add(ob);
+                    }
+                }
+            }
+            return Some((rx, tx));
+        }
+        #[allow(unreachable_code)]
+        None
+    }
+
+    fn sample_nic_bps() -> (f64, f64) {
+        let Some((rx, tx)) = sample_nic_totals_bytes() else {
+            return (0.0, 0.0);
+        };
+        let Ok(mut g) = nic_slot().lock() else {
+            return (0.0, 0.0);
+        };
+        let now = Instant::now();
+        let res = if let Some(prev_at) = g.last_at {
+            let dt = now.duration_since(prev_at).as_secs_f64();
+            if dt >= 0.05 {
+                (
+                    rx.saturating_sub(g.last_rx) as f64 / dt,
+                    tx.saturating_sub(g.last_tx) as f64 / dt,
+                )
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        g.last_at = Some(now);
+        g.last_rx = rx;
+        g.last_tx = tx;
+        res
+    }
+
+    fn sample_connections(raw_procs: &[RawProcessNode]) -> Vec<LiveConnEntry> {
+        let proc_map: HashMap<u32, &RawProcessNode> = raw_procs.iter().map(|p| (p.pid, p)).collect();
+        let mut out = Vec::new();
+        if let Some(lsof_out) = run_out("lsof", &["-nP", "-i", "-F", "pcPn"]) {
+            let mut cur_pid = 0u32;
+            let mut cur_cmd = String::new();
+            let mut cur_proto = "TCP".to_owned();
+            for line in lsof_out.lines() {
+                if let Some(r) = line.strip_prefix('p') {
+                    cur_pid = r.trim().parse().unwrap_or(0);
+                    cur_cmd.clear();
+                } else if let Some(r) = line.strip_prefix('c') {
+                    cur_cmd = r.trim().to_owned();
+                } else if let Some(r) = line.strip_prefix('P') {
+                    cur_proto = r.trim().to_ascii_uppercase();
+                } else if let Some(r) = line.strip_prefix('n') {
+                    let Some((local_s, remote_s)) = r.trim().split_once("->") else {
+                        continue;
+                    };
+                    let remote_clean = remote_s.split(" (").next().unwrap_or(remote_s).trim();
+                    let Some((l_host, l_port_s)) = local_s.rsplit_once(':') else { continue };
+                    let Some((r_host, r_port_s)) = remote_clean.rsplit_once(':') else { continue };
+                    let Ok(l_port) = l_port_s.parse::<u32>() else { continue };
+                    let Ok(r_port) = r_port_s.parse::<u32>() else { continue };
+                    let l_ip = l_host.trim_matches(&['[', ']'][..]).to_owned();
+                    let r_ip = r_host.trim_matches(&['[', ']'][..]).to_owned();
+                    let node = proc_map.get(&cur_pid).copied();
+                    let app_name = node
+                        .map(|n| n.name.clone())
+                        .unwrap_or_else(|| if cur_cmd.is_empty() { format!("pid-{cur_pid}") } else { cur_cmd.clone() });
+                    let exe_path = node.map(|n| n.exe_path.clone()).unwrap_or_else(|| app_name.clone());
+                    let is_lan = is_lan_host(&r_ip);
+                    out.push(LiveConnEntry {
+                        id: format!("{cur_proto}-{cur_pid}-{l_port}-{r_ip}-{r_port}"),
+                        pid: cur_pid,
+                        app_name,
+                        exe_path,
+                        parent_app_name: None,
+                        protocol: cur_proto.clone(),
+                        local_addr: l_ip,
+                        local_port: l_port,
+                        remote_addr: r_ip,
+                        remote_port: r_port,
+                        is_lan,
+                        live_down_bps: 0.0,
+                        live_up_bps: 0.0,
+                        remote_domain: None,
+                    });
+                    if out.len() >= 256 {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn sample_network_tiered_sync(mode: &str) -> NetworkSample {
+        let (total_down_bps, total_up_bps) = sample_nic_bps();
+        if mode == "minimal" {
+            return NetworkSample {
+                total_down_bps,
+                total_up_bps,
+                connections: Vec::new(),
+                app_traffic: Vec::new(),
+                per_app_speed_source: "os_counters".to_owned(),
+                processes: Vec::new(),
+                raw_processes: Vec::new(),
+            };
+        }
+        let raw_processes = snapshot_raw_processes();
+        let connections = sample_connections(&raw_processes);
+        let app_traffic = aggregate_app_traffic(&connections, &HashMap::new(), &raw_processes);
+        let processes = if mode == "full_picker" {
+            build_picker_list(&raw_processes)
+        } else {
+            Vec::new()
+        };
         NetworkSample {
-            total_down_bps: 0.0,
-            total_up_bps: 0.0,
-            connections: Vec::new(),
-            app_traffic: Vec::new(),
-            per_app_speed_source: "unsupported".to_owned(),
-            processes: Vec::new(),
-            raw_processes: Vec::new(),
+            total_down_bps,
+            total_up_bps,
+            connections: if mode == "apps" { Vec::new() } else { connections },
+            app_traffic,
+            per_app_speed_source: "os_counters".to_owned(),
+            processes,
+            raw_processes,
         }
     }
 
     pub fn pick_executable_sync() -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            return run_out(
+                "osascript",
+                &["-e", "POSIX path of (choose file with prompt \"选择应用程序可执行文件\")"],
+            )
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(p) = run_out("zenity", &["--file-selection", "--title=选择可执行程序"]) {
+                let t = p.trim();
+                if !t.is_empty() && Path::new(t).exists() {
+                    return Some(t.to_owned());
+                }
+            }
+            if let Some(p) = run_out("kdialog", &["--getopenfilename", "/usr/bin"]) {
+                let t = p.trim();
+                if !t.is_empty() && Path::new(t).exists() {
+                    return Some(t.to_owned());
+                }
+            }
+        }
         None
     }
 
     pub fn pick_directory_sync() -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            return run_out(
+                "osascript",
+                &["-e", "POSIX path of (choose folder with prompt \"选择应用所在目录\")"],
+            )
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(p) = run_out("zenity", &["--file-selection", "--directory", "--title=选择应用目录"]) {
+                let t = p.trim();
+                if !t.is_empty() && Path::new(t).exists() {
+                    return Some(t.to_owned());
+                }
+            }
+            if let Some(p) = run_out("kdialog", &["--getexistingdirectory", "/opt"]) {
+                let t = p.trim();
+                if !t.is_empty() && Path::new(t).exists() {
+                    return Some(t.to_owned());
+                }
+            }
+        }
         None
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_proc_net_dev_totals(content: &str) -> (u64, u64) {
+    let mut rx_total = 0u64;
+    let mut tx_total = 0u64;
+    for line in content.lines().skip(2) {
+        let Some((iface, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if iface.trim() == "lo" {
+            continue;
+        }
+        let nums: Vec<&str> = rest.split_whitespace().collect();
+        if nums.len() >= 9 {
+            let rx = nums[0].parse::<u64>().unwrap_or(0);
+            let tx = nums[8].parse::<u64>().unwrap_or(0);
+            rx_total = rx_total.saturating_add(rx);
+            tx_total = tx_total.saturating_add(tx);
+        }
+    }
+    (rx_total, tx_total)
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_ps_output_lines(stdout: &str) -> Vec<RawProcessNode> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let mut parts = line.trim_start().splitn(3, char::is_whitespace);
+        let Some(pid_s) = parts.next() else { continue };
+        let Some(rest) = parts.next() else { continue };
+        let rest_combined = match parts.next() {
+            Some(c) => format!("{rest} {c}"),
+            None => rest.to_owned(),
+        };
+        let rest_trim = rest_combined.trim_start();
+        let mut parts2 = rest_trim.splitn(2, char::is_whitespace);
+        let Some(ppid_s) = parts2.next() else { continue };
+        let Some(cmd) = parts2.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Ok(pid) = pid_s.parse::<u32>() else { continue };
+        let ppid = ppid_s.parse::<u32>().unwrap_or(0);
+        let name = std::path::Path::new(cmd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(cmd)
+            .to_owned();
+        out.push(RawProcessNode {
+            pid,
+            parent_pid: ppid,
+            name,
+            exe_path: cmd.to_owned(),
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1825,5 +2144,20 @@ mod tests {
         let etw_ns = t_etw.elapsed().as_nanos() as f64 / 1_000_000.0;
         TELEMETRY_ACTIVE.store(true, Ordering::Relaxed);
         println!("[RUST_BENCH] suspended_etw_gate={:.2}ns/call (1M calls)", etw_ns);
+    }
+
+    #[test]
+    fn unix_proc_net_dev_and_ps_parsers_work_cross_platform() {
+        let dev_txt = "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets\n    lo: 1234567 100 0 0 0 0 0 0 1234567 100\n  eth0: 5000 10 0 0 0 0 0 0 2500 5\n  wlan0: 1500 3 0 0 0 0 0 0 500 2\n";
+        assert_eq!(parse_proc_net_dev_totals(dev_txt), (6500, 3000));
+
+        let ps_txt = "  101     1 /usr/bin/curl\n  202   101 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n";
+        let procs = parse_ps_output_lines(ps_txt);
+        assert_eq!(procs.len(), 2);
+        assert_eq!(procs[0].pid, 101);
+        assert_eq!(procs[0].name, "curl");
+        assert_eq!(procs[1].pid, 202);
+        assert_eq!(procs[1].parent_pid, 101);
+        assert_eq!(procs[1].name, "Google Chrome");
     }
 }

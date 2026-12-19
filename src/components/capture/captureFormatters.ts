@@ -59,7 +59,7 @@ export function statusTextColor(status: number, state: string, dark: boolean): s
 }
 
 export function protocolTone(proto: string): "primary" | "success" | "warning" | "neutral" {
-  if (proto === "WS" || proto === "SSE") return "primary";
+  if (proto === "WS" || proto === "SSE" || proto === "H3") return "primary";
   if (proto === "H3->H2" || proto === "H2") return "success";
   if (proto === "TUNNEL") return "warning";
   return "neutral";

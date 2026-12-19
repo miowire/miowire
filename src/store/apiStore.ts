@@ -1722,6 +1722,7 @@ export function buildExecutionPayload(
     scriptTimeoutMs: 3000,
     followRedirects: draft.options.followRedirects,
     verifyTls: draft.options.verifyTls,
+    httpVersion: draft.options.httpVersion ?? "auto",
     recordToCapture: apiRecordToCapture(),
   });
 }

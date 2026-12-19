@@ -724,7 +724,7 @@ pub(super) fn capabilities() -> &'static [CapDef] {
                 "auth": "object ({ type: 'none'|'bearer'|'basic'|'apikey', bearerToken?, basicUsername?, basicPassword?, apiKeyName?, apiKeyValue?, apiKeyIn? })",
                 "assertions": "Array<{ name?, target: 'status'|'jsonpath'|'header'|'body'|'durationMs', expression?, op: 'eq'|'neq'|'contains'|'lt'|'gt'|'exists'|'notEmpty', expected?, enabled? }>",
                 "extractions": "Array<{ variableKey, source: 'jsonpath'|'header'|'cookie', expression, enabled? }>",
-                "options": "object ({ timeoutMs?, followRedirects?, verifyTls? })",
+                "options": "object ({ timeoutMs?, followRedirects?, verifyTls?, httpVersion?: 'auto'|'http1'|'http2'|'http3' })",
                 "docs": "string (可选，接口 Markdown 说明文档)",
                 "pre_script": "string (可选，QuickJS 前置签名脚本)",
                 "post_script": "string (可选，QuickJS 响应断言/提变量脚本)",
@@ -760,6 +760,7 @@ pub(super) fn capabilities() -> &'static [CapDef] {
                 "timeout_ms": "integer (可选，默认 30000)",
                 "follow_redirects": "boolean (可选，默认 true)",
                 "verify_tls": "boolean (可选，默认 true；自签名本地 HTTPS 可传 false)",
+                "http_version": "auto | http1 | http2 | http3 (可选，默认 auto；http3 走原生 QUIC 协议)",
                 "open_in_ui": "boolean (可选，执行后切换界面并展示该请求与实时响应结果)"
             }),
             examples: || json!([{ "method": "GET", "url": "https://httpbin.org/get", "post_script": "ctx.test('status 200', () => ctx.expect(ctx.response.status).toBe(200));" }]),

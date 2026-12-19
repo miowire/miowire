@@ -45,6 +45,7 @@ import type {
   ApiAssertionTarget,
   ApiBodyMode,
   ApiExtractSource,
+  ApiHttpVersion,
   ApiRequestTabId,
 } from "../../types/api";
 
@@ -982,6 +983,34 @@ export function ApiRequestPane() {
                       updateActiveDraft((prev) => ({
                         ...prev,
                         options: { ...prev.options, verifyTls },
+                      }))
+                    }
+                  />
+                </View>
+                <View class="flex-row items-center justify-between gap-4">
+                  <View class="flex-row items-center gap-1.5">
+                    <Text class="text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+                      HTTP 协议版本
+                    </Text>
+                    <UiHelpPopover
+                      title="HTTP 协议版本"
+                      content="支持自动协商 (ALPN H2/1.1)、强制 HTTP/1.1、HTTP/2 或原生 QUIC HTTP/3 (HTTPS 直连)。"
+                    />
+                  </View>
+                  <AppleSegmented<ApiHttpVersion>
+                    size="sm"
+                    value={draft().options.httpVersion ?? "auto"}
+                    options={[
+                      { value: "auto", label: "自动" },
+                      { value: "http1", label: "H1" },
+                      { value: "http2", label: "H2" },
+                      { value: "http3", label: "H3 / QUIC" },
+                    ]}
+                    accessibilityLabel="选择 HTTP 协议版本"
+                    onChange={(httpVersion) =>
+                      updateActiveDraft((prev) => ({
+                        ...prev,
+                        options: { ...prev.options, httpVersion },
                       }))
                     }
                   />

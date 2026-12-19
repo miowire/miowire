@@ -1563,4 +1563,104 @@ mod tests {
         ctrl.stop().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn api_client_native_http3_quic_roundtrip() {
+        use bytes::Buf;
+
+        let dir = temp_dir("h3_client");
+        let ctrl = ProxyController::new(&dir.join("ca"), dir.join("spool")).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let h3_tls_cfg = ctrl.ca().server_config_for_host_h3("127.0.0.1").unwrap();
+        let quic_srv_cfg = quinn::crypto::rustls::QuicServerConfig::try_from((*h3_tls_cfg).clone())
+            .expect("quic server config");
+        let server_cfg = quinn::ServerConfig::with_crypto(std::sync::Arc::new(quic_srv_cfg));
+
+        let (server_ep, h3_port) = rt.block_on(async move {
+            let ep = quinn::Endpoint::server(server_cfg, ([127, 0, 0, 1], 0).into()).unwrap();
+            let port = ep.local_addr().unwrap().port();
+            (ep, port)
+        });
+
+        let srv_task = rt.spawn(async move {
+            if let Some(incoming) = server_ep.accept().await {
+                if let Ok(conn) = incoming.await {
+                    let h3_conn = h3_quinn::Connection::new(conn);
+                    if let Ok(mut resolver) = h3::server::Connection::new(h3_conn).await {
+                        while let Ok(Some(req_res)) = resolver.accept().await {
+                            let (req, mut stream) = req_res.resolve_request().await.unwrap();
+                            let method = req.method().as_str().to_owned();
+                            let path = req.uri().path().to_owned();
+                            let x_h3 = req
+                                .headers()
+                                .get("x-h3-test")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let mut req_body = Vec::new();
+                            while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                                let b = chunk.copy_to_bytes(chunk.remaining());
+                                req_body.extend_from_slice(&b);
+                            }
+                            let resp_json = serde_json::json!({
+                                "h3": true,
+                                "method": method,
+                                "path": path,
+                                "header": x_h3,
+                                "body": String::from_utf8_lossy(&req_body),
+                            })
+                            .to_string();
+                            let resp = hyper::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(())
+                                .unwrap();
+                            stream.send_response(resp).await.unwrap();
+                            stream.send_data(bytes::Bytes::from(resp_json)).await.unwrap();
+                            stream.finish().await.unwrap();
+                        }
+                    }
+                }
+            }
+        });
+
+        let res = ctrl.execute_api_request(ApiExecuteInput {
+            request_token: "h3_req_1".to_owned(),
+            method: "POST".to_owned(),
+            url: format!("https://127.0.0.1:{h3_port}/h3-echo?q=1"),
+            headers: vec![HeaderEntry {
+                name: "X-H3-Test".to_owned(),
+                value: "quic-v3".to_owned(),
+            }],
+            body: r#"{"quic":true}"#.to_owned(),
+            verify_tls: false,
+            http_version: "http3".to_owned(),
+            record_to_capture: false,
+            ..Default::default()
+        });
+
+        assert!(res.ok, "h3 request failed: {:?}", res.error);
+        assert_eq!(res.status, 200);
+        assert_eq!(res.protocol, "H3");
+        assert_eq!(res.tls_cipher, "QUIC/TLS1.3");
+        assert!(res.response_body.text.contains(r#""h3":true"#));
+        assert!(res.response_body.text.contains("quic-v3"));
+        assert!(res.response_body.text.contains(r#"\"quic\":true"#) || res.response_body.text.contains("quic"));
+
+        // Plain HTTP rejected cleanly under HTTP/3 mode
+        let err_res = ctrl.execute_api_request(ApiExecuteInput {
+            request_token: "h3_req_2".to_owned(),
+            method: "GET".to_owned(),
+            url: "http://127.0.0.1:9/plain".to_owned(),
+            http_version: "http3".to_owned(),
+            record_to_capture: false,
+            ..Default::default()
+        });
+        assert!(!err_res.ok);
+        assert!(err_res.error.unwrap_or_default().contains("https://"));
+
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

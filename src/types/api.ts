@@ -98,10 +98,13 @@ export interface ApiBodyConfig {
   formRows: ApiKeyValueRow[];
 }
 
+export type ApiHttpVersion = "auto" | "http1" | "http2" | "http3";
+
 export interface ApiRequestOptions {
   timeoutMs: number;
   followRedirects: boolean;
   verifyTls: boolean;
+  httpVersion?: ApiHttpVersion;
 }
 
 export interface ApiRequestDraft {

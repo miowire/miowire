@@ -173,6 +173,7 @@ export async function dispatchApiTool(
       const timeoutOv = asOptNum(args, "timeout_ms", "timeoutMs");
       const followOv = asOptBool(args, "follow_redirects", "followRedirects");
       const verifyTlsOv = asOptBool(args, "verify_tls", "verifyTls");
+      const httpVerOv = asOptString(args, "http_version", "httpVersion")?.trim().toLowerCase();
       const openInUi = asOptBool(args, "open_in_ui", "openInUi") ?? false;
 
       if (methodOv) draft.method = normalizeHttpMethodInput(methodOv);
@@ -223,6 +224,13 @@ export async function dispatchApiTool(
       if (timeoutOv !== undefined) draft.options.timeoutMs = Math.max(500, Math.round(timeoutOv));
       if (followOv !== undefined) draft.options.followRedirects = followOv;
       if (verifyTlsOv !== undefined) draft.options.verifyTls = verifyTlsOv;
+      if (httpVerOv !== undefined) {
+        if (httpVerOv === "auto" || httpVerOv === "http1" || httpVerOv === "http2" || httpVerOv === "http3") {
+          draft.options.httpVersion = httpVerOv;
+        } else {
+          throw new CapabilityError(400, "validation_error", "`http_version` 仅支持 auto | http1 | http2 | http3");
+        }
+      }
 
       if (!draft.url.trim()) {
         throw new CapabilityError(400, "validation_error", "请提供已保存接口 `request_id`/`name` 或请求 `url`");

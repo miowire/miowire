@@ -61,6 +61,7 @@ pub struct ApiExecuteInput {
     pub follow_redirects: bool,
     pub verify_tls: bool,
     pub record_to_capture: bool,
+    pub http_version: String, // "auto" | "http1" | "http2" | "http3"
 }
 
 impl Default for ApiExecuteInput {
@@ -82,6 +83,7 @@ impl Default for ApiExecuteInput {
             follow_redirects: true,
             verify_tls: true,
             record_to_capture: true,
+            http_version: "auto".to_owned(),
         }
     }
 }
@@ -452,6 +454,7 @@ impl ProxyController {
         let url_for_net = resolved_url.clone();
         let headers_for_net = resolved_headers.clone();
         let body_for_net = resolved_body.clone().into_bytes();
+        let http_version_for_net = input.http_version.clone();
 
         let net_future = async move {
             let mut cur_url = url_for_net;
@@ -467,6 +470,7 @@ impl ProxyController {
                     &cur_headers,
                     &cur_body,
                     input.verify_tls,
+                    &http_version_for_net,
                     &cfg_net,
                     listen_port,
                     &ca_net,
@@ -700,6 +704,7 @@ pub(crate) fn make_script_http_fetcher(
                     &headers,
                     &body_bytes,
                     verify_tls,
+                    "auto",
                     &cfg_c,
                     listen_port,
                     &ca_c,
@@ -732,13 +737,24 @@ async fn send_single_http_hop(
     headers: &[HeaderEntry],
     body_bytes: &[u8],
     verify_tls: bool,
+    http_version: &str,
     cfg: &crate::store::CaptureConfig,
     listen_port: u16,
     ca: &Arc<crate::ca::CaAuthority>,
 ) -> Result<HopResponse, String> {
+    let ver_norm = http_version.trim().to_ascii_lowercase();
+    if ver_norm == "http3" || ver_norm == "h3" {
+        return send_single_http3_hop(method_str, raw_url, headers, body_bytes, verify_tls, cfg, ca).await;
+    }
+
     let uri: Uri = raw_url.parse().map_err(|e| format!("URL 解析失败: {e}"))?;
     let scheme = uri.scheme_str().unwrap_or("http").to_ascii_lowercase();
     let is_https = scheme == "https";
+    if ver_norm == "http2" && !is_https {
+        return Err("HTTP/2 模式当前仅支持 https:// (ALPN h2) 请求".to_owned());
+    }
+    let allow_h2 = ver_norm != "http1" && ver_norm != "http/1.1" && ver_norm != "h1";
+    let force_h2 = ver_norm == "http2" || ver_norm == "h2";
     let authority = uri
         .authority()
         .map(|a| a.as_str().to_owned())
@@ -840,9 +856,9 @@ async fn send_single_http_hop(
         let server_name = rustls::pki_types::ServerName::try_from(target_host.clone())
             .map_err(|e| format!("无效 TLS 主机名 `{target_host}`: {e}"))?;
         let tls_cfg = if verify_tls {
-            ca.upstream_client_config(true)
+            ca.upstream_client_config(allow_h2)
         } else {
-            ca.insecure_upstream_client_config(true)
+            ca.insecure_upstream_client_config(allow_h2)
         };
         let tls_stream = TlsConnector::from(tls_cfg)
             .connect(server_name, tcp_stream)
@@ -850,6 +866,9 @@ async fn send_single_http_hop(
             .map_err(|e| format!("TLS 握手失败: {e}"))?;
         let tls_ms = tls_started.elapsed().as_millis() as u32;
         let h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+        if force_h2 && !h2 {
+            return Err(format!("目标服务器 `{target_host}` 未通过 ALPN 协商 HTTP/2"));
+        }
         let cipher = tls_stream
             .get_ref()
             .1
@@ -921,6 +940,228 @@ async fn send_single_http_hop(
         protocol,
         remote_addr,
         tls_cipher,
+        req_headers_sent: stored_headers,
+        req_body_sent: truncate_utf8_preview(body_bytes, 65_536),
+        resp_headers,
+        raw_body,
+        total_bytes,
+        sse_events,
+        timing: FlowTiming {
+            dns_tcp_ms,
+            tls_ms,
+            ttfb_ms,
+            download_ms,
+            total_ms,
+        },
+    })
+}
+
+async fn send_single_http3_hop(
+    method_str: &str,
+    raw_url: &str,
+    headers: &[HeaderEntry],
+    body_bytes: &[u8],
+    verify_tls: bool,
+    cfg: &crate::store::CaptureConfig,
+    ca: &Arc<crate::ca::CaAuthority>,
+) -> Result<HopResponse, String> {
+    use bytes::Buf;
+
+    let uri: Uri = raw_url.parse().map_err(|e| format!("URL 解析失败: {e}"))?;
+    let scheme = uri.scheme_str().unwrap_or("http").to_ascii_lowercase();
+    if scheme != "https" {
+        return Err("HTTP/3 (QUIC) 仅支持 https:// 请求".to_owned());
+    }
+    let authority = uri
+        .authority()
+        .map(|a| a.as_str().to_owned())
+        .ok_or_else(|| "URL 缺少主机名".to_owned())?;
+    let pq = uri
+        .path_and_query()
+        .map(|v| v.as_str().to_owned())
+        .unwrap_or_else(|| "/".to_owned());
+    let (target_host, target_port) = split_host_port(&authority, 443);
+
+    if cfg.upstream_mode != "direct"
+        && !cfg.upstream_host.trim().is_empty()
+        && cfg.upstream_port > 0
+        && !cfg
+            .upstream_bypass
+            .iter()
+            .any(|p| crate::store::host_matches_pattern(&target_host, p))
+    {
+        return Err(
+            "HTTP/3 (QUIC) 需直连 UDP 通道，暂不支持经由 TCP 上游代理转发（请将目标加入上游绕过列表或切换直连）"
+                .to_owned(),
+        );
+    }
+
+    let method = if method_str.is_empty() {
+        Method::GET
+    } else {
+        Method::from_bytes(method_str.as_bytes())
+            .map_err(|e| format!("无效 HTTP 方法 `{method_str}`: {e}"))?
+    };
+
+    let clean_auth = authority.strip_suffix(":443").unwrap_or(&authority);
+    let abs_uri = Uri::try_from(format!("https://{clean_auth}{pq}"))
+        .map_err(|e| format!("构造 HTTP/3 URI 失败: {e}"))?;
+
+    let mut builder = Request::builder().method(method).uri(abs_uri);
+    let mut stored_headers = Vec::new();
+    let mut has_user_agent = false;
+
+    for h in headers {
+        let name_trim = h.name.trim();
+        if name_trim.is_empty() || name_trim.starts_with(':') {
+            continue;
+        }
+        let lc = name_trim.to_ascii_lowercase();
+        if matches!(
+            lc.as_str(),
+            "host" | "content-length" | "proxy-connection" | "connection" | "keep-alive" | "te" | "trailer" | "transfer-encoding" | "upgrade"
+        ) {
+            continue;
+        }
+        if lc == "user-agent" {
+            has_user_agent = true;
+        }
+        let hn = HeaderName::from_bytes(name_trim.as_bytes())
+            .map_err(|e| format!("请求头名无效 `{name_trim}`: {e}"))?;
+        let hv = HeaderValue::from_str(h.value.trim())
+            .map_err(|e| format!("请求头 `{name_trim}` 值无效: {e}"))?;
+        stored_headers.push(HeaderEntry {
+            name: name_trim.to_owned(),
+            value: h.value.trim().to_owned(),
+        });
+        builder = builder.header(hn, hv);
+    }
+    if !has_user_agent {
+        builder = builder.header("user-agent", "MioWire-API/0.1");
+        stored_headers.push(HeaderEntry {
+            name: "User-Agent".to_owned(),
+            value: "MioWire-API/0.1".to_owned(),
+        });
+    }
+    let out_req = builder
+        .body(())
+        .map_err(|e| format!("构造 HTTP/3 请求失败: {e}"))?;
+
+    let total_started = Instant::now();
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((target_host.as_str(), target_port))
+        .await
+        .map_err(|e| format!("DNS 解析失败 `{target_host}`: {e}"))?
+        .collect();
+    let remote_sock = addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .ok_or_else(|| format!("未解析到可用 IP 地址 `{target_host}`"))?;
+    let dns_tcp_ms = total_started.elapsed().as_millis() as u32;
+
+    let bind_addr: std::net::SocketAddr = if remote_sock.is_ipv6() {
+        ([0u16; 8], 0).into()
+    } else {
+        ([0u8; 4], 0).into()
+    };
+
+    let tls_cfg = if verify_tls {
+        ca.upstream_client_config_h3()
+    } else {
+        ca.insecure_upstream_client_config_h3()
+    };
+    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
+        .map_err(|e| format!("初始化 QUIC TLS 配置失败: {e}"))?;
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+    client_cfg.transport_config(Arc::new(quinn::TransportConfig::default()));
+
+    let mut endpoint = quinn::Endpoint::client(bind_addr)
+        .map_err(|e| format!("创建 QUIC UDP 端点失败: {e}"))?;
+    endpoint.set_default_client_config(client_cfg);
+
+    let tls_started = Instant::now();
+    let conn = endpoint
+        .connect(remote_sock, &target_host)
+        .map_err(|e| format!("发起 QUIC 连接失败: {e}"))?
+        .await
+        .map_err(|e| format!("QUIC 握手失败: {e}"))?;
+    let tls_ms = tls_started.elapsed().as_millis() as u32;
+    let remote_addr = conn.remote_address().to_string();
+
+    let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .map_err(|e| format!("HTTP/3 会话初始化失败: {e}"))?;
+
+    let driver_task = tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    let mut stream = send_request
+        .send_request(out_req)
+        .await
+        .map_err(|e| format!("发送 HTTP/3 请求头失败: {e}"))?;
+    if !body_bytes.is_empty() {
+        stream
+            .send_data(bytes::Bytes::copy_from_slice(body_bytes))
+            .await
+            .map_err(|e| format!("发送 HTTP/3 请求体失败: {e}"))?;
+    }
+    stream
+        .finish()
+        .await
+        .map_err(|e| format!("结束 HTTP/3 请求流失败: {e}"))?;
+
+    let resp_head = stream
+        .recv_response()
+        .await
+        .map_err(|e| format!("接收 HTTP/3 响应头失败: {e}"))?;
+    let ttfb_ms = total_started.elapsed().as_millis() as u32;
+
+    let status = resp_head.status().as_u16();
+    let resp_headers = collect_headers(resp_head.headers(), None);
+    let ct = header_value(&resp_headers, CONTENT_TYPE.as_str()).to_ascii_lowercase();
+    let is_sse = ct.contains("text/event-stream");
+
+    let dl_started = Instant::now();
+    let mut raw_body = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut sse_parser = if is_sse { Some(SseStreamParser::new()) } else { None };
+    let mut sse_events = Vec::new();
+
+    while let Some(mut chunk) = stream
+        .recv_data()
+        .await
+        .map_err(|e| format!("接收 HTTP/3 响应体失败: {e}"))?
+    {
+        let remaining_bytes = chunk.copy_to_bytes(chunk.remaining());
+        let data = &remaining_bytes[..];
+        total_bytes += data.len() as u64;
+        if raw_body.len() < MAX_SPOOL_BYTES {
+            let remain = MAX_SPOOL_BYTES - raw_body.len();
+            raw_body.extend_from_slice(&data[..data.len().min(remain)]);
+        }
+        if let Some(parser) = sse_parser.as_mut() {
+            parser.feed(data, |ev| sse_events.push(ev));
+        }
+    }
+    if let Some(parser) = sse_parser.as_mut() {
+        parser.finish(|ev| sse_events.push(ev));
+    }
+
+    let download_ms = dl_started.elapsed().as_millis() as u32;
+    let total_ms = total_started.elapsed().as_millis() as u32;
+
+    conn.close(0u32.into(), b"done");
+    drop(send_request);
+    driver_task.abort();
+    endpoint.wait_idle().await;
+
+    Ok(HopResponse {
+        status,
+        protocol: if is_sse { "SSE" } else { "H3" }.to_owned(),
+        remote_addr,
+        tls_cipher: "QUIC/TLS1.3".to_owned(),
         req_headers_sent: stored_headers,
         req_body_sent: truncate_utf8_preview(body_bytes, 65_536),
         resp_headers,

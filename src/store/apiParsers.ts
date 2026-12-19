@@ -92,6 +92,7 @@ export function createDefaultRequestDraft(partial?: Partial<ApiRequestDraft>): A
       timeoutMs: partial?.options?.timeoutMs ?? 30_000,
       followRedirects: partial?.options?.followRedirects ?? true,
       verifyTls: partial?.options?.verifyTls ?? true,
+      httpVersion: partial?.options?.httpVersion ?? "auto",
     },
   };
 }
